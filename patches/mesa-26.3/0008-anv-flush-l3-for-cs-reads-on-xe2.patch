@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Sat, 28 Nov 2026 23:18:30 +0900
+Subject: [PATCH] anv: flush L3 for command streamer reads on Xe2+ again
+ (xess-xmx-linux)
+
+On Mesa 26.3 some terrain renders with stale data on Xe2: in Dune:
+Awakening the sand breaks up into blue and black blocks and stripes
+(Arc B570, issue #87, bisected by the reporter). 26.2.6 renders it clean.
+INTEL_DEBUG=no-jay and INTEL_DEBUG=noccs do not help.
+
+The bisect ends at d67c53b53f0 "anv: remove L3 flushing with indirect on
+Xe2+ again" (MR !44387), which makes ANV_DEVINFO_HAS_COHERENT_L3_CS true
+for ver >= 20, so the data and tile cache flushes before command streamer
+reads (indirect parameters, conditional rendering, query copies,
+acceleration structure builds) are skipped on Xe2+. The same change was
+made once before, be5f5f659f9 "anv: consider CS coherent with L3 on
+Xe2+", and reverted five days later by d99a3d9b585.
+
+Make the macro true for DG2 only, as it was in 26.0 to 26.2. This brings
+back every one of those flushes on Xe2+, not only the indirect one. The
+CS stall handling of e013e2006d4 stays as it is in 26.3.1.
+---
+ src/intel/vulkan/anv_private.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+index 1945ef12ace..c3a585f838a 100644
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -4217,7 +4217,7 @@ enum anv_query_bits {
+  * there is no tile cache.
+  */
+ #define ANV_DEVINFO_HAS_COHERENT_L3_CS(devinfo) \
+-   (intel_device_info_is_dg2(devinfo) || (devinfo)->ver >= 20)
++   (intel_device_info_is_dg2(devinfo))
+ 
+ /* Things we need to flush before accessing query data using the command
+  * streamer.
+-- 
+2.53.0
+
