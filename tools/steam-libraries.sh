@@ -52,14 +52,28 @@ xmx_icd_json() {
 }
 # the VK_DRIVER_FILES list for a session on the package's driver: the package's ICD, then every other driver of the
 # system (hybrid laptops, eGPUs) - only the stock 64-bit Intel ANV is left out so that a game cannot pick it instead of
-# the package's; the 32-bit Intel ICD stays (32-bit games)
+# the package's; the 32-bit Intel ICD stays (32-bit games). Arch and CachyOS have one intel_icd.json for both
+# architectures (a bare library name, no library_arch; lib32-vulkan-intel adds no manifest of its own): leaving it out
+# took the 32-bit driver away too, and every 32-bit Vulkan game (DX9 through DXVK) found no GPU. For such a manifest a
+# copy marked 32-bit only is written next to the package's ICD (intel_icd.32.json) and goes in instead.
 #   xmx_driver_files <package ICD json>
 xmx_driver_files() {
-  local drivers="$1" d j
+  local drivers="$1" d j lp av
   for d in /usr/share/vulkan/icd.d /usr/local/share/vulkan/icd.d /etc/vulkan/icd.d "${XDG_DATA_HOME:-$HOME/.local/share}/vulkan/icd.d"; do
     for j in "$d"/*.json; do
       [ -f "$j" ] || continue
-      case "${j##*/}" in intel_icd.x86_64.json|intel_icd.json) continue ;; esac
+      case "${j##*/}" in
+        intel_icd.x86_64.json) continue ;;
+        intel_icd.json)
+          grep -q '"library_arch"[[:space:]]*:[[:space:]]*"32"' "$j" && { drivers="$drivers:$j"; continue; }
+          grep -q '"library_arch"' "$j" && continue
+          lp=$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$j" | head -n 1)
+          case "$lp" in ""|*/*) continue ;; esac   # an absolute path is one architecture's library: the 64-bit one here
+          av=$(sed -n 's/.*"api_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$j" | head -n 1)
+          printf '{ "ICD": { "api_version": "%s", "library_arch": "32", "library_path": "%s" }, "file_format_version": "1.0.1" }\n' \
+            "${av:-1.4.0}" "$lp" > "${1%/*}/intel_icd.32.json" && drivers="$drivers:${1%/*}/intel_icd.32.json"
+          continue ;;
+      esac
       drivers="$drivers:$j"
     done
   done
