@@ -80,7 +80,7 @@ Written by `./install.sh` to `~/.config/environment.d/50-xess-xmx.conf` or by `.
 
 | Variable | Effect |
 |---|---|
-| `VK_DRIVER_FILES` | Puts the package's driver (`run/intel_icd.json`) first as the 64-bit Intel Vulkan driver; every other driver on the system (other GPUs and the 32-bit Intel ICD) stays in the list. |
+| `VK_DRIVER_FILES` | Puts the package's driver (`run/intel_icd.json`) first as the 64-bit Intel Vulkan driver; every other driver on the system (other GPUs and the 32-bit Intel ICD) stays in the list. Where one `intel_icd.json` serves both architectures (Arch, CachyOS), a 32-bit-only copy (`run/intel_icd.32.json`) takes its place. |
 | `VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_buffer,VK_EXT_descriptor_heap,VK_KHR_present_wait2` | `VK_EXT_descriptor_buffer` and `VK_EXT_descriptor_heap` (vkd3d-proton 3.1 and newer) keep vkd3d-proton on its classic `MUTABLE` descriptor heap, which the kernel binding code needs. `VK_KHR_present_wait2` keeps vkd3d-proton on present wait 1: with present wait 2, Cyberpunk 2077 with frame generation (several presents per frame) crashed within minutes in `vkWaitForPresent2KHR`. |
 | `force_vk_vendor=0` | Overrides Mesa's `force_vk_vendor=-1` game profiles ([../troubleshooting.md](../troubleshooting.md)); `force_vk_vendor=-1` in one game's launch options restores Mesa's behavior. |
 | `ANV_CM_KERNEL_DIR`, `ANV_CM_HELPER` | The patched driver's kernel folder (`<package>/kernels`) and compiler helper (`<package>/tools/cm-compile.sh`). |
