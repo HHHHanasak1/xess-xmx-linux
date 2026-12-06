@@ -7,7 +7,8 @@
 # it used in CM_OUT_DIR/info; the driver packs the zebin into the CMK2 format itself and writes <out.cmk> and the log
 # line. On that path ocloc is the only program it starts. Without CM_OUT_DIR (a driver of an older package, or by hand)
 # it packs with tools/cmk_pack.py into <out.cmk>. Exit 0 = ok.
-# Environment: XMX_IGC_DIR (default <package>/igc); CM_DEVICE (ocloc -device, overrides the detection); CM_PCI_ID (PCI device
+# Environment: XMX_IGC_DIR (default <package>/igc); CM_DEVICE (ocloc -device, overrides the detection); CM_REVISION (the
+# GPU's PCI revision, read from sysfs otherwise; used with a PCI device id); CM_PCI_ID (PCI device
 # id, passed by the driver; otherwise the first Intel render node is used); CM_GRF_BYTES (GRF size in bytes, passed by
 # the driver; the cmk_pack.py path needs it); CM_OUT_DIR (see above); CM_LOG (append log path, default
 # ~/.cache/xess-xmx/compile.log); CM_NO_LOAD_PAYLOAD=1 (CM_OUT_DIR path only, set by the layer for an unpatched
@@ -39,6 +40,21 @@ if [ -z "$DEV" ]; then
     *) DEV=$pci ;;
   esac
 fi
+# the stepping: for a PCI device id ocloc assumes the first one (Alchemist and Lunar Lake: A0) and adds that stepping's
+# hardware workarounds; on retail cards one of them, a GPU-scope L1 evict + invalidate at every thread's start, makes
+# XeSS' kernels several times slower. The revision of the GPU with that id (CM_REVISION overrides) picks the real one.
+REV=
+if [ "$DEV" = "$pci" ] && [ -n "$pci" ]; then
+  REV="${CM_REVISION:-}"
+  if [ -z "$REV" ]; then
+    for d in /sys/class/drm/renderD*/device; do
+      v=; i=; [ -r "$d/vendor" ] && read -r v < "$d/vendor"; [ -r "$d/device" ] && read -r i < "$d/device"
+      [ "$v" = 0x8086 ] && [ "$i" = "$pci" ] && [ -r "$d/revision" ] && { read -r REV < "$d/revision"; break; }
+    done
+  fi
+  case "$REV" in 0x[0-9a-fA-F]*|[0-9]*) REV=$((REV)) ;; *) REV= ;; esac
+fi
+REVARG=${REV:+-revision_id $REV}
 
 OCLOC=
 for f in "$IGC"/neo/bin/ocloc*; do [ -x "$f" ] && { OCLOC=$f; break; }; done
@@ -63,16 +79,16 @@ set +f
 if [ -n "${CM_OUT_DIR:-}" ]; then
   W=$CM_OUT_DIR
   if [ "${CM_NO_LOAD_PAYLOAD:-}" = 1 ]; then
-    "$OCLOC" compile -spirv_input -file "$SPV" -device "$DEV" -out_dir "$W" -output k -options "-vc-codegen $fl" \
+    "$OCLOC" compile -spirv_input -file "$SPV" -device "$DEV" $REVARG -out_dir "$W" -output k -options "-vc-codegen $fl" \
       -internal_options "-llvm-options -finalizer-opts=-noLoadPayload" > "$W/ocloc.log" 2>&1
     fl="$fl-noLoadPayload "
   else
-    "$OCLOC" compile -spirv_input -file "$SPV" -device "$DEV" -out_dir "$W" -output k -options "-vc-codegen $fl" > "$W/ocloc.log" 2>&1
+    "$OCLOC" compile -spirv_input -file "$SPV" -device "$DEV" $REVARG -out_dir "$W" -output k -options "-vc-codegen $fl" > "$W/ocloc.log" 2>&1
   fi
-  printf '%s\n%s\n' "$DEV" "$fl" > "$W/info"
+  printf '%s\n%s\n' "$DEV${REV:+ rev $REV}" "$fl" > "$W/info"
   for BIN in "$W"/k_*.bin; do break; done
   if [ ! -s "$BIN" ]; then
-    { echo "cm-compile FAILED: $SPV (${OPT##*/}) device $DEV flags [$fl]"; tail -5 "$W/ocloc.log"; } >> "$LOG"
+    { echo "cm-compile FAILED: $SPV (${OPT##*/}) device $DEV${REV:+ rev $REV} flags [$fl]"; tail -5 "$W/ocloc.log"; } >> "$LOG"
     exit 1
   fi
   exit 0
@@ -94,17 +110,17 @@ lws=$(printf '%s' "$opts" | grep -o -E 'LWS_SIZE_X=[0-9]+ -DLWS_SIZE_Y=[0-9]+ -D
 set -- $lws
 lx=${1:-1}; ly=${2:-1}; lz=${3:-1}
 t0=$(date +%s.%N)
-"$OCLOC" compile -spirv_input -file "$SPV" -device "$DEV" -out_dir "$W" -output k -options "-vc-codegen $fl" > "$W/ocloc.log" 2>&1
+"$OCLOC" compile -spirv_input -file "$SPV" -device "$DEV" $REVARG -out_dir "$W" -output k -options "-vc-codegen $fl" > "$W/ocloc.log" 2>&1
 BIN=$(ls "$W"/k_*.bin 2>/dev/null | head -1)
 if [ -z "$BIN" ] || [ ! -s "$BIN" ]; then
-  { echo "cm-compile FAILED: $SPV ($(basename "$OPT")) device $DEV lws ${lx}x${ly}x${lz}"; tail -5 "$W/ocloc.log"; } >> "$LOG"
+  { echo "cm-compile FAILED: $SPV ($(basename "$OPT")) device $DEV${REV:+ rev $REV} lws ${lx}x${ly}x${lz}"; tail -5 "$W/ocloc.log"; } >> "$LOG"
   exit 1
 fi
 # a private temporary name: two compiles of the same kernel (XeSS and XeFG contexts on different threads) must not
 # truncate each other's output before the rename; mv within one directory is atomic, the last writer wins intact
 TMP="$OUT.$$.tmp"
 if CMK_GC=1,1,1 CMK_GRF_BYTES=$GRF python3 "$HERE/cmk_pack.py" "$BIN" auto "$lx" "$ly" "$lz" "$TMP" --heap auto --surf auto >> "$W/pack.log" 2>&1 && mv -f "$TMP" "$OUT"; then
-  echo "cm-compile ok: $(basename "$OUT") from $(basename "$SPV") device $DEV lws ${lx}x${ly}x${lz} flags [$fl] in $(awk "BEGIN{printf \"%.1f\", $(date +%s.%N) - $t0}") s" >> "$LOG"
+  echo "cm-compile ok: $(basename "$OUT") from $(basename "$SPV") device $DEV${REV:+ rev $REV} lws ${lx}x${ly}x${lz} flags [$fl] in $(awk "BEGIN{printf \"%.1f\", $(date +%s.%N) - $t0}") s" >> "$LOG"
   exit 0
 fi
 { echo "cm-compile PACK FAILED: $SPV"; tail -3 "$W/pack.log"; } >> "$LOG"
