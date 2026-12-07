@@ -123,6 +123,7 @@ If the layer files or a 64-bit system Intel ICD (Installable Client Driver) are 
 |---|---|---|
 | `IGDEXT_XELL_CAP=<us> %command%` | Instead of the low latency's wait, raises `minimumIntervalUs` to at least `<us>` microseconds per displayed frame when the game calls `xellSetSleepMode`. Valid values: `1` to `1000000`; `0` = off. Any other value turns both off. If a game never calls `xellSetSleepMode`, no cap is applied. It has no short name; `XESS_LL` does not take a number | Locking a steady fixed frame rate through XeLL |
 | `FFX_XEFG_HUDLESS=0`, `FFX_XEFG_HDR10=1`, `FFX_XESS_QUALITY=<n>`, `FFX_XEFG_CAP=...` | What the FSR routes and optical flow hand to XeSS, and optical flow's frame cap ([frame-generation.md](frame-generation.md#6-logs-and-configuration-variables)) | A game where FSR runs on XeSS, or with `OFLOW_FG=1` |
+| `XESS_HEAP=1 %command%` | vkd3d-proton runs this game in its descriptor heap mode (`VK_EXT_descriptor_heap`, its default from 3.2 on), which the package otherwise turns off: the hook takes the extension out of `VKD3D_DISABLE_EXTENSIONS` for this game, and the layer serves XeSS's kernels in that mode too. Off by default. On an Arc B390 with Wuthering Waves (XeSS SR + FG 4x) the game took about 3% less CPU time per rendered frame (measured at a capped frame rate, so that both modes rendered the same frames), and XeSS's kernels about 2-4% more GPU time (their bindless form); the frame rate can only gain where the CPU holds it. Only for the layer on an unpatched Mesa (stock mode, also `xmx-stock.sh`): on the package's patched driver (patched mode, or `MESA=26.3`) the extension stays off, as that driver binds XeSS's kernels in vkd3d-proton's classic descriptor heap only, and the hook's log says so. `XESS_HEAP=0`, or none: as without it | A game whose frame rate the CPU holds, on Xe3 or Xe2 in stock mode |
 
 Every other switch of the package is for debugging: [dev/debugging.md](dev/debugging.md).
 
@@ -145,7 +146,7 @@ With `XESS=auto` there, the hook looks at every game you start and changes files
 
 These options are handled by the Proton hook, which needs the system-wide install ([install.md](install.md)):
 
-* `XESS`, `XESS_LL`, `XESS_ASYNC`, and `XESS_LOG`
+* `XESS`, `XESS_LL`, `XESS_ASYNC`, `XESS_HEAP`, and `XESS_LOG`
 * `FSR`, `FSR_FG`, and `OFLOW_FG`
 * their modifiers `XESS_VK` and `FSR_VENDOR`
 
@@ -155,7 +156,7 @@ The hook swaps files in the game's folder, which Steam gives it (`STEAM_COMPAT_I
 
 **The hook's log.** What the hook was started with and every line it prints are kept in `~/.cache/xess-xmx/hook-<appid>.log`: the route `XESS=auto` chose and why, each file it replaced, and that the game's own files are back. `<appid>` is the number Steam gives the game, the one in `~/steam-<appid>.log`; a game that Proton starts without one gets the name of its executable instead. The same lines go to Steam's own output (the user journal in SteamOS Game Mode: `journalctl --user | grep xess-xmx`), not to the file `PROTON_LOG=1` writes.
 
-If you set `VKD3D_DISABLE_EXTENSIONS` in the launch options (it replaces the system-wide value), the hook adds the extensions the XMX kernels need (`VK_EXT_descriptor_buffer`, `VK_EXT_descriptor_heap`, `VK_KHR_present_wait2`) to your list while the package's driver or layer is active; your own entries stay.
+If you set `VKD3D_DISABLE_EXTENSIONS` in the launch options (it replaces the system-wide value), the hook adds the extensions the XMX kernels need (`VK_EXT_descriptor_buffer`, `VK_EXT_descriptor_heap`, `VK_KHR_present_wait2`) to your list while the package's driver or layer is active; your own entries stay. With `XESS_HEAP=1` (stock mode) it takes `VK_EXT_descriptor_heap` out of the list instead.
 
 **GE-Proton's own upgrades.** GE-Proton has variables of its own that bring newer upscaler libraries (`PROTON_XESS_UPGRADE=1`, `PROTON_FFX4_UPGRADE=1`, `PROTON_FFX3_UPGRADE=1`, `PROTON_USE_OPTISCALER=1`): its loader then takes its copies in place of a game's libraries of that name. They have not been tested together with the options of this page. When one of them is set and the hook has replaced files, its log says that those files may not be the ones the game loads.
 
@@ -169,7 +170,7 @@ MESA=26.1 XESS_FG=3 /path/to/xess-xmx-linux/xmx-launch.sh %command%
 
 With the per-game install (or on a root-owned distribution Proton where `install.sh` could not install `user_settings.py`), the hook's options are not available:
 
-* Instead of `XESS=dp4a`, `XESS_LL`, `XESS_ASYNC=1`, and `XESS_LOG=1`, pass their underlying variables: `IGDEXT_FORCE_FALLBACK=1`, `IGDEXT_XELL_CAP=off` or `auto:<ms>`, `FFX_XEFG_ASYNC=1 IGDEXT_XEFG_ASYNC=1`, and the `IGDEXT_*` log variables with `XESS_FG_LOG=1` ([dev/debugging.md](dev/debugging.md)).
+* Instead of `XESS=dp4a`, `XESS_LL`, `XESS_ASYNC=1`, and `XESS_LOG=1`, pass their underlying variables: `IGDEXT_FORCE_FALLBACK=1`, `IGDEXT_XELL_CAP=off` or `auto:<ms>`, `FFX_XEFG_ASYNC=1 IGDEXT_XEFG_ASYNC=1`, and the `IGDEXT_*` log variables with `XESS_FG_LOG=1` ([dev/debugging.md](dev/debugging.md)); instead of `XESS_HEAP=1` (stock mode only), `VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_buffer,VK_KHR_present_wait2`.
 * Instead of `FSR=xess` and `FSR_FG=xess`, run `tools/fsr-fg.sh` ([frame-generation.md](frame-generation.md)). Note that `tools/fsr-fg.sh all` only works on game folders that have the FSR frame generation DLL or the single `amd_fidelityfx_dx12.dll`. It refuses folders with only `amd_fidelityfx_upscaler_dx12.dll`.
 * `XESS=auto`, `FSR_FG=inject`, `OFLOW_FG`, and the D3D11 and Vulkan parts of `XESS=latest` have no alternative without the hook. For old D3D12 XeSS, replace the DLLs by hand ([games.md](games.md#replacing-the-files-manually-without-the-hook)).
 
