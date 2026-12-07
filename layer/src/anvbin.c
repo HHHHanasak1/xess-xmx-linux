@@ -1,4 +1,5 @@
-/* anvbin.c - see anvbin.h. Field order and the kernel's prog_data / bind_map as E3/E3b ran them on Mesa 26.1.2. */
+/* anvbin.c - see anvbin.h. Field order and the kernel's prog_data / bind_map as E3/E3b ran them on Mesa 26.1.2; the
+ * order of 27.0 from Mesa main's anv_shader_serialize (layouts.h). */
 #include "anvbin.h"
 
 #include <stdio.h>
@@ -78,15 +79,23 @@ anvbin_parse(const struct anv_layout *L, const uint8_t *d, size_t n, size_t hdr_
    memcpy(b->pre, rbytes(&r, pre_len), pre_len);
    memcpy(b->header, rbytes(&r, hdr_len), hdr_len);
    b->stage = r32(&r);
-   b->code_len = r32(&r);
-   b->code = rbytes(&r, b->code_len);
-   memcpy(b->prog_data, rbytes(&r, L->pd_size), L->pd_size);
-   memcpy(&b->num_relocs, b->prog_data + L->num_relocs, 4);
+   if (L->info_first) {
+      /* 27.0: intel_shader_info, then the code, then the relocation count */
+      memcpy(b->prog_data, rbytes(&r, L->pd_size), L->pd_size);
+      b->code_len = r32(&r);
+      b->code = rbytes(&r, b->code_len);
+      b->num_relocs = r32(&r);
+   } else {
+      b->code_len = r32(&r);
+      b->code = rbytes(&r, b->code_len);
+      memcpy(b->prog_data, rbytes(&r, L->pd_size), L->pd_size);
+      memcpy(&b->num_relocs, b->prog_data + L->num_relocs, 4);
+   }
    if (b->num_relocs > 1024)
       r.bad = true;
    b->relocs = rbytes(&r, (size_t)b->num_relocs * L->reloc_size);
    b->num_stats = r32(&r);
-   if (b->num_stats > 64)
+   if (b->num_stats > (L->max_stats ? L->max_stats : 64))
       r.bad = true;
    b->stats = rbytes(&r, (size_t)b->num_stats * L->stats_size);
    b->xfb_size = r32(&r);
@@ -125,6 +134,13 @@ anvbin_parse(const struct anv_layout *L, const uint8_t *d, size_t n, size_t hdr_
    }
    if (b->stage != STAGE_COMPUTE) {
       snprintf(err, errlen, "stage %u is not compute", b->stage);
+      return false;
+   }
+   uint32_t info_stage;
+   memcpy(&info_stage, b->prog_data + L->stage, 4);
+   if (L->info_first && info_stage != b->stage) {
+      /* 27.0 rejects such a binary (anv_shader_deserialize) */
+      snprintf(err, errlen, "intel_shader_info stage %u, payload stage %u", info_stage, b->stage);
       return false;
    }
    return true;
@@ -176,9 +192,16 @@ anvbin_write(const struct anvbin *b, size_t *n)
    wbytes(&w, b->pre, b->pre_len);
    wbytes(&w, b->header, b->hdr_len);
    w32(&w, b->stage);
-   w32(&w, b->code_len);
-   wbytes(&w, b->code, b->code_len);
-   wbytes(&w, b->prog_data, L->pd_size);
+   if (L->info_first) {
+      wbytes(&w, b->prog_data, L->pd_size);
+      w32(&w, b->code_len);
+      wbytes(&w, b->code, b->code_len);
+      w32(&w, b->num_relocs);
+   } else {
+      w32(&w, b->code_len);
+      wbytes(&w, b->code, b->code_len);
+      wbytes(&w, b->prog_data, L->pd_size);
+   }
    wbytes(&w, b->relocs, (size_t)b->num_relocs * L->reloc_size);
    w32(&w, b->num_stats);
    wbytes(&w, b->stats, (size_t)b->num_stats * L->stats_size);
@@ -266,7 +289,8 @@ anvbin_kernel(const struct anvbin *t, const struct anvbin_kernel *kc, struct anv
    /* otherwise the template's prog_data stays, with the fields below written over it: the ones whose meaning is not
     * measured for that version keep the values of a real shader of this driver */
    s32(p, L->total_scratch, 0);
-   s32(p, L->program_size, kc->code_len);
+   if (L->program_size >= 0)
+      s32(p, L->program_size, kc->code_len);   /* 27.0: the payload's code size (b->code_len) alone */
    s32(p, L->grf_used, grf);
    s32(p, L->total_shared, slm);
    /* one SIMD32 hardware thread per CM work item: the driver's "local size" is lx * 32 lanes */
@@ -275,19 +299,25 @@ anvbin_kernel(const struct anvbin *t, const struct anvbin_kernel *kc, struct anv
    s32(p, L->local_size + 8, lz);
    for (unsigned i = 0; i < 3; i++)
       s32(p, L->prog_offset + 4 * i, 0);
-   s32(p, L->prog_mask, 1u << 2);
-   s32(p, L->prog_spilled, 0);
+   if (L->masks_u8) {
+      p[L->prog_mask] = 1u << 2;
+      p[L->prog_spilled] = 0;
+   } else {
+      s32(p, L->prog_mask, 1u << 2);
+      s32(p, L->prog_spilled, 0);
+   }
    p[L->uses_barrier] = (bar & 0x7fffffffu) != 0;
    p[L->generate_local_id] = 0;   /* the prologue makes the local ids */
    if (L->uses_inline_push_addr >= 0)
       p[L->uses_inline_push_addr] = gc;   /* 26.1: inline data on = num_workgroups in r1 */
    if (L->uses_systolic >= 0)
-      p[L->uses_systolic] = 0;   /* no effect on Xe3 + 26.1.2 (E3b) */
+      p[L->uses_systolic] = 0;   /* no effect on Xe3 + 26.1.2 (E3b); 27.0 on Xe3: the linear walk, as the template's */
    p[L->uses_sampler] = kc->uses_sampler;
    s32(p, L->walk_order, 0);   /* XYZ */
    b->num_relocs = 0;
    b->relocs = NULL;
-   s32(p, L->num_relocs, 0);
+   if (L->num_relocs >= 0)
+      s32(p, L->num_relocs, 0);   /* 27.0: the payload's relocation count (b->num_relocs) alone */
    b->num_stats = t->num_stats ? 1 : 0;   /* the template's statistics, informational only */
    b->used_descriptors = 0;
    b->fully_promoted = 0;
