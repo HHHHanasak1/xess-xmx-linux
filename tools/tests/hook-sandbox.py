@@ -8,6 +8,7 @@
 #      the reason in the hook's lines
 #   3. XESS_LL, XESS_LOG, the hook's own log
 #   4. a run that is killed outright, and a second run of a game whose first run is still alive
+#   5. VKD3D_DISABLE_EXTENSIONS in stock and patched mode, with lists and MESA of the launch options, and XESS_HEAP=1
 # The sandbox is a temporary folder with a package made of this tree's hook plus stand-ins for the binaries, a HOME
 # and a prefix: nothing outside it is touched, and no Proton, Steam, GPU or network is needed.
 # Run: python3 tools/tests/hook-sandbox.py     (KEEP=1 keeps the sandbox and prints its path)
@@ -297,11 +298,13 @@ class Run:
     def __init__(self, sb, pkg):
         self.sb, self.pkg = sb, pkg
 
-    def env(self, game, line):
+    def env(self, game, line, session=None):
+        """session: variables of the session (install.sh's environment), values with spaces allowed"""
         home = os.path.join(self.sb, "home")
         env = {"PATH": os.environ["PATH"], "HOME": home, "XDG_CACHE_HOME": os.path.join(home, ".cache"),
                "STEAM_COMPAT_INSTALL_PATH": os.path.join(self.sb, "games", game),
                "STEAM_COMPAT_DATA_PATH": os.path.join(self.sb, "compat"), "SteamGameId": "4242"}
+        env.update(session or {})
         env.update(dict(o.split("=", 1) for o in line.split()))
         return env
 
@@ -310,11 +313,12 @@ class Run:
         return [sys.executable, os.path.abspath(__file__), "--child", os.path.join(self.pkg, "tools", "proton-hook.py"),
                 top, exe or os.path.join(top, "b", "game.exe")] + list(more)
 
-    def __call__(self, game, line, *more, exe=None):
+    def __call__(self, game, line, *more, exe=None, session=None):
         """the hook's run for a launch line -> its outcome, its lines, and whether the game folder is as before"""
         top = os.path.join(self.sb, "games", game)
         before = state(top)
-        r = subprocess.run(self.cmd(game, *more, exe=exe), env=self.env(game, line), capture_output=True, text=True)
+        r = subprocess.run(self.cmd(game, *more, exe=exe), env=self.env(game, line, session), capture_output=True,
+                           text=True)
         if not r.stdout.strip():
             return {"out": "ERROR " + r.stderr[-600:], "log": [], "restored": False}
         res = json.loads(r.stdout.strip().splitlines()[-1])
@@ -440,6 +444,46 @@ def main():
     ok("second run of a game: the first run's libxess_fg.dll is not taken for the game's own",
        any("FSR runs on XeSS" in l for l in r["log"]), "; ".join(r["log"]))
     ok("second run of a game: the game folder as before when both have ended", state(top) == before)
+
+    # ---- 5. VKD3D_DISABLE_EXTENSIONS: the extensions the package turns off, added to a list that lacks them; XESS_HEAP=1
+    # takes the descriptor heap out of the list for the layer on an unpatched Mesa, never for a patched driver
+    pkg = run.pkg
+    all3 = "VK_EXT_descriptor_buffer,VK_EXT_descriptor_heap,VK_KHR_present_wait2"
+    no_heap = "VK_EXT_descriptor_buffer,VK_KHR_present_wait2"
+    stock = {"VK_DRIVER_FILES": pkg + "/run/intel_icd.json:/usr/share/vulkan/icd.d/nvidia_icd.json",
+             "MESA": "stock-26.3.1", "VK_ADD_LAYER_PATH": pkg + "/layer", "VK_LOADER_LAYERS_ENABLE": "VK_LAYER_XESS_xmx",
+             "ANV_CM_KERNEL_DIR": pkg + "/kernels", "VKD3D_DISABLE_EXTENSIONS": all3}
+    patched = {"VK_DRIVER_FILES": pkg + "/run/intel_icd.json", "ANV_CM_KERNEL_DIR": pkg + "/kernels",
+               "VKD3D_DISABLE_EXTENSIONS": all3}
+    # xmx-stock.sh: the system's Intel driver with the layer, here in a session of the patched driver
+    wrapper = dict(patched, VK_DRIVER_FILES="/usr/share/vulkan/icd.d/intel_icd.x86_64.json",
+                   VK_ADD_LAYER_PATH=pkg + "/layer", VK_LOADER_LAYERS_ENABLE="VK_LAYER_XESS_xmx")
+    for what, session, line, want, said in (
+            ("stock mode: the session's list as it is", stock, "", "", None),
+            ("stock mode, XESS_HEAP=0: as without it", stock, "XESS_HEAP=0", "", None),
+            ("stock mode, a list of the launch options: all three added", stock,
+             "VKD3D_DISABLE_EXTENSIONS=VK_EXT_foo", "VK_EXT_foo," + all3, "added"),
+            ("stock mode, XESS_HEAP=1: the descriptor heap taken out", stock, "XESS_HEAP=1", no_heap, "taken out"),
+            ("stock mode, XESS_HEAP=1 with a list of the launch options: the heap taken out, the other two added", stock,
+             "XESS_HEAP=1 VKD3D_DISABLE_EXTENSIONS=VK_EXT_foo,VK_EXT_descriptor_heap", "VK_EXT_foo," + no_heap,
+             "taken out"),
+            ("stock mode, XESS_HEAP=1 MESA=stock-26.3.1: the heap taken out", stock, "XESS_HEAP=1 MESA=stock-26.3.1",
+             no_heap, "taken out"),
+            ("stock mode, XESS_HEAP=1 MESA=26.3 (a patched driver for this game): the heap stays off, and why", stock,
+             "XESS_HEAP=1 MESA=26.3", "", "patched driver"),
+            ("patched mode: the session's list as it is", patched, "", "", None),
+            ("patched mode, XESS_HEAP=1: the heap stays off, and why", patched, "XESS_HEAP=1", "", "patched driver"),
+            ("patched mode, XESS_HEAP=1 with a list of the launch options: all three added", patched,
+             "XESS_HEAP=1 VKD3D_DISABLE_EXTENSIONS=VK_EXT_foo", "VK_EXT_foo," + all3, "patched driver"),
+            ("xmx-stock.sh (the system's Mesa with the layer), XESS_HEAP=1: the heap taken out", wrapper, "XESS_HEAP=1",
+             no_heap, "taken out"),
+            ("XESS_HEAP=2: refused, the list as it is", stock, "XESS_HEAP=2", "", "unknown value"),
+            ("not installed, XESS_HEAP=1: nothing", {}, "XESS_HEAP=1", "", "nothing to do")):
+        r = run("neither", line, session=session)
+        exp = " | VKD3D_DISABLE_EXTENSIONS=" + want if want else ""
+        ok("VKD3D_DISABLE_EXTENSIONS, " + what,
+           r["out"] == exp and (said is None or any(said in l for l in r["log"])),
+           "[%s], want [%s]; %s" % (r["out"], exp, "; ".join(r["log"])))
 
     if not os.environ.get("KEEP"):
         shutil.rmtree(sb, ignore_errors=True)
