@@ -81,7 +81,7 @@ Full settings and benchmark tables are in [docs/performance.md](docs/performance
 
 * **[docs/dev/how-it-works.md](docs/dev/how-it-works.md):** Internals of the shim, DXBC placeholders, runtime compilation, driver patches, the Vulkan layer (`layer/README.md`), kernel variants (`SIMD16Required`), XeLL, the D3D11 bridge, the Vulkan wrapper, FSR translation, and optical flow.
 * **[docs/dev/building.md](docs/dev/building.md):** Building every Windows and Linux binary from source, maintaining the Mesa patch series, and packaging releases.
-* **[docs/dev/debugging.md](docs/dev/debugging.md):** Complete reference of internal environment switches, driver debug tools (`ANV_CM_*`), and the XeLL driver-mode probe (`tools/xell-probe.sh`).
+* **[docs/dev/debugging.md](docs/dev/debugging.md):** Complete reference of internal environment switches, driver debug tools (`ANV_CM_*`), and the XeLL driver-mode probe (`tools/xell-probe.sh`, in the debug archive).
 
 ## License
 

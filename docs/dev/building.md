@@ -43,7 +43,7 @@ tools/rebuild-driver.sh       rebuilds the patched driver for the system's Mesa 
 tools/switch-driver.sh        sets the default among the package's drivers (per game: MESA)
 tools/session-check.sh        the driver check run before each session
 tools/cmk_pack.py             zebin -> .cmk packer (the driver has a C port; cm-compile.sh uses this one for older drivers)
-tools/xell-probe.sh           XeLL driver-mode probe (debugging.md)
+tools/xell-probe.sh           XeLL driver-mode probe, in the debug archive only (debugging.md)
 tools/fsr-trace.py            reads the frame time line a debug build of the frame generation DLL writes (FFX_XEFG_TRACE=1)
 tools/gen_placeholders.py     placeholder templates for run-time kernels; tools/check_placeholders.py consistency check
 tools/split_patch.py          writes patches 0001 / 0002 from the marked source tree
@@ -96,6 +96,13 @@ cmake --build shim/build
 ```
 
 This writes `shim/build/igdext64.dll`. The DLL links against the static MSVC runtime and imports only `kernel32` and `advapi32`. A dynamically linked build crashed in `DllMain` in a prefix with an older `msvcp140.dll` (Resident Evil 4), causing XeSS to fall back to DP4a (dot-product instructions). `shim/toolchain-mingw64.cmake` is kept from upstream `dxvk-igdext` for MinGW cross-compilation, but is not used for releases.
+
+The debug archive's `igdext64.dll` is the same source built with `IGDEXT_DEBUG`. It also reads the developer switches of [debugging.md](debugging.md#igdext_debug-build-only-switches-the-debug-packages-igdext64dll): the XeLL driver-mode probe (`IGDEXT_XELL_PROBE`, `IGDEXT_XELL_TELEMETRY`, `IGDEXT_FAMILY`), the capability overrides (`IGDEXT_OPTIONS1`, `IGDEXT_OPTIONS2`, `IGDEXT_OPTIONS2_FG`, `IGDEXT_GTGEN`, `IGDEXT_GTNAME`, `IGDEXT_EUS`, `IGDEXT_SKIP_SELFTEST`), and, with `IGDEXT_TRACE=1`, dumps the kernels to `C:\igdext_dump`. The regular build leaves that code out and does not hold the names of those switches; its trace names any `IGDEXT_*` variable that is set but that it does not read. Both builds export the same functions. `set IGDEXT_DEBUG=1` before `shim\build.bat` builds `shim\build-debug\igdext64.dll`, as does:
+
+```bat
+cmake -S shim -B shim/build-debug -G Ninja -DCMAKE_BUILD_TYPE=Release -DIGDEXT_DEBUG=ON
+cmake --build shim/build-debug
+```
 
 #### Regenerating and Checking the DXBC Placeholder Templates
 
@@ -160,7 +167,7 @@ rem -> vkwrap\build\vulkan-1.dll
 vkwrap\build.bat
 ```
 
-* `dx11bridge\build.bat` compiles `depth_copy.hlsl` with `fxc /T cs_5_0` into `build\depth_copy_cs.h`, compiles `version.rc` (FileVersion `2.0.2.68`, so DXVK does not hide the Intel GPU), and links `xess_dx11.cpp` into `dx11bridge\build\libxess_dx11.dll`.
+* `dx11bridge\build.bat` compiles `depth_copy.hlsl` with `fxc /T cs_5_0` into `build\depth_copy_cs.h`, compiles `version.rc` (FileVersion `2.0.2.68`, so DXVK does not hide the Intel GPU), and links `xess_dx11.cpp` into `dx11bridge\build\libxess_dx11.dll`. With `DX11BRIDGE_DEBUG=1` set, it builds the debug archive's `libxess_dx11.dll` into `dx11bridge\build-debug\` instead: compiled with `DX11BRIDGE_DEBUG`, it also reads `XESS_DX11_DUMP` ([debugging.md](debugging.md)). The regular build leaves the dump out, and with `XESS_DX11_TRACE=1` it names any other `XESS_DX11_*` variable that is set as not read.
 * `vkwrap\build.bat` assembles `build\stubs.asm` with `ml64` and compiles `vkwrap.c` into `vkwrap\build\vulkan-1.dll`.
 
 The package keeps these DLLs in `dx11bridge/` and `vkwrap/`.
@@ -360,10 +367,28 @@ The test runs `tools/proton-hook.py` the way Proton does (through `user_settings
 
 ## Packaging a Release Archive (`tools/make-release.py`)
 
+The archives are packed in a fresh clone of the release commit on Linux (a Windows checkout with `core.autocrlf` has CRLF line ends in the scripts and documents), with the CI artifacts of that commit copied in:
+
+| In the tree | Release archive | Debug archive (`<version>-debug`) |
+|---|---|---|
+| `igdext64.dll` | artifact `igdext64` | artifact `igdext64-debug` (the shim built with `IGDEXT_DEBUG`) |
+| `ControlLib.dll` | artifact `ControlLib` | the same |
+| `ffxfg/amd_fidelityfx_framegeneration_dx12.dll`, `ffxfg/amd_fidelityfx_upscaler_dx12.dll` | artifact `ffx-xess` (`ffxfg/build/`) | built with `FFXFG_DEBUG=1` and `ffxfg\build.bat` (CI builds only the release ones) |
+| `ffxfg/dxgi.dll` | artifact `ffx-xess` (`ffxfg/build/`) | the same (it has no debug build) |
+| `dx11bridge/libxess_dx11.dll` | artifact `ffx-xess` (`dx11bridge/build/`) | artifact `libxess_dx11-debug` (built with `DX11BRIDGE_DEBUG`) |
+| `vkwrap/vulkan-1.dll` | artifact `ffx-xess` (`vkwrap/build/`) | the same |
+| `lib/libvulkan_intel.so` | artifact `xmx-icd` | the same |
+| `lib/mesa-26.1.2/`, `lib/mesa-26.3.1/`, `lib/mesa-stock-26.3.1/` | artifacts `libvulkan_intel`, `libvulkan_intel-26.3.1`, `libvulkan_intel-stock-26.3.1`; `lib/active` holds the default's version (`26.3.1`) | the same |
+| `lib/bundled/` | artifact `bundled-deps` | the same |
+| `layer/libVkLayer_xess_xmx.so` | artifact `xmx-layer` | artifact `xmx-layer-debug` (the layer built with `XMX_LAYER_TOOLS=1`) |
+
+A version that ends in `-debug` makes the debug archive, `xess-xmx-linux-<version>-debug.zip`: the same files, with the debug builds of the table in place, plus `tools/xell-probe.sh` (the XeLL driver-mode probe, which needs the debug `igdext64.dll`). `tools/make-release.py` refuses a debug build of `igdext64.dll`, `dx11bridge/libxess_dx11.dll`, the two FSR DLLs or the layer for the release archive, and a release build of them for the debug archive: a debug build holds the name of a developer switch or tool that the release build leaves out (`IGDEXT_XELL_PROBE`, `XESS_DX11_DUMP`, `FFX_XEFG_TRACE`, `FFX_XESS_JITTER`, and the layer's `drawprof: recording`). Pack the release archive first, then copy the debug builds over it and pack the debug archive.
+
 With all binaries built and placed in their release locations in the working tree (`igdext64.dll`, `ControlLib.dll`, `ffxfg/*.dll`, `dx11bridge/libxess_dx11.dll`, `vkwrap/vulkan-1.dll`, `lib/libvulkan_intel.so`, `lib/active`, `lib/mesa-*/libvulkan_intel.so`, `lib/bundled/*`, and `layer/libVkLayer_xess_xmx.so`), build the release zip archive:
 
 ```bash
-python3 tools/make-release.py <version> [out dir]
+python3 tools/make-release.py <version> [out dir]         # release/xess-xmx-linux-<version>.zip
+python3 tools/make-release.py <version>-debug [out dir]   # the debug archive, with the debug builds in place (above)
 ```
 
-`tools/make-release.py` checks that every required file exists and verifies signature strings inside each binary (preventing stock or third-party DLLs from being packed by mistake), excludes developer-only scripts (`gen_placeholders.py`, `check_placeholders.py`, `build-deps.sh`, `split_patch.py`, `fsr-trace.py`), sets executable permissions (`0755`) on `.sh` and `.py` files, and writes `release/xess-xmx-linux-<version>.zip`. The debug archive, `xess-xmx-linux-<version>-debug.zip`, is the same package packed as `<version>-debug` with the debug builds in place: the DLLs in `ffxfg/` built with `FFXFG_DEBUG=1` and the layer with the developer tools (CI artifact `xmx-layer-debug`). The script refuses a layer with the developer tools for any other version, and one without them for a `-debug` version. Besides the binaries, scripts, patches, and `docs/`, the archive gets `layer/README.md` (the user guides link to it) and the license texts that go with the binaries: `shim/LICENSE.md` and `shim/dxvk-igdext_third-party-programs.md` for `igdext64.dll`, `patches/mesa-license/` for the drivers in `lib/mesa-*/`, and those in `lib/bundled/`, `ffxfg/`, and `layer/third_party/blake3/`.
+`tools/make-release.py` checks that every required file exists and verifies signature strings inside each binary (preventing stock or third-party DLLs from being packed by mistake), excludes developer-only scripts (`gen_placeholders.py`, `check_placeholders.py`, `build-deps.sh`, `split_patch.py`, `fsr-trace.py`), sets executable permissions (`0755`) on `.sh` and `.py` files, and writes `release/xess-xmx-linux-<version>.zip` (the debug archive as described above). Besides the binaries, scripts, patches, and `docs/`, the archive gets `layer/README.md` (the user guides link to it) and the license texts that go with the binaries: `shim/LICENSE.md` and `shim/dxvk-igdext_third-party-programs.md` for `igdext64.dll`, `patches/mesa-license/` for the drivers in `lib/mesa-*/`, and those in `lib/bundled/`, `ffxfg/`, and `layer/third_party/blake3/`.

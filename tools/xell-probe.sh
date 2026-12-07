@@ -3,6 +3,8 @@
 #
 # Steam launch options for the game:   /path/to/package/tools/xell-probe.sh %command%
 # (keep xmx-launch.sh in front if the game uses the per-game install:  xmx-launch.sh xell-probe.sh %command%)
+# This script and the igdext64.dll it needs, which has the probe built in, are in the debug package only
+# (xess-xmx-linux-<date>-debug.zip; its install.sh installs that igdext64.dll). The regular igdext64.dll has no probe.
 #
 # It turns on, for this launch only:
 #   IGDEXT_TRACE=1            shim trace            -> C:\igdext_trace.log      (prefix)
@@ -73,6 +75,8 @@ done
 echo >&2; echo "xell-probe: what the shim saw" >&2
 grep -a -E 'XELLPROBE|GPU: PCI|device info' "$out/igdext_trace.log" 2>/dev/null | head -60 >&2
 [ -s "$out/igdext_trace.log" ] || echo "  (no igdext_trace.log: the shim is not installed in this prefix; run install.sh / enable.sh)" >&2
+grep -aq 'IGDEXT_XELL_PROBE=.*not read by this' "$out/igdext_trace.log" 2>/dev/null &&
+  echo "  (the regular igdext64.dll is installed, it has no probe: run the debug package's install.sh)" >&2
 
 tar -C "$HOME" -czf "$out.tar.gz" "$(basename "$out")" && rm -rf "$out"
 [ "${XELL_PROBE_KEEP:-0}" = 1 ] || rm -f "$pfx/igdext_trace.log" "$pfx/igdext_xell.log"

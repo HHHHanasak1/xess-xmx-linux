@@ -3,7 +3,8 @@ name: build
 # Builds the binaries from source on every push / pull request and keeps them as workflow artifacts:
 #   igdext64.dll         (shim, MSVC, static runtime), ControlLib.dll, amd_fidelityfx_upscaler_dx12.dll,
 #                        amd_fidelityfx_framegeneration_dx12.dll and dxgi.dll (ffxfg/), libxess_dx11.dll
-#                        (dx11bridge/), vulkan-1.dll (vkwrap/)
+#                        (dx11bridge/), vulkan-1.dll (vkwrap/); igdext64.dll and libxess_dx11.dll also as the debug
+#                        archive's builds, with the developer switches (artifacts igdext64-debug, libxess_dx11-debug)
 #   libvulkan_intel.so   (Mesa ANV with patches/*.patch applied, Arch Linux toolchain; stock-26.3.1: without the XMX
 #                        patches, only the upstream fix 0007),
 #                        the forwarding ICD (icd/) and the bundled libraries (tools/build-deps.sh)
@@ -162,10 +163,33 @@ jobs:
         run: cmake -S shim -B shim/build -G Ninja -DCMAKE_BUILD_TYPE=Release
       - name: build
         run: cmake --build shim/build
+      # the debug package's igdext64.dll: the same with the developer switches of docs/dev/debugging.md (IGDEXT_DEBUG)
+      - name: configure the debug build
+        run: cmake -S shim -B shim/build-debug -G Ninja -DCMAKE_BUILD_TYPE=Release -DIGDEXT_DEBUG=ON
+      - name: build the debug build
+        run: cmake --build shim/build-debug
+      # the regular build does not even hold the names of the developer switches (nor the kernel dump's folder); both
+      # builds export the same functions under the same ordinals
+      - name: developer switches only in the debug build, the same exports in both
+        shell: bash
+        run: |
+          for s in IGDEXT_XELL_PROBE IGDEXT_XELL_TELEMETRY IGDEXT_FAMILY IGDEXT_OPTIONS1 IGDEXT_OPTIONS2 IGDEXT_OPTIONS2_FG \
+                   IGDEXT_GTGEN IGDEXT_GTNAME IGDEXT_EUS IGDEXT_SKIP_SELFTEST igdext_dump; do
+            if grep -aq "$s" shim/build/igdext64.dll; then echo "$s is in the regular igdext64.dll"; exit 1; fi
+            grep -aq "$s" shim/build-debug/igdext64.dll || { echo "$s is not in the debug igdext64.dll"; exit 1; }
+          done
+          exports() { dumpbin -nologo -exports "$1" | tr -d '\r' | awk '/ordinal +hint +RVA +name/ {f = 1; next} /Summary/ {f = 0} f && $1 ~ /^[0-9]+$/ {print $1, $NF}'; }
+          exports shim/build/igdext64.dll > exports.txt
+          exports shim/build-debug/igdext64.dll > exports-debug.txt
+          echo "$(wc -l < exports.txt) exports"; [ -s exports.txt ] && cmp exports.txt exports-debug.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: igdext64
           path: shim/build/igdext64.dll
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: igdext64-debug
+          path: shim/build-debug/igdext64.dll
       # XESS_FG (frame generation override): the stand-in for Intel's Control Library runtime
       - name: ControlLib.dll
         run: |
@@ -206,15 +230,23 @@ jobs:
           cl /nologo /O2 /W3 /MT /LD /EHsc /std:c++17 ffxfg\dxgi_xefg.cpp /Foffxfg\build\ /Fe:ffxfg\build\dxgi.dll
           dumpbin /exports ffxfg\build\dxgi.dll | findstr /c:"CreateDXGIFactory2" /c:"DXGIGetDebugInterface1"
         shell: cmd
-      # XESS=latest for D3D11 games: XeSS for D3D11 on the D3D12 XeSS (dx11bridge/)
+      # XESS=latest for D3D11 games: XeSS for D3D11 on the D3D12 XeSS (dx11bridge/); in build-debug\ the debug package's
+      # libxess_dx11.dll, which also reads XESS_DX11_DUMP (DX11BRIDGE_DEBUG)
       - name: libxess_dx11.dll
         run: |
-          mkdir dx11bridge\build
+          mkdir dx11bridge\build dx11bridge\build-debug
           fxc /nologo /T cs_5_0 /E main /O3 /Vn g_depthCopyCs /Fh dx11bridge\build\depth_copy_cs.h dx11bridge\depth_copy.hlsl || exit /b 1
           rc /nologo /fo dx11bridge\build\version.res dx11bridge\version.rc || exit /b 1
           cl /nologo /O2 /W3 /MT /LD /EHsc /std:c++17 /D_CRT_SECURE_NO_WARNINGS /I dx11bridge\build dx11bridge\xess_dx11.cpp dx11bridge\build\version.res /Fodx11bridge\build\ /Fe:dx11bridge\build\libxess_dx11.dll /link /DEF:dx11bridge\libxess_dx11.def d3d11.lib d3d12.lib dxgi.lib || exit /b 1
-          dumpbin /exports dx11bridge\build\libxess_dx11.dll | findstr /c:"xessD3D11CreateContext" /c:"xessD3D11Execute" /c:"xessD3D11Init" /c:"xessDestroyContext"
+          cl /nologo /O2 /W3 /MT /LD /EHsc /std:c++17 /D_CRT_SECURE_NO_WARNINGS /DDX11BRIDGE_DEBUG /I dx11bridge\build dx11bridge\xess_dx11.cpp dx11bridge\build\version.res /Fodx11bridge\build-debug\ /Fe:dx11bridge\build-debug\libxess_dx11.dll /link /DEF:dx11bridge\libxess_dx11.def d3d11.lib d3d12.lib dxgi.lib || exit /b 1
+          dumpbin /exports dx11bridge\build\libxess_dx11.dll | findstr /c:"xessD3D11CreateContext" /c:"xessD3D11Execute" /c:"xessD3D11Init" /c:"xessDestroyContext" || exit /b 1
+          dumpbin /exports dx11bridge\build-debug\libxess_dx11.dll | findstr /c:"xessD3D11CreateContext" /c:"xessD3D11Execute" /c:"xessD3D11Init" /c:"xessDestroyContext"
         shell: cmd
+      - name: XESS_DX11_DUMP only in the debug libxess_dx11.dll
+        shell: bash
+        run: |
+          if grep -aq XESS_DX11_DUMP dx11bridge/build/libxess_dx11.dll; then echo "XESS_DX11_DUMP is in the regular libxess_dx11.dll"; exit 1; fi
+          grep -aq XESS_DX11_DUMP dx11bridge/build-debug/libxess_dx11.dll
       # XESS=latest for Vulkan games: vulkan-1.dll with XeSS' Intel interfaces (vkwrap/)
       - name: vulkan-1.dll
         run: |
@@ -233,6 +265,10 @@ jobs:
             ffxfg/build/dxgi.dll
             dx11bridge/build/libxess_dx11.dll
             vkwrap/build/vulkan-1.dll
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libxess_dx11-debug
+          path: dx11bridge/build-debug/libxess_dx11.dll
 
   mesa:
     name: mesa ${{ matrix.name }}

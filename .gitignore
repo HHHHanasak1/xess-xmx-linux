@@ -6,6 +6,7 @@ ControlLib.dll
 run/
 release/
 build/
+build-debug/
 shim/build/
 *.zip
 __pycache__/
