@@ -514,3 +514,268 @@ xmx_cml_parse(const uint8_t *img, size_t n, struct xmx_cml *out)
    out->code_size = cs;
    return 1;
 }
+
+/* ---- CMLB: kernels compiled with bindless surfaces (see cmk.h) ---------------------------------------------------
+ * The same zebin reading as xmx_pack (first .text.* kernel, its .ze_info block). The surfaces are the payload
+ * arguments "arg_bypointer ... addrmode: bindless" with addrspace global (a buffer) or image, in argument-index order -
+ * the order of xmx_pack's binding table indices, so surface k is descriptor table k as with the stateful build. */
+
+/* the text of one payload argument entry: from s.p + i up to the next "- arg_type:" or the end */
+static struct xmx_sv
+xmx_arg_entry(struct xmx_sv s, size_t i)
+{
+   const size_t e = xmx_sv_find(s, i + 1, "- arg_type:");
+   return (struct xmx_sv) { s.p + i, (e == XMX_NPOS ? s.n : e) - i };
+}
+
+/* "key:<spaces>(\d+)" or "key:<spaces>(\w+)" inside one entry */
+static bool
+xmx_entry_num(struct xmx_sv e, const char *key, uint64_t *v)
+{
+   const size_t i = xmx_sv_find(e, 0, key);
+   if (i == XMX_NPOS)
+      return false;
+   size_t j = i + strlen(key);
+   return xmx_re_ws(e, &j) && xmx_re_num(e, &j, v);
+}
+
+static bool
+xmx_entry_word(struct xmx_sv e, const char *key, struct xmx_sv *w)
+{
+   const size_t i = xmx_sv_find(e, 0, key);
+   if (i == XMX_NPOS)
+      return false;
+   size_t j = i + strlen(key);
+   return xmx_re_ws(e, &j) && xmx_re_word(e, &j, w);
+}
+
+uint8_t *
+xmx_pack_bindless(const uint8_t *d, size_t n, const uint64_t lws[3], uint32_t grf_bytes, size_t *out_size,
+                  char *err, size_t errlen)
+{
+#define PACK_FAIL(...) do { snprintf(err, errlen, __VA_ARGS__); goto fail; } while (0)
+   char *s = NULL;
+   uint8_t *out = NULL;
+   if (n < 0x40 || memcmp(d, "\x7f" "ELF", 4) != 0)
+      PACK_FAIL("not an ELF file");
+   const uint64_t shoff = xmx_rd_le(d + 0x28, 8);
+   const unsigned shentsize = xmx_rd_le(d + 0x3a, 2), shnum = xmx_rd_le(d + 0x3c, 2),
+                  shstrndx = xmx_rd_le(d + 0x3e, 2);
+   if (shstrndx >= shnum || shentsize < 40)
+      PACK_FAIL("no section name table");
+   for (unsigned k = 0; k < shnum; k++) {
+      const uint64_t o = shoff + (uint64_t)k * shentsize;
+      if (o < shoff || o > n || n - o < 40)
+         PACK_FAIL("section header %u out of the file", k);
+   }
+#define SEC(k, field) xmx_rd_le(d + shoff + (uint64_t)(k) * shentsize + (field), (field) < 8 ? 4 : 8)
+   const uint64_t stroff = SEC(shstrndx, 24);
+   int text = -1, zeinfo = -1;
+   struct xmx_sv kname = { NULL, 0 };
+   for (unsigned k = 0; k < shnum; k++) {
+      const uint64_t no = stroff + SEC(k, 0);
+      if (no < stroff || no >= n)
+         PACK_FAIL("section name %u out of the file", k);
+      const uint8_t *nm = d + no, *end = memchr(nm, 0, n - no);
+      if (!end)
+         PACK_FAIL("section name %u not terminated", k);
+      const size_t len = end - nm;
+      if (!kname.p && len >= 6 && memcmp(nm, ".text.", 6) == 0 && !(len >= 12 && memcmp(nm, ".text.Intel_", 12) == 0))
+         kname = (struct xmx_sv) { (const char *)nm + 6, len - 6 };
+      if (len == 8 && memcmp(nm, ".ze_info", 8) == 0)
+         zeinfo = k;
+   }
+   if (!kname.p)
+      PACK_FAIL("no kernel in the zebin");
+   for (unsigned k = 0; k < shnum; k++) {
+      const uint8_t *nm = d + stroff + SEC(k, 0);
+      if (strlen((const char *)nm) == kname.n + 6 && memcmp(nm, ".text.", 6) == 0 && memcmp(nm + 6, kname.p, kname.n) == 0)
+         text = k;
+   }
+   if (zeinfo < 0 || text < 0)
+      PACK_FAIL("no .ze_info or code");
+   const struct xmx_sv code = xmx_slice(d, n, SEC(text, 24), SEC(text, 32));
+   const struct xmx_sv info = xmx_slice(d, n, SEC(zeinfo, 24), SEC(zeinfo, 32));
+#undef SEC
+   const size_t ki = xmx_sv_find(info, 0, "kernels:");
+   if (ki == XMX_NPOS)
+      PACK_FAIL("no kernels in .ze_info");
+   s = malloc(info.n - ki + 1);
+   if (!s)
+      PACK_FAIL("out of memory");
+   s[0] = '\n';
+   memcpy(s + 1, info.p + ki, info.n - ki);
+   const struct xmx_sv all = { s, info.n - ki + 1 };
+   struct xmx_sv blk = { NULL, 0 };
+   for (size_t from = 0;;) {
+      size_t ms = XMX_NPOS, me = 0;
+      for (size_t i = xmx_sv_find(all, from, "\n  - name:"); i != XMX_NPOS; i = xmx_sv_find(all, i + 1, "\n  - name:")) {
+         size_t j = i + strlen("\n  - name:");
+         if (xmx_re_ws(all, &j)) {
+            ms = i, me = j;
+            break;
+         }
+      }
+      const struct xmx_sv piece = { all.p + from, (ms == XMX_NPOS ? all.n : ms) - from };
+      if (piece.n >= kname.n && memcmp(piece.p, kname.p, kname.n) == 0) {
+         blk = piece;
+         break;
+      }
+      if (ms == XMX_NPOS)
+         break;
+      from = me;
+   }
+   if (!blk.p)
+      PACK_FAIL("kernel %.*s not in .ze_info", (int)kname.n, kname.p);
+   if (xmx_sv_find(blk, 0, "per_thread_memory_buffers") != XMX_NPOS)
+      PACK_FAIL("kernel needs scratch or private memory");
+   if (xmx_sv_find(blk, 0, "binding_table_indices:") != XMX_NPOS)
+      PACK_FAIL("stateful surfaces in a bindless compile (compile script without CM_BINDLESS?)");
+   uint64_t grf = 128, slm = 0, barriers = 0;
+   xmx_re_geti(blk, "grf_count", &grf);
+   xmx_re_geti(blk, "slm_size", &slm);
+   xmx_re_geti(blk, "barrier_count", &barriers);
+   for (unsigned k = 0; k < 3; k++)
+      if (lws[k] > UINT32_MAX)
+         PACK_FAIL("work-group size out of range");
+
+   uint8_t cross[XMX_CMLB_CROSS] = { 0 };
+   uint64_t cross_size = 0;
+   uint32_t gc_off = XMX_NO_GC, sampler = XMX_NO_GC;
+   uint64_t sarg[24], soff[24];
+   uint32_t skind[24];
+   unsigned ns = 0;
+   struct xmx_sv pay = { NULL, 0 }, typ;
+   if (xmx_sv_split1(blk, "payload_arguments:", &pay))
+      pay = xmx_sv_split0(pay, "per_thread_payload_arguments:");
+   uint64_t off, size;
+   for (size_t pos = 0; pay.p && xmx_re_next_arg(pay, &pos, &typ, &off, &size);) {
+      /* the entry this match starts: back to its "- arg_type:" */
+      size_t start = pos;
+      while (start > 0 && !(start + 11 <= pay.n && memcmp(pay.p + start, "- arg_type:", 11) == 0))
+         start--;
+      const struct xmx_sv e = xmx_arg_entry(pay, start);
+      if (size == 0)
+         continue;
+      cross_size = XMX_MAX(cross_size, off > UINT64_MAX - size ? UINT64_MAX : off + size);
+      if (off > sizeof(cross) || size > sizeof(cross) - off)
+         PACK_FAIL("cross-thread argument at %" PRIu64 " out of range", off);
+      if (xmx_sv_eq(typ, "local_size") || xmx_sv_eq(typ, "enqueued_local_size") || xmx_sv_eq(typ, "group_count")) {
+         if (off > sizeof(cross) - 12)
+            PACK_FAIL("cross-thread argument at %" PRIu64 " out of range", off);
+         const bool gc = xmx_sv_eq(typ, "group_count");
+         if (gc)
+            gc_off = (uint32_t)off;
+         for (unsigned k = 0; k < 3; k++)
+            xmx_wr32(cross + off + 4 * k, gc ? 1 : (uint32_t)lws[k]);
+      } else if (xmx_sv_eq(typ, "work_dimensions")) {
+         xmx_wr32(cross + off, lws[2] > 1 ? 3 : (lws[1] > 1 ? 2 : 1));
+      } else if (xmx_sv_eq(typ, "arg_bypointer")) {
+         struct xmx_sv mode, space;
+         uint64_t ai;
+         if (!xmx_entry_word(e, "addrmode:", &mode) || !xmx_entry_word(e, "addrspace:", &space) ||
+             !xmx_entry_num(e, "arg_index:", &ai))
+            PACK_FAIL("argument at %" PRIu64 " without addrmode, addrspace or arg_index", off);
+         if (!xmx_sv_eq(mode, "bindless"))
+            PACK_FAIL("argument %" PRIu64 " is %.*s, not bindless", ai, (int)mode.n, mode.p);
+         /* 8 bytes, or 4 (the images of some kernels compiled with embedded -vc-payload options): the handle is the
+          * low dword either way */
+         if ((size != 8 && size != 4) || off % size)
+            PACK_FAIL("bindless argument %" PRIu64 ": %" PRIu64 " bytes at %" PRIu64, ai, size, off);
+         if (xmx_sv_eq(space, "sampler")) {
+            if (sampler != XMX_NO_GC)
+               PACK_FAIL("more than one sampler");
+            sampler = (uint32_t)off;
+            barriers |= 0x80000000u;
+            continue;
+         }
+         uint32_t kind;
+         if (xmx_sv_eq(space, "image"))
+            kind = XMX_SURF_IMAGE;
+         else if (xmx_sv_eq(space, "global") || xmx_sv_eq(space, "constant"))
+            kind = XMX_SURF_BUFFER;
+         else
+            PACK_FAIL("argument %" PRIu64 ": address space %.*s", ai, (int)space.n, space.p);
+         if (ns == XMX_ARRAY_SIZE(sarg))
+            PACK_FAIL("more than 24 surfaces");
+         unsigned k = ns++;
+         while (k > 0 && sarg[k - 1] > ai) {   /* argument-index order */
+            sarg[k] = sarg[k - 1];
+            soff[k] = soff[k - 1];
+            skind[k] = skind[k - 1];
+            k--;
+         }
+         sarg[k] = ai;
+         soff[k] = off;
+         skind[k] = kind;
+      }
+   }
+   cross_size = cross_size > sizeof(cross) ? UINT64_MAX : (cross_size + 31) / 32 * 32;
+   if (cross_size > sizeof(cross))
+      PACK_FAIL("cross-thread data larger than %zu bytes", sizeof(cross));
+   uint64_t per_size = 0;
+   struct xmx_sv per;
+   if (xmx_sv_split1(blk, "per_thread_payload_arguments:", &per)) {
+      for (size_t pos = 0; xmx_re_next_arg(per, &pos, &typ, &off, &size);)
+         per_size = XMX_MAX(per_size, off > UINT64_MAX - size ? UINT64_MAX : off + size);
+   }
+   if (per_size <= UINT32_MAX)
+      per_size = (per_size + grf_bytes - 1) / grf_bytes * grf_bytes;
+   if (per_size > 4096 || grf > UINT32_MAX || slm > UINT32_MAX || barriers > UINT32_MAX || code.n > UINT32_MAX)
+      PACK_FAIL("header value out of range");
+
+   *out_size = XMX_CMLB_HEADER + code.n;
+   out = calloc(1, *out_size);
+   if (!out)
+      PACK_FAIL("out of memory");
+   memcpy(out, "CMLB", 4);
+   const uint64_t hdr[9] = { code.n, grf, slm, barriers, lws[0], lws[1], lws[2], cross_size, per_size };
+   for (unsigned k = 0; k < 9; k++)
+      xmx_wr32(out + 4 + 4 * k, hdr[k]);
+   memcpy(out + XMX_B_CROSS, cross, sizeof(cross));
+   xmx_wr32(out + XMX_B_NSURF, ns);
+   for (unsigned k = 0; k < ns; k++) {
+      xmx_wr32(out + XMX_B_SLOT + 4 * k, (uint32_t)soff[k]);
+      xmx_wr32(out + XMX_B_KIND + 4 * k, skind[k]);
+   }
+   xmx_wr32(out + XMX_B_SAMPLER, sampler);
+   xmx_wr32(out + XMX_B_GC, gc_off);
+   xmx_wr32(out + XMX_B_FLAGS, XMX_CML_NO_LOAD_PAYLOAD);
+   memcpy(out + XMX_CMLB_HEADER, code.p, code.n);
+   free(s);
+   return out;
+fail:
+   free(s);
+   free(out);
+   return NULL;
+#undef PACK_FAIL
+}
+
+int
+xmx_cmlb_parse(const uint8_t *img, size_t n, struct xmx_cml *out)
+{
+   if (n < XMX_CMLB_HEADER || memcmp(img, "CMLB", 4) != 0)
+      return 0;
+   const uint32_t cs = xmx_rd32(img + XMX_H_CODE_SIZE), cross = xmx_rd32(img + XMX_H_CROSS_SIZE);
+   const uint32_t nsurf = xmx_rd32(img + XMX_B_NSURF);
+   if (cs != n - XMX_CMLB_HEADER || nsurf > 24 || cross > XMX_CMLB_CROSS)
+      return 0;
+   const uint32_t lx = xmx_rd32(img + XMX_H_LWS), ly = xmx_rd32(img + XMX_H_LWS + 4), lz = xmx_rd32(img + XMX_H_LWS + 8);
+   if (!lx || !ly || !lz || lx > 1024 || ly > 1024 || lz > 1024 || (uint64_t)lx * ly * lz > 1024 ||
+       xmx_rd32(img + XMX_H_PER_THREAD) > 4096)
+      return 0;
+   for (uint32_t k = 0; k < nsurf; k++) {
+      const uint32_t slot = xmx_rd32(img + XMX_B_SLOT + 4 * k), kind = xmx_rd32(img + XMX_B_KIND + 4 * k);
+      if (slot % 4 || slot + 4 > cross || (kind != XMX_SURF_IMAGE && kind != XMX_SURF_BUFFER))
+         return 0;
+   }
+   const uint32_t smp = xmx_rd32(img + XMX_B_SAMPLER), gc = xmx_rd32(img + XMX_B_GC);
+   if ((smp != XMX_NO_GC && (smp % 4 || smp + 4 > cross)) || (gc != XMX_NO_GC && (gc % 4 || gc + 12 > cross)))
+      return 0;
+   out->hdr = img;
+   out->gc_off = gc;
+   out->flags = xmx_rd32(img + XMX_B_FLAGS);
+   out->code = img + XMX_CMLB_HEADER;
+   out->code_size = cs;
+   return 1;
+}

@@ -1,0 +1,16 @@
+#version 450
+// The layer's heap-mode template (vkd3d-proton's VK_EXT_descriptor_heap; docs/dev/descriptor-heap-design.md),
+// created with VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT and a descriptor mapping. The layer never runs it; it
+// takes the bind map ANV gives a heap-mode shader from its exported binary: every dword of the push data is read, so
+// that the push buffer holds all 256 bytes and its address is in the inline data; the image comes from the resource
+// heap, so that the heap's surface offset is in the inline data too; gl_NumWorkGroups keeps num_workgroups there.
+// No invocation ids: the driver then generates no local ids (the kernel's prologue makes them).
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform P { uint d[64]; } pc;
+layout(set = 0, binding = 0, r32ui) uniform uimageBuffer img;
+void main() {
+   uint v = gl_NumWorkGroups.x ^ (gl_NumWorkGroups.y << 8) ^ (gl_NumWorkGroups.z << 16);
+   for (uint i = 0u; i < 64u; i++)
+      v = v * 31u + pc.d[i];
+   imageStore(img, int(v & 7u), uvec4(v));
+}

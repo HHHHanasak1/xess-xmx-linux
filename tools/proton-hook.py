@@ -18,6 +18,11 @@
 #   XESS_ASYNC=1 %command%  frame generation's Present on a thread of its own, the game's returns at once (one frame
 #                           in flight): for a game held in Present while the GPU idles (FFX_XEFG_ASYNC=1 for the FSR
 #                           routes, IGDEXT_XEFG_ASYNC=1 for a game's own XeSS-FG; docs/frame-generation.md)
+#   XESS_HEAP=1 %command%   vkd3d-proton in its descriptor heap mode (VK_EXT_descriptor_heap, which the session turns
+#                           off), served by the layer as well: VK_EXT_descriptor_heap is taken out of
+#                           VKD3D_DISABLE_EXTENSIONS (heap_mode). Less CPU time per frame, a little more GPU time in
+#                           XeSS' kernels (docs/launch-options.md). Only for the layer on an unpatched Mesa (stock
+#                           mode, xmx-stock.sh): the patched driver binds the kernels in the classic descriptor heap only
 #   XESS_LOG=1 %command%    the shim's trace and the XeLL, XeSS-FG and ControlLib.dll logs (IGDEXT_TRACE=1
 #                           IGDEXT_XELL_LOG=1 IGDEXT_XEFG_LOG=1 XESS_FG_LOG=1)
 #   XESS_LOG=2 %command%    a whole report: also Proton's log (PROTON_LOG=1; it has the game's stderr, where the
@@ -77,16 +82,18 @@ ALT_EXT = "C:\\windows\\system32\\driverstore\\filerepository\\igd_faux.inf_1"
 FFX_DLLS = (FG_DLL, UPSCALER_DLL, SINGLE_DLL)
 # vkd3d-proton extensions the package turns off (tools/steam-libraries.sh: XMX_VKD3D_OFF): the descriptor buffer and the
 # descriptor heap (vkd3d-proton 3.1+), as the kernel binding code needs vkd3d-proton's classic descriptor heap, and
-# present wait 2 (it crashed frame generation)
-VKD3D_OFF = ("VK_EXT_descriptor_buffer", "VK_EXT_descriptor_heap", "VK_KHR_present_wait2")
+# present wait 2 (it crashed frame generation). The layer serves the descriptor heap mode as well: XESS_HEAP=1 takes
+# that extension out of the list for one game (heap_mode)
+HEAP_EXT = "VK_EXT_descriptor_heap"
+VKD3D_OFF = ("VK_EXT_descriptor_buffer", HEAP_EXT, "VK_KHR_present_wait2")
 # one lock file per run that swapped: its links, one path per line; the run holds an exclusive lock on it until it ends
 LOCKS = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "xess-xmx", "xess-swap")
 # variables for the game: user_settings.py passes its dict in; Proton applies them unless the launch options set them
 SETTINGS = globals().get("SETTINGS", {})
 # what the launch options can say to this script, and the three that change what its routes do: for the log's first
 # line. A run with one of this script's own gets that line also when there is nothing else to say (OWN)
-OPTIONS = ("XESS", "XESS_FG", "XESS_VK", "XESS_LL", "XESS_ASYNC", "XESS_LOG", "FSR", "FSR_FG", "FSR_VENDOR", "OFLOW_FG",
-           "MESA", "IGDEXT_XELL_CAP")
+OPTIONS = ("XESS", "XESS_FG", "XESS_VK", "XESS_LL", "XESS_ASYNC", "XESS_HEAP", "XESS_LOG", "FSR", "FSR_FG", "FSR_VENDOR",
+           "OFLOW_FG", "MESA", "IGDEXT_XELL_CAP")
 OWN = tuple(k for k in OPTIONS if k not in ("XESS_FG", "MESA", "IGDEXT_XELL_CAP"))
 XESS_OPT = "XESS=latest"   # the option the lines about a game's own XeSS name: main() makes it XESS=auto
 _log = None   # the hook's own log: opened by the first line of a run (hook_log), False when it cannot be written
@@ -635,24 +642,68 @@ def add_env(key, value, has):
         say("%s is set in the launch options, so it stays as it is; add %s there" % (key, value))
 
 
+def patched_driver(env):
+    """whether the game runs on one of the package's patched drivers, which inject XeSS' kernels into vkd3d-proton's
+    classic descriptor heap only: always without the layer (patched mode, enable.sh), and with it where the package's
+    Intel driver is in the driver list and MESA does not pick one of its unpatched builds (stock-<version>), e.g.
+    MESA=26.3 in the launch options of a game in a stock-mode session. The layer on an unpatched Mesa (stock mode,
+    xmx-stock.sh with the system's) serves vkd3d-proton's VK_EXT_descriptor_heap mode as well"""
+    if "VK_LAYER_XESS_xmx" not in env.get("VK_LOADER_LAYERS_ENABLE", ""):
+        return True
+    ours = os.path.realpath(os.path.join(PKG, "run", "intel_icd.json"))
+    icds = (env.get("VK_DRIVER_FILES") or env.get("VK_ICD_FILENAMES") or "").split(":")
+    return any(j and os.path.realpath(j) == ours for j in icds) and not env.get("MESA", "").startswith("stock-")
+
+
+def heap_mode(env):
+    """XESS_HEAP=1: whether this game gets vkd3d-proton's VK_EXT_descriptor_heap mode, which the layer on an unpatched
+    Mesa serves as it serves the classic descriptor heap: less CPU time per frame, a little more GPU time in XeSS'
+    kernels (docs/launch-options.md). 0 / off, or unset: no, as without it. Not on a patched driver"""
+    v = os.environ.get("XESS_HEAP", "").lower()
+    if v in ("", "0", "off"):
+        return False
+    if v not in ("1", "on"):
+        say("XESS_HEAP=%s: unknown value (1, 0); ignored" % v)
+        return False
+    if patched_driver(env):
+        say("XESS_HEAP=1: this game runs on the package's patched driver, which binds XeSS' kernels in vkd3d-proton's "
+            "classic descriptor heap only, so %s stays off (the layer on an unpatched Mesa serves both: stock mode, "
+            "xmx-stock.sh)" % HEAP_EXT)
+        return False
+    return True
+
+
 def vkd3d_extensions(s):
     """VKD3D_DISABLE_EXTENSIONS with VKD3D_OFF in it, while the package's driver or layer is on: a value of the user's
-    own (launch options), or install.sh's of an older version, keeps its entries and gets the missing ones added"""
+    own (launch options), or install.sh's of an older version, keeps its entries and gets the missing ones added. With
+    XESS_HEAP=1 (heap_mode) VK_EXT_descriptor_heap is taken out of it instead"""
     env = s.env if s else os.environ
     if not env.get("ANV_CM_KERNEL_DIR") and "VK_LAYER_XESS_xmx" not in env.get("VK_LOADER_LAYERS_ENABLE", ""):
+        if os.environ.get("XESS_HEAP", "") not in ("", "0", "off"):
+            say("XESS_HEAP=%s: the package's driver and layer are off for this game, nothing to do"
+                % os.environ["XESS_HEAP"])
         return   # not installed, or session-check.sh switched to the stock drivers for this session
+    heap = heap_mode(env)
     cur = env.get("VKD3D_DISABLE_EXTENSIONS", "")
     have = [e.strip() for e in cur.replace(";", ",").split(",") if e.strip()]
-    missing = [e for e in VKD3D_OFF if e not in have]
-    if not missing:
+    keep = [e for e in have if not (heap and e == HEAP_EXT)]
+    missing = [e for e in VKD3D_OFF if e not in keep and not (heap and e == HEAP_EXT)]
+    if keep == have and not missing:
         return
     if s:
-        s.env["VKD3D_DISABLE_EXTENSIONS"] = ",".join(have + missing)
-        if cur:
+        s.env["VKD3D_DISABLE_EXTENSIONS"] = ",".join(keep + missing)
+        if cur and missing:
             say("VKD3D_DISABLE_EXTENSIONS=%s: %s added (XeSS' XMX kernels need them)" % (cur, ",".join(missing)))
-    elif cur:
+        if keep != have:
+            say("XESS_HEAP=1: %s taken out of VKD3D_DISABLE_EXTENSIONS (%s): vkd3d-proton runs in its descriptor heap "
+                "mode, the layer serves XeSS' kernels there" % (HEAP_EXT, ",".join(keep + missing)))
+        return
+    if keep != have:
+        say("XESS_HEAP=1: VKD3D_DISABLE_EXTENSIONS=%s is set and cannot be changed here: take %s out of it in the "
+            "launch options" % (cur, HEAP_EXT))
+    if cur and missing:
         say("VKD3D_DISABLE_EXTENSIONS=%s lacks %s: XeSS falls back to DP4a; add them" % (cur, ",".join(missing)))
-    else:
+    elif missing:
         SETTINGS["VKD3D_DISABLE_EXTENSIONS"] = ",".join(missing)
 
 

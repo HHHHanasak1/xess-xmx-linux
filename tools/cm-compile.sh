@@ -16,7 +16,11 @@
 # prologue puts it. It goes in as an internal option because the embedded -vc-payload options of some kernels replace
 # whatever -options says. CM_MAX_GRF=128 (set by the layer on Xe2, whose unpatched driver runs every thread with 128
 # GRF): the kernel's 256-GRF options (-doubleGRF, -ze-exp-register-file-size other than 128,
-# -ze-opt-large-register-file) are dropped, so ocloc compiles it for 128 GRF.
+# -ze-opt-large-register-file) are dropped, so ocloc compiles it for 128 GRF. CM_BINDLESS=1 (CM_OUT_DIR path only, set
+# by the layer for vkd3d-proton's VK_EXT_descriptor_heap mode): surfaces and samplers become bindless handles in the
+# cross-thread data, which the layer's prologue fills in; internal options as well (-ze-opt-use-bindless-buffers,
+# -ze-opt-use-bindless-images; with -options -vc-use-bindless-*, a kernel with embedded -vc-payload options kept its
+# binding-table surfaces).
 set -u
 SPV=$1; OPT=$2; OUT=$3
 case $0 in */*) HERE=${0%/*} ;; *) HERE=. ;; esac
@@ -78,13 +82,19 @@ set +f
 
 if [ -n "${CM_OUT_DIR:-}" ]; then
   W=$CM_OUT_DIR
+  bl=   # CM_BINDLESS as internal options (see above)
+  [ "${CM_BINDLESS:-}" = 1 ] && bl="-ze-opt-use-bindless-buffers -ze-opt-use-bindless-images "
   if [ "${CM_NO_LOAD_PAYLOAD:-}" = 1 ]; then
     "$OCLOC" compile -spirv_input -file "$SPV" -device "$DEV" $REVARG -out_dir "$W" -output k -options "-vc-codegen $fl" \
-      -internal_options "-llvm-options -finalizer-opts=-noLoadPayload" > "$W/ocloc.log" 2>&1
+      -internal_options "$bl-llvm-options -finalizer-opts=-noLoadPayload" > "$W/ocloc.log" 2>&1
     fl="$fl-noLoadPayload "
+  elif [ -n "$bl" ]; then
+    "$OCLOC" compile -spirv_input -file "$SPV" -device "$DEV" $REVARG -out_dir "$W" -output k -options "-vc-codegen $fl" \
+      -internal_options "$bl" > "$W/ocloc.log" 2>&1
   else
     "$OCLOC" compile -spirv_input -file "$SPV" -device "$DEV" $REVARG -out_dir "$W" -output k -options "-vc-codegen $fl" > "$W/ocloc.log" 2>&1
   fi
+  [ "${CM_BINDLESS:-}" = 1 ] && fl="$fl-bindless "
   printf '%s\n%s\n' "$DEV${REV:+ rev $REV}" "$fl" > "$W/info"
   for BIN in "$W"/k_*.bin; do break; done
   if [ ! -s "$BIN" ]; then

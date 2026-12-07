@@ -21,7 +21,7 @@
 static int fails;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
 
-static const struct xmx_dev_info dev = { 0xb080, 64, 0, "xe3" };
+static const struct xmx_dev_info dev = { 0xb080, 64, 0, "xe3", false };
 
 static double
 now(void)

@@ -108,6 +108,49 @@ if [ "${XE2_SET:-1}" != 0 ] && [ -d "$KSET" ] && [ -n "${XMX_IGC_DIR:-}" ] && [ 
 else
   echo "xe2 compile: skipped (XE2_SET=0, or KSET, XMX_IGC_DIR or IGC missing)"
 fi
+# heap mode (vkd3d-proton's VK_EXT_descriptor_heap): every kernel of the folder compiled with bindless surfaces as the
+# layer compiles it there (CM_BINDLESS=1, -noLoadPayload, 128 GRF), packed into its CMLB image, which must have the
+# stateful build's surfaces in the same order (test_heap), and its heap prologue against the assembler (heap_check.py):
+# for Xe3 (ptl, against the -noLoadPayload set) and, after the Xe2 compile above, Battlemage (B580 id) and Lunar Lake
+# (an LNL id), both against the B580 stateful build. HEAP_SET=0 skips it (one ocloc run per kernel and target).
+"${CC[@]}" -o "$O/test_heap" "$T/test_heap.c" "$T/../src/cmk.c" "$T/../src/prologue.c"
+heap_set() { # <label> <stateful set: N/k_*.bin> <isa> <cm-compile.sh variables...>
+  local label=$1 st=$2 isa=$3 H="$O/heap-$1" n=0 ok=0 j=0 s i r; shift 3
+  rm -rf "$H"; mkdir -p "$H"
+  for s in "$KSET"/dyn_*.spv; do
+    i=${s##*/dyn_}; i=${i%.spv}
+    [ -f "$KSET/dyn_$i.opt" ] && ls "$st/$i"/k_*.bin >/dev/null 2>&1 || continue
+    n=$((n + 1)); mkdir -p "$H/$i"
+    (
+      z=$(ls "$st/$i"/k_*.bin | head -1)
+      if env "$@" CM_OUT_DIR="$H/$i" CM_NO_LOAD_PAYLOAD=1 CM_BINDLESS=1 CM_MAX_GRF=128 CM_LOG="$O/compile.log" \
+           /bin/sh "$T/../../tools/cm-compile.sh" "$s" "$KSET/dyn_$i.opt" "$H/$i/ignored.cmk" &&
+         b=$(ls "$H/$i"/k_*.bin 2>/dev/null | head -1) && [ -n "$b" ] && grep -q -e '-bindless' "$H/$i/info" &&
+         "$O/test_heap" --gen "$isa" "$b" "$z" "$KSET/dyn_$i.opt" "$H/$i/k" > "$H/$i/test.txt" 2>&1; then
+        echo ok > "$H/$i/result"
+      else
+        echo "dyn_$i: $(tail -1 "$H/$i/test.txt" 2>/dev/null)" > "$H/$i/result"
+      fi
+    ) &
+    j=$((j + 1)); [ "$j" -lt "$(nproc)" ] || { wait -n || true; j=$((j - 1)); }
+  done
+  wait
+  local packed=()
+  for r in "$H"/*/result; do
+    if [ "$(cat "$r")" = ok ]; then ok=$((ok + 1)); packed+=("${r%/result}/k"); else echo "   heap ($label): $(cat "$r")"; fi
+  done
+  echo "test_heap ($label): $n kernels, $ok packed bindless with the stateful build's surfaces, $((n - ok)) not"
+  [ "$n" -gt 0 ] && python3 "$T/heap_check.py" --gen "$isa" "${packed[@]}" && [ "$ok" = "$n" ]
+}
+if [ "${HEAP_SET:-1}" != 0 ] && [ -d "$KSET" ] && [ -d "$CMK_SET" ] && [ -n "${XMX_IGC_DIR:-}" ] && [ -n "${IGC:-}" ]; then
+  heap_set ptl "$CMK_SET" xe3 CM_DEVICE=ptl
+  if [ -d "$O/xe2set" ]; then
+    heap_set bmg "$O/xe2set" xe2 CM_PCI_ID=0xe20b
+    heap_set lnl "$O/xe2set" xe2 CM_PCI_ID=0x64a0
+  fi
+else
+  echo "test_heap: skipped (HEAP_SET=0, or KSET, CMK_SET, XMX_IGC_DIR or IGC missing)"
+fi
 # the driver's serialized shaders: round trip of exported blobs (TEMPLATES: a folder of *.blob from a Mesa 26.1.2 device)
 B3="$T/../third_party/blake3"
 B3SRC=("$B3/blake3.c" "$B3/blake3_dispatch.c" "$B3/blake3_portable.c")
