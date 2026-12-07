@@ -1,6 +1,6 @@
 # Developer Debugging Reference
 
-This document covers the developer logs, the XeLL (Xe Low Latency) driver-mode probe, and the full environment variable reference across every component of the project.
+This document covers the developer logs, the XeLL (Xe Low Latency) driver-mode probe, the GPU profiling tools of the Vulkan layer, and the full environment variable reference across every component of the project.
 
 For user-facing symptoms, fixes, and quick bug-report instructions, see [../troubleshooting.md](../troubleshooting.md). For Steam launch options, see [../launch-options.md](../launch-options.md). For internal architecture details, see [how-it-works.md](how-it-works.md), and for building from source, see [building.md](building.md).
 
@@ -15,7 +15,7 @@ In the paths below, `<pfx>` is the game's Wine prefix (`<Steam library>/steamapp
 * **XeSS Frame Generation (`libxess_fg.dll` hook):** `IGDEXT_XEFG_LOG=1` writes `C:\igdext_xefg.log` (`<pfx>/drive_c/igdext_xefg.log`). It records XeSS-FG's own internal log via `xefgSwapChainSetLoggingCallback`, `maxSupportedInterpolations` after context creation and initialization, `XESS_FG=5..8` probe results, tagged resource types/formats, camera matrices every 300 frames, and changes to the interpolated frame count.
 * **Control Library (`ControlLib.dll`):** `XESS_FG_LOG=1` (or `IGDEXT_TRACE=1`) writes `C:\igcl_stub.log` (`<pfx>/drive_c/igcl_stub.log`), recording every IGCL call and the `XESS_FG` override value returned for `CTL_3D_FEATURE_FRAME_GENERATION`.
 * **Patched Mesa ANV driver:** `ANV_CM_DEBUG=1` logs each placeholder and kernel injection to the game's `stderr` (and while a kernel is being compiled on first launch or a cache miss, the patched driver prints `ANV CM: compiling kernel` even without `ANV_CM_DEBUG`); `ANV_CM_TRACE=1` logs every dispatch (`ANV CM: walker kernel x,y,z ...` and descriptor heap indices), and `ANV_CM_TRACE=2` also dumps the 16 `RENDER_SURFACE_STATE` dwords of each bound surface. To capture the game's `stderr`, put `exec 2>>/some/file` into the launch wrapper's config, or set `PROTON_LOG=1` (which writes `~/steam-<appid>.log`).
-* **Vulkan layer (`VK_LAYER_XESS_xmx`):** `XMX_LAYER_LOG=1` logs to `stderr`, or `XMX_LAYER_LOG=<path>` appends to that file (self-test results, template round-trips, kernel replacements, and `XMX_LAYER_PROF` GPU profiling tables; the layer logs kernel compiles to `~/.cache/xess-xmx/compile.log`).
+* **Vulkan layer (`VK_LAYER_XESS_xmx`):** `XMX_LAYER_LOG=1` logs to `stderr`, or `XMX_LAYER_LOG=<path>` appends to that file (self-test results, template round-trips, kernel replacements, `XMX_LAYER_PROF` GPU profiling tables, and the lines of the profiling tools of [Section 3](#3-gpu-profiling-with-the-vulkan-layer); the layer logs kernel compiles to `~/.cache/xess-xmx/compile.log`).
 * **Compiler (`tools/cm-compile.sh`, driver, and layer):** `~/.cache/xess-xmx/compile.log` (`CM_LOG` overrides the path). Logs every kernel compile (`cm-compile ok`, `cm-compile FAILED`, `cm-compile PACK FAILED`, `cm-compile TIMEOUT`) with target device, workgroup size, flags, and elapsed time.
 * **Proton hook (`tools/proton-hook.py`):** `~/.cache/xess-xmx/hook-<appid>.log`. `<appid>` is `SteamGameId`, else `SteamAppId`, else `STEAM_COMPAT_APP_ID` (the only one Steam's install-script helper `iscriptevaluator.exe` gets, which Proton runs before a game: it is the run that puts back the files a killed run left), else the name of the executable. Each run with one of the hook's options (or with something to say without one) starts with one line of what it was started with (the time, the Proton, the executable, the launch options the hook reads), followed by the hook's lines: the route `XESS=auto` chose and why, each file it replaced, and that the game's own files are back. The file is emptied when it has passed 200 KB. The same lines go to Proton's own stderr, which is Steam's output (the user journal in SteamOS Game Mode), not the file `PROTON_LOG=1` writes.
 * **Session check (`xess-xmx-check.service`):** `~/.cache/xess-xmx/driver-status` and the user systemd journal (`journalctl --user -u xess-xmx-check`).
@@ -70,7 +70,86 @@ Attach `~/xess-xmx-probe-<date>.tar.gz` to the issue.
 
 ---
 
-## 3. Switches Reference
+## 3. GPU Profiling with the Vulkan Layer
+
+`VK_LAYER_XESS_xmx` (`layer/`) has developer tools that show where a game's GPU time and memory go: the GPU time of every draw and dispatch per pipeline (`layer/src/drawprof.c`), of the other commands and of whole command buffers, and the game's memory by memory type, images and buffers (`layer/src/memstats.c`). They work on any Vulkan driver the layer is loaded on, not only on the GPUs it serves; the timing needs timestamp queries on graphics and compute queues (`timestampComputeAndGraphics`).
+
+All of them are off by default. Each is turned on by its environment variable, which the layer reads once. With none of them set, the layer hands out none of their hooks (`tool_hook` in `layer/src/layer.c`): the draws, the other commands, the memory calls and the creation of images and buffers go straight to the driver, and the layer's own hooks skip the tools' work after a check of a flag.
+
+The layer has to be loaded for the game: in stock mode it is for the whole session; otherwise run the game with `xmx-stock.sh` or with `VK_ADD_LAYER_PATH=<package>/layer VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx` ([layer/README.md](../../layer/README.md)). The log lines need `XMX_LAYER_LOG`. Give the tools absolute paths in a folder that exists and that the game can write to (Steam's container, `pressure-vessel`, sees your home directory), for example in the game's launch options:
+
+```sh
+XMX_LAYER_LOG=/home/<user>/dp/layer.log XMX_LAYER_DRAWPROF=/home/<user>/dp/game.csv XMX_LAYER_DRAWPROF_CMDS=1 %command%
+```
+
+and in a terminal, at the place in the game to measure:
+
+```sh
+touch ~/dp/game.csv.on; sleep 10; rm ~/dp/game.csv.on
+python3 layer/tools/cmds.py ~/dp/game.csv.r1   # about 2 s later
+```
+
+### Draws and Dispatches (`XMX_LAYER_DRAWPROF=<path>`)
+
+* **Recording:** A recording runs while the control file `<path>.on` exists; the layer looks for it at presents, at most every 0.25 s. About 2 s after the file is removed (time for the command buffers recorded until then to be reused, which is when the layer reads their timestamps), the layer writes the totals to `<path>.r<n>`, `n` counting the recordings of the process from 1, and logs `drawprof: <s> s, <n> presents, <n> calls, <ms> ms GPU -> <path>.r<n>`.
+* **What is timed:** The draws (`vkCmdDraw`, `vkCmdDrawIndexed`, their indirect and indirect-count forms, `vkCmdDrawMultiEXT`, `vkCmdDrawMultiIndexedEXT`, `vkCmdDrawIndirectByteCountEXT`, and the mesh shader draws) and the dispatches (`vkCmdDispatch`, `vkCmdDispatchBase`, `vkCmdDispatchIndirect`) recorded into a primary command buffer that was begun while the recording ran, on a queue family with graphics or compute (a copy queue's command buffers are left alone). `vkCmdExecuteGeneratedCommandsEXT` (vkd3d-proton's `ExecuteIndirect`) is timed as one call of the pipeline bound. Each call gets a pair of timestamps at the bottom of the pipe: the first waits for the work recorded before the call, the second for the call. The calls therefore run one after another, each time is that call alone, and the frame rate drops while recording; compare recordings of the same scene with each other, not with the frame rate outside a recording.
+* **Pipelines:** A pipeline is known by its stages' SPIR-V: the 64-bit FNV-1a hash of each shader module's code, as `vkCreateShaderModule` (or the pipeline's stage, for code given inline) passed it on. A pipeline linked from graphics pipeline libraries gets their stages. The layer's own XeSS kernels are timed under the hash of their placeholder module, the small compute shader their pipeline was created from.
+
+The report is a CSV file after three comment lines:
+
+```
+# seconds <s> presents <n> lost <n>
+# untimed: no pipeline <n>, command buffer begun before the recording <n>, secondary <n>
+# generated commands: <n> calls, each timed as one call of the pipeline bound (<n> without one, under no pipeline)
+vs,fs,oth,cs,calls,gpu_us
+<16 hex digits>,<16 hex digits>,<16 hex digits>,<16 hex digits>,<calls>,<microseconds>
+```
+
+* `seconds`, `presents`: the length of the recording. Divide by `presents` for the time per presented frame.
+* `lost`: timestamp pairs that are not in the rows: more calls in one command buffer than its query pool holds (8192 pairs, 16384 with `XMX_LAYER_DRAWPROF_CMDS`), results the driver did not have (a command buffer recorded but never submitted), and with `XMX_LAYER_DRAWPROF_CMDS` the command buffers without their end timestamp.
+* `untimed`: calls seen during the recording that got no pair, by reason: no pipeline bound that the layer saw created (draws with `VK_EXT_shader_object` shaders are not followed: they count under the last pipeline bound), a command buffer begun before the recording started, and secondary command buffers, whose calls are never timed one by one.
+* One row per pipeline with timed calls. `vs`, `fs`: the hashes of the vertex and fragment stages; `oth`: the other graphics stages (tessellation, geometry, task, mesh) combined into one value; `cs`: the compute stage; `0000000000000000`: no such stage, or no SPIR-V seen (a pipeline made from a pipeline binary). `calls`: the timed calls; `gpu_us`: their GPU time in microseconds. A pipeline created twice has two rows with the same hashes. `sort -t, -k6 -g -r <path>.r1 | head -20` lists the most expensive ones.
+* **`XMX_LAYER_DRAWPROF_SPV=<folder>`:** Also writes the SPIR-V of every shader module the layer sees to `<folder>/<hash>.spv` (an existing file is kept), so that a row's shaders can be disassembled (`spirv-dis`) or compiled offline.
+* **`XMX_LAYER_DRAWPROF_TRACE=<hash prefix>`:** Logs the creation of every pipeline with a stage whose hash starts with that prefix (`drawprof trace: pipeline 0x<handle> (device 0x<device>) vs <hash> fs <hash> oth <hash> cs <hash>`) and binds of those pipelines (`drawprof trace: bind #<n> of 0x<handle> in command buffer 0x<handle> (primary <0|1>, timed <0|1>, queue family <f>)`; the first 20 binds of all of them together, then the 33rd, 65th, 129th, ...). It shows whether a shader runs at all, and where.
+* **Cost:** While the variable is set, every draw goes through the layer, every pipeline bind looks the pipeline up, every shader module is hashed when it is created, and every pipeline created keeps a small entry until the process exits. During a recording, every timed call gets two timestamps, and a primary command buffer begun during a recording gets a query pool of 16384 timestamps (32768 with `XMX_LAYER_DRAWPROF_CMDS`) and 64 KiB (128 KiB) of the layer's memory, kept until it is freed; the pool is reset at each begin during a recording.
+* **Limits:** A command buffer that is never begun again, reset or freed (recorded once and submitted every frame) is read only when it is, so its calls are missing from a report written before. A timestamp in a render pass instance with multiview takes one query per view: only `XMX_LAYER_DRAWPROF_CMDS` sees the view mask of `vkCmdBeginRendering` and leaves those draws untimed; multiview in a `VkRenderPass` is not seen.
+
+### Other Commands and Whole Command Buffers (`XMX_LAYER_DRAWPROF_CMDS=1`)
+
+With `XMX_LAYER_DRAWPROF` set, `XMX_LAYER_DRAWPROF_CMDS=1` also times the other commands the same way: barriers, the begins, subpasses and ends of render pass instances, clears, copies, blits, resolves, fills and updates, query and event commands, `vkCmdExecuteCommands` (outside a render pass instance: the secondary command buffers as a whole), conditional rendering, acceleration structure builds and copies, ray tracing, and the preprocessing of generated commands. Each type of command is a pseudo pipeline: `vs`, `fs` and `cs` are `0`, and `oth` is `c0de0000000000<tt>` with the command's type `tt` (the table is `XDP_CMD_TYPES` in `layer/src/drawprof.h`, and the layer logs it at device creation; a command's KHR or EXT alias has its type).
+
+Each timed primary command buffer is also timed as a whole, from right after its begin to its end: `oth` is `c0de00000000<qq>ff` with its queue family `qq` (`ff` for the families from 16 on). The sum of these rows is the GPU time spent in command buffers, a queue at a time (work of two queues that overlaps counts twice). Minus every timed draw, dispatch and command, it leaves what no pair covers: the pipeline filling and draining between the pairs, and secondary command buffers executed inside a render pass instance.
+
+The `untimed` line gets more reasons: `draws/dispatches/commands where no time stamp may go` (in a render pass instance with multiview or with secondary command buffer contents only, or between a suspension and its resumption, where a timestamp may not be written), the commands in command buffers begun before the recording, in secondary command buffers, and in command buffers of a queue family without graphics and compute, and `command buffers without their end (in lost)`: command buffers that ended in a suspended render pass instance or were reset or freed without an end, whose whole time is missing.
+
+Cost: as for `XMX_LAYER_DRAWPROF`, and the other commands go through the layer too; during a recording each of them gets a timestamp pair.
+
+`layer/tools/cmds.py <path>.r<n> [...]` (Python 3; in the repository, not in the release archive) turns these reports into a table per presented frame: calls and microseconds per frame and the share of the whole command buffers for the command buffers (per queue family when there are several), the graphics pipelines, the compute pipelines, the commands with each type, everything timed together, and the remainder (command buffers minus everything timed). Given several reports, it shows each one and then all of them summed. Its notes say when `lost` pairs make the remainder too large (their calls are missing) or too small (command buffers without their end).
+
+### Copies, Fills and Blits One by One (`XMX_LAYER_DRAWPROF_CMDS_TRACE=1`)
+
+With `XMX_LAYER_DRAWPROF_CMDS=1`, `XMX_LAYER_DRAWPROF_CMDS_TRACE=1` logs every fill, update, copy and blit recorded during a recording (at most 300 per type of command and recording), with its parameters:
+
+```
+dpt r<recording> cb=<n>.<i> fam=<queue family> <primary|secondary> timed=<0|1> cs=<compute shader hash|-> <command> <parameters>
+```
+
+`n` numbers the begins of all command buffers from 1, `i` the traced calls after one begin from 0; `cs` is the hash of the compute shader bound at the time, which tells which pass a copy belongs to. A buffer is `0x<handle>(<size>B u0x<usage>)`, an image `0x<handle>(f<VkFormat> <width>x<height>x<depth> m<mip levels> a<array layers> s<samples> u0x<usage>)` followed by its layout in the command (`slay=`, `dlay=`: a `VkImageLayout` value), and `(?)` if the layer did not see it created. `ext=` lists the extents of the first four regions (`+<n>`: more regions). When the command buffer is read, the GPU time of each timed call follows as `dpt cb=<n>.<i> gpu_us=<microseconds>` (`lost` if it could not be read). Cost: the creation and destruction of buffers and images go through the layer too, which keeps their parameters.
+
+### Memory (`XMX_LAYER_MEMSTATS=1`)
+
+`XMX_LAYER_MEMSTATS=1` follows the game's memory: `vkAllocateMemory` and `vkFreeMemory`, the creation and destruction of images and buffers (with their memory requirements), and their binding (`vkBindImageMemory`, `vkBindBufferMemory`, and their `2` forms). At device creation it logs the memory types (`memstats: memory type <t>: flags 0x<flags> DL+HV+HCoh+HCached heap <h>`; `DL` device-local, `HV` host-visible, `HCoh` host-coherent, `HCached` host-cached) and heaps. Every 10 s (at a present), when a device is destroyed, and when the layer is unloaded with objects left, it logs a summary:
+
+* `memstats: == <periodic|device destroyed|exit> #<n> at <s> s: memory <n> allocations <MiB> MiB (dedicated <n> <MiB> MiB); images <n> <MiB> MiB (unbound <n>, sparse <n>); buffers <n> <MiB> MiB (unbound <n>, sparse <n>)`.
+* With `VK_EXT_memory_budget`, each heap's budget and usage as the driver reports them.
+* Per memory type: the allocations (dedicated ones, to images and to buffers; with a device address; exported or imported), the bound images by class (`depth`, `color`, `storage`, `sampled`, `other`: the first of these usages an image has) and the bound buffers by class (`general`: three or more of indirect, index, vertex, uniform and storage; otherwise the first of these; `transfer`: transfer only; `other`), each as `<count>/<MiB>`, with how many have a dedicated allocation, and for images how many were bound to a host-visible type although a device-local type that is not host-visible was allowed (`device-only type allowed`).
+* The 15 largest images: size, handle, memory type, dedicated or placed (with the offset), format (a `VkFormat` value), extent, mip levels, array layers, samples, class, usage and create flags, tiling, the number of formats in its `VkImageFormatListCreateInfo`, the memory types it allows, and whether the driver prefers or requires a dedicated allocation.
+
+The bytes of bound objects are their memory requirements, so objects placed in the same memory (vkd3d-proton's D3D12 heaps) all count. Swap chain images are not seen. Cost: every allocation, binding, and creation and destruction of an image or buffer goes through the layer (a table under a lock, and a `vkGet*MemoryRequirements2` call per image or buffer created), and every summary walks all the records.
+
+---
+
+## 4. Switches Reference
 
 User-facing Steam launch options for a single game are explained in [../launch-options.md](../launch-options.md) and [../frame-generation.md](../frame-generation.md). The tables below list every environment variable and script switch across the project.
 
@@ -183,6 +262,10 @@ The layer is loaded as an explicit layer via `VK_ADD_LAYER_PATH=<package>/layer`
 | `XMX_LAYER_PACE_IMAGES=<n>`, `XMX_LAYER_PACE_K=<k>` | With `XMX_LAYER_PACE`: the swap chain images the layer adds (`0..4`, default `2`), and the spacing factor (above `0.5` up to `1.2`, default `0.97`). |
 | `XMX_LAYER_PACE_LOG=<file>`, `XMX_LAYER_PACE_TRACE=1` | With `XMX_LAYER_PACE`: appends the pacing log to that file (a summary every 2 s); `XMX_LAYER_PACE_TRACE=1` adds one line per present to it. |
 | `XMX_LAYER_FORCE_GRF=256` | On Xe3, compiles every kernel for the register count its options ask for (up to 256 GRF) instead of the default 128, to compare the 256- and 128-GRF builds on one device (their cache files are separate: `*_xe3_*.cml` and `*_xe3-g128_*.cml`). Ignored on Xe2, where an unpatched driver gives every thread 128 GRF. `128` (the default) and any other value change nothing. |
+| `XMX_LAYER_DRAWPROF=<path>` | Developer tool, off by default ([Section 3](#3-gpu-profiling-with-the-vulkan-layer)): the GPU time of every draw and dispatch per pipeline (the SPIR-V hashes of its stages), recorded while `<path>.on` exists and written to `<path>.r<n>`. |
+| `XMX_LAYER_DRAWPROF_SPV=<folder>`, `XMX_LAYER_DRAWPROF_TRACE=<hash prefix>` | With `XMX_LAYER_DRAWPROF`: writes the SPIR-V of every shader module to `<folder>/<hash>.spv`; logs the creation and binds of the pipelines with a stage of that hash. |
+| `XMX_LAYER_DRAWPROF_CMDS=1`, `XMX_LAYER_DRAWPROF_CMDS_TRACE=1` | With `XMX_LAYER_DRAWPROF`: also times the other commands and whole command buffers (`layer/tools/cmds.py` reads the report); with both, logs the parameters and GPU time of every fill, update, copy and blit. |
+| `XMX_LAYER_MEMSTATS=1` | Developer tool, off by default: a summary of the game's memory by memory type, images and buffers in the log every 10 s and when a device is destroyed ([Section 3](#3-gpu-profiling-with-the-vulkan-layer)). |
 | `ANV_CM_SPV_DIR`, `ANV_CM_COMPILE_TIMEOUT`, `CM_LOG`, `CM_DEVICE` | Read by the layer as by the patched driver and `tools/cm-compile.sh` (see their tables). |
 
 ### D3D11 Bridge (`dx11bridge/`), Vulkan Wrapper (`vkwrap/`), and FSR / Optical-Flow DLLs (`ffxfg/`)

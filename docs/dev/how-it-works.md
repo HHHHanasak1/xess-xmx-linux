@@ -248,6 +248,8 @@ On this project's patched driver, the layer does not serve Xe2 at all. That driv
    * The layer tracks bound compute pipelines, descriptor sets, and push constants (the first 256 bytes) per `VkCommandBuffer`.
    * At each `vkCmdDispatch` / `vkCmdDispatchBase` / `vkCmdDispatchIndirect` of a replaced pipeline, `prepare_dispatch` allocates a descriptor set from a per-command-buffer pool list (64 sets per pool, reset when the command buffer or command pool resets), copies the kernel's surfaces from vkd3d's descriptor heap `(heap_set, heap_binding, pc[table_off[i] / 4] + elem[i])` into `(layer_set, binding i)` via `VkCopyDescriptorSet` (and writes or copies the sampler into `binding 32`), and binds the layer's set at `set_index`.
 
+The layer also has developer tools that time a game's draws, dispatches and other commands and follow its memory (`XMX_LAYER_DRAWPROF`, `XMX_LAYER_MEMSTATS`; `layer/src/drawprof.c`, `memstats.c`; [debugging.md](debugging.md#3-gpu-profiling-with-the-vulkan-layer)). They are off by default; with none of their variables set, none of the commands only they need goes through the layer.
+
 ---
 
 ## 7. Frame Generation Overrides (`XESS_FG`) and XeLL Latency Reduction
