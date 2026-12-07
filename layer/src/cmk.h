@@ -43,14 +43,15 @@ struct xmx_cml {
 int xmx_cml_parse(const uint8_t *img, size_t n, struct xmx_cml *out);
 
 /* CMLB (the layer's image of a kernel compiled with bindless surfaces, CM_BINDLESS=1, for vkd3d-proton's
- * VK_EXT_descriptor_heap mode; docs/dev/descriptor-heap-design.md): every surface argument is an 8-byte bindless
- * handle in the cross-thread data (its low dword: the RENDER_SURFACE_STATE offset from the bindless surface state
- * base), the sampler argument a SAMPLER_STATE pointer from the dynamic state base.
+ * VK_EXT_descriptor_heap mode; docs/dev/descriptor-heap-design.md): every surface argument is a bindless handle in
+ * the cross-thread data, 8 bytes (4 for the images of some kernels with embedded -vc-payload options) whose low dword
+ * is the RENDER_SURFACE_STATE offset from the bindless surface state base; the sampler argument a SAMPLER_STATE
+ * pointer from the dynamic state base.
  *      0  "CMLB"
  *   4..39 as the CMK2 header (code size, grf, slm, barriers with bit 31 = samples, lws[3], cross size, per-thread)
  *     40  cross-thread data image [256]
  *    296  nsurf (surface k = the k-th surface argument by argument index = descriptor table k)
- *    300  slot[24]: byte offset of surface k's handle in the cross-thread data
+ *    300  slot[24]: byte offset of surface k's handle (its low dword) in the cross-thread data
  *    396  kind[24]: XMX_SURF_IMAGE or XMX_SURF_BUFFER
  *    492  sampler slot (XMX_NO_GC if none)
  *    496  gc_off, 500 flags (as CML1)

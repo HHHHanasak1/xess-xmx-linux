@@ -493,9 +493,10 @@ xhl_create(VkDevice device, VkPhysicalDevice phys, PFN_vkGetDeviceProcAddr gdpa,
 
    struct line l = { .n = 0 };
    l.s[0] = 0;
-   ap(&l, "heap: capture mode %d (placeholder pipelines in heap mode are logged and left unreplaced%s); the first %u "
-          "dispatches per kernel, descriptor bytes for the first %u; extensions enabled by the application:",
-      cfg_mode, cfg_mode >= 2 ? ", the self-test is answered in heap mode too" : "", cfg_dispatches, cfg_desc);
+   ap(&l, "heap: capture mode %d (placeholder pipelines in heap mode are logged%s); the first %u dispatches per kernel, "
+          "descriptor bytes for the first %u; extensions enabled by the application:",
+      cfg_mode, cfg_mode >= 2 ? ", the self-test is answered in heap mode even where the layer does not serve it" : "",
+      cfg_dispatches, cfg_desc);
    for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
       const char *e = ci->ppEnabledExtensionNames[i];
       if (!strcmp(e, "VK_EXT_descriptor_heap"))
@@ -944,6 +945,15 @@ read_cml(const struct xmx_dev_info *info, const char *hash, struct hpipe *hp, ch
    char dir[600], path[800];
    xmx_cache_path(info, hash, dir, sizeof(dir), path, sizeof(path));
    FILE *f = fopen(path, "rb");
+   /* else the bindless build of the layer's heap mode (CMLB): surface k is table k, element 0, as replace_heap reads
+    * it */
+   struct xmx_dev_info bl = *info;
+   bl.bindless = true;
+   char blpath[800];
+   xmx_cache_path(&bl, hash, dir, sizeof(dir), blpath, sizeof(blpath));
+   const bool cmlb = !f && (f = fopen(blpath, "rb")) != NULL;
+   if (cmlb)
+      snprintf(path, sizeof(path), "%s", blpath);
    if (!f) {
       snprintf(why, whylen, "not in the layer's cache (%s)", path);
       return false;
@@ -965,19 +975,19 @@ read_cml(const struct xmx_dev_info *info, const char *hash, struct hpipe *hp, ch
    }
    fclose(f);
    struct xmx_cml k;
-   const bool ok = img && xmx_cml_parse(img, n, &k);
+   const bool ok = img && (cmlb ? xmx_cmlb_parse(img, n, &k) : xmx_cml_parse(img, n, &k));
    if (ok) {
-      hp->nsurf = xmx_rd32(k.hdr + XMX_H_NSURF);
+      hp->nsurf = xmx_rd32(k.hdr + (cmlb ? XMX_B_NSURF : XMX_H_NSURF));
       if (hp->nsurf > MAXSURF)
          hp->nsurf = MAXSURF;
       hp->sampler = (xmx_rd32(k.hdr + XMX_H_BARRIERS) & 0x80000000u) != 0;
       for (uint32_t s = 0; s < hp->nsurf; s++) {
-         hp->bti[s] = xmx_rd32(k.hdr + XMX_H_BTI + 4 * s);
-         hp->tidx[s] = xmx_rd32(k.hdr + XMX_H_TABLE_IDX + 4 * s);
-         hp->elem[s] = xmx_rd32(k.hdr + XMX_H_ELEM + 4 * s);
+         hp->bti[s] = cmlb ? s + 1 : xmx_rd32(k.hdr + XMX_H_BTI + 4 * s);
+         hp->tidx[s] = cmlb ? s : xmx_rd32(k.hdr + XMX_H_TABLE_IDX + 4 * s);
+         hp->elem[s] = cmlb ? 0 : xmx_rd32(k.hdr + XMX_H_ELEM + 4 * s);
       }
-      snprintf(why, whylen, "cross-thread data %u bytes, group_count %s", xmx_rd32(k.hdr + XMX_H_CROSS_SIZE),
-               k.gc_off == XMX_NO_GC ? "not used" : "used");
+      snprintf(why, whylen, "cross-thread data %u bytes, group_count %s%s", xmx_rd32(k.hdr + XMX_H_CROSS_SIZE),
+               k.gc_off == XMX_NO_GC ? "not used" : "used", cmlb ? " (bindless build)" : "");
    } else {
       snprintf(why, whylen, "cache file does not parse (%s)", path);
    }
@@ -1080,8 +1090,7 @@ xhl_pipeline(struct xheaplog *h, const VkComputePipelineCreateInfo *ci, const ch
                find_map(hp, hp->tidx[s], hp->elem[s], IMG_BITS), find_map(hp, hp->tidx[s], hp->elem[s], BUF_BITS));
          emit(&l);
       } else {
-         hlog("  kernel %s: %s - surfaces not resolved (run the game once without the capture to compile it)",
-              hp->hash, why);
+         hlog("  kernel %s: %s - surfaces not resolved (a run that serves the kernel compiles it)", hp->hash, why);
       }
    }
    if (p) {

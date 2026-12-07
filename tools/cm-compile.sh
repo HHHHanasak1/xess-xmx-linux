@@ -18,7 +18,9 @@
 # GRF): the kernel's 256-GRF options (-doubleGRF, -ze-exp-register-file-size other than 128,
 # -ze-opt-large-register-file) are dropped, so ocloc compiles it for 128 GRF. CM_BINDLESS=1 (CM_OUT_DIR path only, set
 # by the layer for vkd3d-proton's VK_EXT_descriptor_heap mode): surfaces and samplers become bindless handles in the
-# cross-thread data (-vc-use-bindless-buffers -vc-use-bindless-images), which the layer's prologue fills in.
+# cross-thread data, which the layer's prologue fills in; internal options as well (-ze-opt-use-bindless-buffers,
+# -ze-opt-use-bindless-images; with -options -vc-use-bindless-*, a kernel with embedded -vc-payload options kept its
+# binding-table surfaces).
 set -u
 SPV=$1; OPT=$2; OUT=$3
 case $0 in */*) HERE=${0%/*} ;; *) HERE=. ;; esac
@@ -77,16 +79,18 @@ for o in $opts; do
   fl="$fl$o "
 done
 set +f
-if [ "${CM_BINDLESS:-}" = 1 ] && [ -n "${CM_OUT_DIR:-}" ]; then
-  fl="$fl-vc-use-bindless-buffers -vc-use-bindless-images "
-fi
 
 if [ -n "${CM_OUT_DIR:-}" ]; then
   W=$CM_OUT_DIR
+  bl=   # CM_BINDLESS as internal options (see above)
+  [ "${CM_BINDLESS:-}" = 1 ] && bl="-ze-opt-use-bindless-buffers -ze-opt-use-bindless-images "
   if [ "${CM_NO_LOAD_PAYLOAD:-}" = 1 ]; then
     "$OCLOC" compile -spirv_input -file "$SPV" -device "$DEV" $REVARG -out_dir "$W" -output k -options "-vc-codegen $fl" \
-      -internal_options "-llvm-options -finalizer-opts=-noLoadPayload" > "$W/ocloc.log" 2>&1
+      -internal_options "$bl-llvm-options -finalizer-opts=-noLoadPayload" > "$W/ocloc.log" 2>&1
     fl="$fl-noLoadPayload "
+  elif [ -n "$bl" ]; then
+    "$OCLOC" compile -spirv_input -file "$SPV" -device "$DEV" $REVARG -out_dir "$W" -output k -options "-vc-codegen $fl" \
+      -internal_options "$bl" > "$W/ocloc.log" 2>&1
   else
     "$OCLOC" compile -spirv_input -file "$SPV" -device "$DEV" $REVARG -out_dir "$W" -output k -options "-vc-codegen $fl" > "$W/ocloc.log" 2>&1
   fi

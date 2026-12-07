@@ -709,8 +709,6 @@ xmx_kernel_get(const struct xmx_dev_info *dev, const char *sdir, int id, const c
    *img = NULL;
    if (!fresh)
       return false;   /* failed before in this process: marked then */
-   if (dev->bindless)
-      return false;   /* heap mode is an experiment (XMX_LAYER_HEAP_SERVE): it never marks a kernel for the shim */
    char mark[600];
    snprintf(mark, sizeof(mark), "%s/compile_failed.txt", sdir);
    pthread_mutex_lock(&jobs_mtx);   /* one appending thread at a time */

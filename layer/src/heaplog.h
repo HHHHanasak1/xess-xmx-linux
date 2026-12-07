@@ -3,10 +3,11 @@
  * developer tool, only in a layer built with the tools (tools.h).
  * Off unless the variable is set; then:
  *   1: placeholder pipelines that vkd3d-proton creates in heap mode are logged with their create info and the first
- *      dispatches of each kernel with the heaps and push data bound at that moment. They stay as they are: the layer
- *      does not replace them and does not mark them failed.
- *   2: as 1, and the self-test placeholder is answered in heap mode too, so that XeSS takes its XMX path in a capture
- *      run (its kernels then run as the shim's no-op placeholders: the image is wrong, by design).
+ *      dispatches of each kernel with the heaps and push data bound at that moment. The layer serves them as it does
+ *      without the capture (replace_heap), or leaves them as they are with XMX_LAYER_HEAP_SERVE=0.
+ *   2: as 1, and with XMX_LAYER_HEAP_SERVE=0 (or a heap self-test that failed) the self-test placeholder is answered
+ *      in heap mode anyway, so that XeSS takes its XMX path in a capture run (its kernels then run as the shim's no-op
+ *      placeholders: the image is wrong, by design).
  * The lines go to the layer's log (XMX_LAYER_LOG), or to stderr when that is off. */
 #pragma once
 #include <stdbool.h>

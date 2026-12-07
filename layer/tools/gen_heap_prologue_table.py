@@ -2,36 +2,42 @@
 """gen_heap_prologue_table.py <out.inc> - the encodings of the heap-mode prologue's instruction forms
 (prologue_asm.py, "heap-mode prologue") as C tables per IGA platform, as gen_prologue_table.py does for the classic
 prologue: fixed instructions as they are, the forms with an immediate as one encoding plus the byte offset of the
-32-bit immediate. Needs IGC (see prologue_asm.py)."""
+32-bit immediate. Checks with IGA's disassembler that each push data load is the transposed d32 load of its size.
+Needs IGC (see prologue_asm.py)."""
 import sys
 
 import prologue_asm as P
 from gen_prologue_table import TABLES, one, with_imm, arr
 
 
-def table(name, gen, enum):
-    f = [f'   .clr = {{ {", ".join(arr(one(P.hclr(2 + r), gen)) for r in range(4))} }},']
-    for field, form, n in (('imm', P.himm, 64), ('put', P.hput, 64)):
-        encs, offs = [], set()
-        for s in range(n):
-            z, o = with_imm(lambda v, s=s: form(s, v), gen)
-            encs.append(arr(z))
-            offs.add(o)
-        assert len(offs) == 1
-        f.append(f'   .{field} = {{\n      ' + ',\n      '.join(encs) + ' },')
-        f.append(f'   .{field}_off = {offs.pop()},')
+def imm_forms(form, n, gen):
+    """form(i, v) for i < n: the encodings with v = 0 and the one offset of v"""
     encs, offs = [], set()
-    for w in range(64):
-        z, o = with_imm(lambda v, w=w: P.hshl(w, v), gen)
+    for i in range(n):
+        z, o = with_imm(lambda v, i=i: form(i, v), gen)
         encs.append(arr(z))
         offs.add(o)
     assert len(offs) == 1
-    f.append('   .shl = {\n      ' + ',\n      '.join(encs) + ' },')
-    f.append(f'   .shl_off = {offs.pop()},')
+    return encs, offs.pop()
+
+
+def table(name, gen, enum):
+    f = [f'   .clr = {{ {", ".join(arr(one(P.hclr(2 + r), gen)) for r in range(4))} }},']
+    for field, form, n in (('imm', P.himm, 64), ('shl', P.hshl, 64), ('base', P.hbase, 4)):
+        encs, o = imm_forms(form, n, gen)
+        f.append(f'   .{field} = {{\n      ' + ',\n      '.join(encs) + ' },')
+        f.append(f'   .{field}_off = {o},')
+    puts = [arr(one(P.hput2(s, j), gen)) for s in range(64) for j in range(4)]
+    f.append('   .put2 = {\n      ' + ',\n      '.join(puts) + ' },')
     gcs = [arr(one(P.hgc(s, i), gen)) for s in range(64) for i in range(3)]
     f.append('   .gc = {\n      ' + ',\n      '.join(gcs) + ' },')
-    for field, form in (('addr', P.haddr), ('load', P.hload), ('wait', P.hwait), ('addso', P.haddso),
-                        ('tid', P.htid), ('r1clr', P.r1clr)):
+    loads = []
+    for n in P.HLOAD_SIZES:
+        b = one(P.hload(n), gen)
+        assert f'load.ugm.d32x{n}t.a64' in P.disassemble(b, gen), f'push data load of {n} dwords'
+        loads.append(arr(b))
+    f.append('   .load = {\n      ' + ',\n      '.join(loads) + ' },')
+    for field, form in (('addr', P.haddr), ('wait', P.hwait), ('tid', P.htid), ('r1clr', P.r1clr)):
         f.append(f'   .{field} = {arr(one(form(), gen))},')
     for field, form in (('and41', P.hand41), ('shr42', P.hshr42), ('and42', P.hand42), ('shr43', P.hshr43)):
         z, o = with_imm(form, gen)

@@ -8,8 +8,13 @@
  *    a real pipeline from that through VK_KHR_pipeline_binary; its layout is vkd3d's plus one set of the layer's;
  *  - at every dispatch of such a pipeline, fill the layer's set from vkd3d's descriptor heap - surface k is heap
  *    index push_constant[table k] + element - and bind it;
- *  - answer the shim's self-test placeholder (anv_canary) once its own check on this device has passed, so that the
- *    shim uses XeSS' XMX path only when the layer can serve it;
+ *  - vkd3d-proton's VK_EXT_descriptor_heap mode (its default from 3.2 on; replace_heap): the placeholder pipeline has
+ *    no layout, only a descriptor mapping. The kernel is compiled with bindless surfaces, and its prologue computes
+ *    each surface's handle from vkd3d-proton's push data and the resource heap's offset that ANV puts into the inline
+ *    data, so that a dispatch needs nothing from the layer. Its binary is built from a heap-mode template
+ *    (template_heap.comp). XMX_LAYER_HEAP_SERVE=0 leaves such placeholders as they are (debugging);
+ *  - answer the shim's self-test placeholder (anv_canary) once its own check on this device has passed (in heap mode
+ *    also the heap template's), so that the shim uses XeSS' XMX path only when the layer can serve it;
  *  - a Vulkan game with XeSS (vkwrap/, the package's vulkan-1.dll): the same placeholders, made by vkwrap from XeSS'
  *    CM shader modules, in pipeline layouts without sets; their descriptors come from XeSS' descriptor push, which
  *    vkwrap passes on as vkCmdPushDescriptorSetKHR with no layout and set XMX_VK_PUSH_SET (kept here, never passed
@@ -236,9 +241,9 @@ struct xdevice {
    uint64_t ts_mask;            /* the valid bits of a time stamp */
    struct xpace *pace;          /* XMX_LAYER_PACE (pace.c), NULL if off */
    struct xheaplog *heaplog;    /* XMX_LAYER_HEAP_LOG (heaplog.c), NULL if off */
-   /* XMX_LAYER_HEAP_SERVE: kernels in vkd3d-proton's VK_EXT_descriptor_heap mode (bindless, see replace_heap) */
+   /* kernels in vkd3d-proton's VK_EXT_descriptor_heap mode (bindless, see replace_heap) */
    struct xmx_dev_info info_bl; /* info, compiling bindless kernels (CMLB) */
-   bool heap_tested, heap_ok;   /* the heap template (template_heap.comp) was tried / is usable */
+   bool heap_tested, heap_ok;   /* the heap self-test (heap_self_test) was run / has passed */
    uint8_t *heap_data;          /* its exported binary */
    size_t heap_n;
    struct anvbin heap_bin;
@@ -935,29 +940,15 @@ kernel_of(VkPipeline p)
    pipe_cache[s].epoch = e;
    return k;
 }
-/* The self-test placeholder's pipeline layout, as replace() needs it for a kernel: 2 = vkd3d-proton's classic heap (a
- * MUTABLE binding of >= 1000 descriptors) and its one descriptor table in the push constants (the shim's test root
- * signature: one table of one UAV); 1 = no sets and no push constants (vkwrap's test: XeSS' Vulkan push); 0 = neither,
- * e.g. vkd3d-proton on VK_EXT_descriptor_buffer (its heap layout carries DESCRIPTOR_BUFFER_BIT) or VK_EXT_descriptor_heap,
- * whose kernels the layer could not bind. */
-static int
-canary_layout(const VkComputePipelineCreateInfo *ci)
-{
-   const struct xpipelayout *pl = xmap_get(&pipe_layouts, HKEY(ci->layout));
-   if (!pl)
-      return 0;
-   if (pl->nsets == 0)
-      return pl->push_size == 0 ? 1 : 0;
-   for (uint32_t s = 0; s < pl->nsets; s++) {
-      const struct xsetlayout *l = xmap_get(&set_layouts, HKEY(pl->sets[s]));
-      if (l && l->heap_binding != ~0u && !(l->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT))
-         return pl->push_size >= 4 ? 2 : 0;
-   }
-   return 0;
-}
 
-/* a pipeline that vkd3d-proton creates in its VK_EXT_descriptor_heap mode: VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT,
- * or no layout and a descriptor mapping in its stage */
+/* ---- vkd3d-proton's VK_EXT_descriptor_heap mode: its descriptor mappings (docs/dev/descriptor-heap-design.md) ----
+ * A placeholder pipeline in that mode has no layout. Descriptor table t of the root signature is "set t" of the stage's
+ * mapping, its descriptor k binding k, at heap byte offset heapOffset + push[pushOffset] * heapIndexStride +
+ * k * heapArrayStride (HEAP_WITH_PUSH_INDEX); images take the lower half of vkd3d-proton's descriptor, buffers the raw
+ * SSBO in the upper half (a mapping of their own). */
+
+/* a pipeline created in that mode: VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT, or no layout and a descriptor mapping
+ * in its stage */
 static bool
 heap_pipeline(const VkComputePipelineCreateInfo *ci)
 {
@@ -972,10 +963,82 @@ heap_pipeline(const VkComputePipelineCreateInfo *ci)
    return false;
 }
 
-/* heap mode (XMX_LAYER_HEAP_SERVE), below */
-static const char *heap_serve_env(void);
-static bool heap_template(struct xdevice *d);
-static const VkShaderDescriptorSetAndBindingMappingInfoEXT *heap_mapping_info(const VkComputePipelineCreateInfo *ci);
+static const VkShaderDescriptorSetAndBindingMappingInfoEXT *
+heap_mapping_info(const VkComputePipelineCreateInfo *ci)
+{
+   for (const VkBaseInStructure *s = ci->stage.pNext; s; s = s->pNext)
+      if (s->sType == VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT)
+         return (const void *)s;
+   return NULL;
+}
+
+#define HEAP_IMG_BITS (VK_SPIRV_RESOURCE_TYPE_SAMPLED_IMAGE_BIT_EXT | VK_SPIRV_RESOURCE_TYPE_READ_ONLY_IMAGE_BIT_EXT | \
+                       VK_SPIRV_RESOURCE_TYPE_READ_WRITE_IMAGE_BIT_EXT)
+#define HEAP_BUF_BITS (VK_SPIRV_RESOURCE_TYPE_READ_ONLY_STORAGE_BUFFER_BIT_EXT | \
+                       VK_SPIRV_RESOURCE_TYPE_READ_WRITE_STORAGE_BUFFER_BIT_EXT)
+
+/* the mapping of (set, binding) for resources of `bits`; NULL if none */
+static const VkDescriptorSetAndBindingMappingEXT *
+heap_find(const VkShaderDescriptorSetAndBindingMappingInfoEXT *mi, uint32_t set, uint32_t binding, uint32_t bits)
+{
+   for (uint32_t i = 0; i < mi->mappingCount; i++) {
+      const VkDescriptorSetAndBindingMappingEXT *m = &mi->pMappings[i];
+      if (m->descriptorSet == set && binding >= m->firstBinding &&
+          (m->bindingCount == UINT32_MAX || binding - m->firstBinding < m->bindingCount) && (m->resourceMask & bits))
+         return m;
+   }
+   return NULL;
+}
+
+/* a mapping the heap prologue can follow: a push-index table whose index is a dword of the 256 bytes of push data and
+ * whose stride is a power of two (a shift); why says what is wrong otherwise */
+static bool
+heap_push_index_ok(const VkDescriptorSetAndBindingMappingEXT *m, char *why, size_t whylen)
+{
+   if (!m || m->source != VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT) {
+      snprintf(why, whylen, m ? "mapping not HEAP_WITH_PUSH_INDEX (source %d)" : "no mapping for its table",
+               m ? (int)m->source : 0);
+      return false;
+   }
+   const VkDescriptorMappingSourcePushIndexEXT *pi = &m->sourceData.pushIndex;
+   const uint32_t st = pi->heapIndexStride;
+   if (pi->pushOffset % 4 || pi->pushOffset >= 256 || !st || (st & (st - 1))) {
+      snprintf(why, whylen, "push offset %u, stride %u", pi->pushOffset, st);
+      return false;
+   }
+   return true;
+}
+
+/* The self-test placeholder's pipeline layout, as replace() needs it for a kernel: 2 = vkd3d-proton's classic heap (a
+ * MUTABLE binding of >= 1000 descriptors) and its one descriptor table in the push constants (the shim's test root
+ * signature: one table of one UAV); 3 = vkd3d-proton's VK_EXT_descriptor_heap mode, that table a push-index mapping of
+ * set 0 as replace_heap() needs it; 1 = no sets and no push constants (vkwrap's test: XeSS' Vulkan push); 0 = none of
+ * these, e.g. vkd3d-proton on VK_EXT_descriptor_buffer (its heap layout carries DESCRIPTOR_BUFFER_BIT), whose kernels
+ * the layer could not bind. */
+static int
+canary_layout(const VkComputePipelineCreateInfo *ci)
+{
+   if (heap_pipeline(ci)) {
+      const VkShaderDescriptorSetAndBindingMappingInfoEXT *mi = heap_mapping_info(ci);
+      char why[100];
+      return mi && heap_push_index_ok(heap_find(mi, 0, 0, HEAP_BUF_BITS), why, sizeof(why)) ? 3 : 0;
+   }
+   const struct xpipelayout *pl = xmap_get(&pipe_layouts, HKEY(ci->layout));
+   if (!pl)
+      return 0;
+   if (pl->nsets == 0)
+      return pl->push_size == 0 ? 1 : 0;
+   for (uint32_t s = 0; s < pl->nsets; s++) {
+      const struct xsetlayout *l = xmap_get(&set_layouts, HKEY(pl->sets[s]));
+      if (l && l->heap_binding != ~0u && !(l->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT))
+         return pl->push_size >= 4 ? 2 : 0;
+   }
+   return 0;
+}
+
+/* heap mode, below */
+static bool heap_serve_on(void);
+static bool heap_self_test(struct xdevice *d);
 
 static void
 answer_canary(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const struct xmx_placeholder *ph)
@@ -984,23 +1047,35 @@ answer_canary(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const st
    if (!d->ok || !d->dir[0] || (ph->kind == XMX_PH_CANARY && !ph->canary_ok))
       return;
    int lay = canary_layout(ci);
-   if (!lay && heap_serve_env() && heap_pipeline(ci) && heap_mapping_info(ci) && heap_template(d)) {
-      /* XMX_LAYER_HEAP_SERVE: the layer serves kernels in VK_EXT_descriptor_heap mode (replace_heap) */
-      lay = 2;
-      xlog("self-test placeholder in VK_EXT_descriptor_heap mode: answered (XMX_LAYER_HEAP_SERVE=%s)",
-           heap_serve_env());
+   const char *heap_why = NULL;   /* a placeholder in heap mode that is not answered: why */
+   if (lay == 3) {
+      /* VK_EXT_descriptor_heap mode: the kernels are served by replace_heap once the heap self-test has passed */
+      if (!heap_serve_on())
+         heap_why = "heap mode is off (XMX_LAYER_HEAP_SERVE=0)";
+      else if (!heap_self_test(d))
+         heap_why = "the heap self-test failed";
+      lay = heap_why ? 0 : 2;
+      if (lay)
+         xlog("self-test placeholder in vkd3d-proton's VK_EXT_descriptor_heap mode: heap self-test passed");
+   } else if (!lay && heap_pipeline(ci)) {
+      heap_why = "its descriptor mapping has no push-index table for a buffer in set 0";
    }
-   if (!lay && d->heaplog && xhl_mode() >= 2 && heap_pipeline(ci)) {
+   if (!lay && heap_why && d->heaplog && xhl_mode() >= 2) {
       /* a capture run only: the kernels are not replaced in heap mode, they run as the shim's no-op placeholders */
       lay = 2;
-      xlog("self-test placeholder in VK_EXT_descriptor_heap mode answered for a capture (XMX_LAYER_HEAP_LOG=2): XeSS "
-           "takes its XMX path, its kernels stay the shim's placeholders (wrong image)");
+      xlog("self-test placeholder in VK_EXT_descriptor_heap mode answered for a capture (XMX_LAYER_HEAP_LOG=2, %s): "
+           "XeSS takes its XMX path, its kernels stay the shim's placeholders (wrong image)", heap_why);
+   }
+   if (!lay && heap_why) {
+      xlog("self-test placeholder in vkd3d-proton's VK_EXT_descriptor_heap mode NOT answered: %s. XeSS uses its DP4a "
+           "path", heap_why);
+      return;
    }
    if (!lay) {
       const struct xpipelayout *pl = xmap_get(&pipe_layouts, HKEY(ci->layout));
       xlog("self-test placeholder NOT answered: its pipeline layout (%d sets, %u bytes of push constants) has no "
-           "vkd3d-style descriptor heap - VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_buffer,VK_EXT_descriptor_heap "
-           "set? XeSS uses its DP4a path", pl ? (int)pl->nsets : -1, pl ? pl->push_size : 0);
+           "vkd3d-style descriptor heap - VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_buffer set? XeSS uses its DP4a "
+           "path", pl ? (int)pl->nsets : -1, pl ? pl->push_size : 0);
       return;
    }
    char mark[600];
@@ -1249,27 +1324,19 @@ replace(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const struct x
    return p;
 }
 
-/* ---- vkd3d-proton's VK_EXT_descriptor_heap mode (XMX_LAYER_HEAP_SERVE; docs/dev/descriptor-heap-design.md) ----
- * An experiment, off by default. vkd3d-proton gives a placeholder pipeline no layout, only a descriptor mapping:
- * descriptor table t is "set t", whose descriptors are at heap offset heapOffset + push[pushOffset] * stride. The
- * kernel is compiled with bindless surfaces (CMLB), and its prologue computes each surface's handle from the push
- * data, the resource heap's offset ANV puts into the inline data and the mapping's constants (prologue.h), so that a
- * dispatch needs nothing from the layer. The kernel's binary is built from a heap-mode template (template_heap.comp).
- * XMX_LAYER_HEAP_SERVE=all serves every kernel, a list of kernel hashes serves those; the others stay the shim's
- * placeholders. The self-test is answered in heap mode once the heap template is usable. A kernel is never marked
- * failed here. */
-static const char *
-heap_serve_env(void)
+/* ---- vkd3d-proton's VK_EXT_descriptor_heap mode (docs/dev/descriptor-heap-design.md) ----
+ * vkd3d-proton gives a placeholder pipeline no layout, only a descriptor mapping (heap_mapping_info above). The kernel
+ * is compiled with bindless surfaces (CMLB), and its prologue computes each surface's handle from the push data, the
+ * resource heap's offset ANV puts into the inline data and the mapping's constants (prologue.h), so that a dispatch
+ * needs nothing from the layer. The kernel's binary is built from a heap-mode template (template_heap.comp), which the
+ * heap self-test checks before the shim's self-test is answered in this mode. A kernel the layer cannot bind is listed
+ * in compile_failed.txt as in the classic path. XMX_LAYER_HEAP_SERVE=0 (debugging) leaves every placeholder of this
+ * mode as it is, unanswered and unmarked: XeSS then uses its DP4a path. */
+static bool
+heap_serve_on(void)
 {
    const char *e = getenv("XMX_LAYER_HEAP_SERVE");
-   return e && *e && strcmp(e, "0") ? e : NULL;
-}
-
-static bool
-heap_serves(const char *hash)
-{
-   const char *e = heap_serve_env();
-   return e && (!strcmp(e, "all") || (hash && hash[0] && strstr(e, hash)));
+   return !e || strcmp(e, "0") != 0;
 }
 
 /* XMX_LAYER_HEAP_DUMP=1 (a layer built with the developer tools, tools.h): the heap template's exported binary and the
@@ -1295,9 +1362,12 @@ heap_dump(const char *what, const uint8_t *d, size_t n)
    }
 }
 
-/* the heap template, made and checked once per device; false if heap mode cannot be served on it */
+/* The heap self-test, once per device (after the classic one): the heap template's exported binary round-trips, its
+ * bind map is the one the heap prologue needs (anvbin_heap_template: the heap binding mode, the push data address and
+ * the heap's surface offset inline, the whole client push data in the push buffer), and a pipeline can be created from
+ * a kernel binary written the way replace_heap writes them. false if heap mode cannot be served on this device. */
 static bool
-heap_template(struct xdevice *d)
+heap_self_test(struct xdevice *d)
 {
    mtx_lock(&d->mtx);
    if (d->heap_tested) {
@@ -1385,15 +1455,40 @@ heap_template(struct xdevice *d)
       snprintf(why, sizeof(why), "heap template's bind map is not the expected one");
       goto out;
    }
+   {
+      /* a kernel's binary as replace_heap writes it, with the template's code standing in for a kernel's (the
+       * pipeline is never dispatched): one work item of 128 GRF, no group_count, no sampler */
+      uint8_t hdr[XMX_CMLB_HEADER] = { 0 };
+      const uint32_t grf = 128, one = 1;
+      memcpy(hdr + XMX_H_GRF, &grf, 4);
+      for (unsigned i = 0; i < 3; i++)
+         memcpy(hdr + XMX_H_LWS + 4 * i, &one, 4);
+      const struct xmx_cml k = { hdr, XMX_NO_GC, XMX_CML_NO_LOAD_PAYLOAD, d->heap_bin.code, d->heap_bin.code_len };
+      const struct anvbin_kernel kc = { &k, d->heap_bin.code, d->heap_bin.code_len, 0, 0, false, 0 };
+      struct anvbin b;
+      VkResult pr = VK_ERROR_UNKNOWN;
+      if (!anvbin_kernel_heap(&d->heap_bin, &kc, d->heap_so, &b, err, sizeof(err))) {
+         snprintf(why, sizeof(why), "heap kernel binary: %s", err);
+         goto out;
+      }
+      size_t bn;
+      uint8_t *bd = anvbin_write(&b, &bn);
+      VkPipeline tp = bd ? create_from_binary(d, bd, bn, VK_NULL_HANDLE, &pr) : VK_NULL_HANDLE;
+      free(bd);
+      if (!tp) {
+         snprintf(why, sizeof(why), "pipeline from a heap kernel binary: %d", pr);
+         goto out;
+      }
+      d->DestroyPipeline(d->handle, tp, NULL);
+   }
    d->heap_ok = true;
 out:
    if (p)
       d->DestroyPipeline(d->handle, p, NULL);
    d->info_bl = d->info;
    d->info_bl.bindless = true;
-   xlog("heap mode (XMX_LAYER_HEAP_SERVE=%s): %s%s%s (heap template %zu bytes: %s; surfaces offset inline id %u)",
-        heap_serve_env() ? heap_serve_env() : "", d->heap_ok ? "served" : "NOT served: ", why, "", d->heap_n,
-        info[0] ? info : "-", d->heap_so);
+   xlog("heap self-test %s%s (heap template %zu bytes: %s; surfaces offset inline id %u)",
+        d->heap_ok ? "passed" : "FAILED: ", why, d->heap_n, info[0] ? info : "-", d->heap_so);
    const bool ok = d->heap_ok;
    mtx_unlock(&d->mtx);
    return ok;
@@ -1485,43 +1580,20 @@ heap_sampler(struct xdevice *d, const VkSamplerCreateInfo *sci, char *why, size_
    return (uint32_t)(d->smp_va + 64 * i - d->L->dyn_state_base);
 }
 
-static const VkShaderDescriptorSetAndBindingMappingInfoEXT *
-heap_mapping_info(const VkComputePipelineCreateInfo *ci)
-{
-   for (const VkBaseInStructure *s = ci->stage.pNext; s; s = s->pNext)
-      if (s->sType == VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT)
-         return (const void *)s;
-   return NULL;
-}
-
-#define HEAP_IMG_BITS (VK_SPIRV_RESOURCE_TYPE_SAMPLED_IMAGE_BIT_EXT | VK_SPIRV_RESOURCE_TYPE_READ_ONLY_IMAGE_BIT_EXT | \
-                       VK_SPIRV_RESOURCE_TYPE_READ_WRITE_IMAGE_BIT_EXT)
-#define HEAP_BUF_BITS (VK_SPIRV_RESOURCE_TYPE_READ_ONLY_STORAGE_BUFFER_BIT_EXT | \
-                       VK_SPIRV_RESOURCE_TYPE_READ_WRITE_STORAGE_BUFFER_BIT_EXT)
-
-/* the mapping of (set, binding) for resources of `bits`; NULL if none */
-static const VkDescriptorSetAndBindingMappingEXT *
-heap_find(const VkShaderDescriptorSetAndBindingMappingInfoEXT *mi, uint32_t set, uint32_t binding, uint32_t bits)
-{
-   for (uint32_t i = 0; i < mi->mappingCount; i++) {
-      const VkDescriptorSetAndBindingMappingEXT *m = &mi->pMappings[i];
-      if (m->descriptorSet == set && binding >= m->firstBinding &&
-          (m->bindingCount == UINT32_MAX || binding - m->firstBinding < m->bindingCount) && (m->resourceMask & bits))
-         return m;
-   }
-   return NULL;
-}
-
-/* the replacement pipeline of a kernel placeholder in heap mode; VK_NULL_HANDLE leaves the placeholder as it is */
+/* The replacement pipeline of a kernel placeholder in heap mode; VK_NULL_HANDLE leaves the placeholder as it is. As in
+ * replace(): a kernel the layer cannot bind is marked failed for the shim's next launch, a failed compile is marked by
+ * xmx_kernel_get, and nothing is marked on a device whose self-test (here: also the heap self-test) did not pass, as
+ * the shim then got no answer in this mode. */
 static VkPipeline
 replace_heap(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const struct xmx_placeholder *ph)
 {
    self_test(d);
-   if (!d->ok || !heap_serves(ph->hash) || !heap_template(d))
+   if (!d->ok || !heap_self_test(d))
       return VK_NULL_HANDLE;
    const VkShaderDescriptorSetAndBindingMappingInfoEXT *mi = heap_mapping_info(ci);
    if (!mi) {
       xlog("kernel %s (heap mode): no descriptor mapping in the stage", ph->hash);
+      mark_failed(d, ph);
       return VK_NULL_HANDLE;
    }
    char name[32];
@@ -1532,12 +1604,13 @@ replace_heap(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const str
    uint8_t *img = NULL;
    size_t in;
    if (!xmx_kernel_get(&d->info_bl, d->dir, ph->dyn_id, name, ph->hash, &img, &in)) {
-      xlog("kernel %s (heap mode): bindless compile failed (compile.log)", ph->hash);
+      xlog("kernel %s (heap mode): compile failed", ph->hash);
       return VK_NULL_HANDLE;
    }
    struct xmx_cml k;
-   if (!xmx_cmlb_parse(img, in, &k)) {
+   if (!xmx_cmlb_parse(img, in, &k)) {   /* xmx_kernel_get checked it already */
       xlog("kernel %s (heap mode): bad CMLB image", ph->hash);
+      mark_failed(d, ph);
       free(img);
       return VK_NULL_HANDLE;
    }
@@ -1548,17 +1621,13 @@ replace_heap(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const str
    for (uint32_t s = 0; s < nsurf && !why[0]; s++) {
       const bool image = xmx_rd32(k.hdr + XMX_B_KIND + 4 * s) == XMX_SURF_IMAGE;
       const VkDescriptorSetAndBindingMappingEXT *m = heap_find(mi, s, 0, image ? HEAP_IMG_BITS : HEAP_BUF_BITS);
-      if (!m || m->source != VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT) {
-         snprintf(why, sizeof(why), "surface %u (%s): %s", s, image ? "image" : "buffer",
-                  m ? "mapping not HEAP_WITH_PUSH_INDEX" : "no mapping for its table");
+      char mw[100];
+      if (!heap_push_index_ok(m, mw, sizeof(mw))) {
+         snprintf(why, sizeof(why), "surface %u (%s): %s", s, image ? "image" : "buffer", mw);
          break;
       }
       const VkDescriptorMappingSourcePushIndexEXT *pi = &m->sourceData.pushIndex;
       const uint32_t st = pi->heapIndexStride;
-      if (pi->pushOffset % 4 || pi->pushOffset >= 256 || !st || (st & (st - 1))) {
-         snprintf(why, sizeof(why), "surface %u: push offset %u, stride %u", s, pi->pushOffset, st);
-         break;
-      }
       unsigned sh = 0;
       while ((1u << sh) < st)
          sh++;
@@ -1600,13 +1669,15 @@ replace_heap(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const str
          uint8_t *bd = anvbin_write(&b, &bn);
          VkResult r = VK_ERROR_UNKNOWN;
          static atomic_bool dumped;
-         if (bd && heap_dump_on() && bn > 8 + cn && !atomic_exchange(&dumped, true)) {
-            /* the serialized form: stage, code size, code (prologue first), then prog_data and the bind map */
+         /* the serialized form: stage, code size, code (prologue first), then prog_data and the bind map; 27.0:
+          * stage, intel_shader_info, code size, code, then the relocation count and the bind map (layouts.h) */
+         const size_t at = d->L->info_first ? ((4 + d->L->pd_size + 3) & ~(size_t)3) + 4 : 8;
+         if (bd && heap_dump_on() && bn > at + cn && !atomic_exchange(&dumped, true)) {
             char what[64];
             snprintf(what, sizeof(what), "kernel %s prologue", ph->hash);
-            heap_dump(what, bd + 8, cn - k.code_size);
+            heap_dump(what, bd + at, cn - k.code_size);
             snprintf(what, sizeof(what), "kernel %s after the code", ph->hash);
-            heap_dump(what, bd + 8 + cn, bn - 8 - cn);
+            heap_dump(what, bd + at + cn, bn - at - cn);
          }
          if (bd)
             p = create_from_binary(d, bd, bn, VK_NULL_HANDLE, &r);
@@ -1621,6 +1692,7 @@ replace_heap(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const str
    free(img);
    if (!p) {
       xlog("kernel %s (heap mode): not replaced (%s)", ph->hash, why);
+      mark_failed(d, ph);
       return VK_NULL_HANDLE;
    }
    struct xkernel *kr = calloc(1, sizeof(*kr));
@@ -1714,18 +1786,18 @@ create_compute(struct xdevice *d, VkDevice device, VkPipelineCache cache, uint32
    VkResult res = VK_SUCCESS;
    for (uint32_t i = 0; i < n; i++) {
       out[i] = VK_NULL_HANDLE;
-      /* vkd3d-proton's VK_EXT_descriptor_heap mode: XMX_LAYER_HEAP_SERVE replaces the kernels there (replace_heap);
-       * XMX_LAYER_HEAP_LOG logs those placeholders and leaves the others as they are - not replaced, not marked
-       * failed (a capture must not change the next normal launch) */
+      /* vkd3d-proton's VK_EXT_descriptor_heap mode: replace_heap; with XMX_LAYER_HEAP_SERVE=0 those placeholders are
+       * left as they are, not replaced and not marked failed (a debugging run must not change the next launch).
+       * XMX_LAYER_HEAP_LOG logs them either way. */
       const bool heap = ph[i].kind != XMX_PH_NONE && heap_pipeline(&cis[i]);
       const bool hcap = d->heaplog && heap;
       if (ph[i].kind == XMX_PH_CANARY || ph[i].kind == XMX_PH_LEGACY_CANARY)
          answer_canary(d, &cis[i], &ph[i]);
       if (ph[i].kind == XMX_PH_KERNEL || ph[i].kind == XMX_PH_LEGACY_KERNEL) {
-         if (heap && heap_serve_env())
-            out[i] = replace_heap(d, &cis[i], &ph[i]);
-         else if (!hcap)
+         if (!heap)
             out[i] = replace(d, &cis[i], &ph[i]);
+         else if (heap_serve_on())
+            out[i] = replace_heap(d, &cis[i], &ph[i]);
          if (out[i] && hcap)
             heap_capture(d, &cis[i], &ph[i], out[i], VK_SUCCESS);   /* served: its dispatches logged too */
       }

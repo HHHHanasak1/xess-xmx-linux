@@ -678,7 +678,9 @@ xmx_pack_bindless(const uint8_t *d, size_t n, const uint64_t lws[3], uint32_t gr
             PACK_FAIL("argument at %" PRIu64 " without addrmode, addrspace or arg_index", off);
          if (!xmx_sv_eq(mode, "bindless"))
             PACK_FAIL("argument %" PRIu64 " is %.*s, not bindless", ai, (int)mode.n, mode.p);
-         if (size != 8 || off % 8)
+         /* 8 bytes, or 4 (the images of some kernels compiled with embedded -vc-payload options): the handle is the
+          * low dword either way */
+         if ((size != 8 && size != 4) || off % size)
             PACK_FAIL("bindless argument %" PRIu64 ": %" PRIu64 " bytes at %" PRIu64, ai, size, off);
          if (xmx_sv_eq(space, "sampler")) {
             if (sampler != XMX_NO_GC)
@@ -764,11 +766,11 @@ xmx_cmlb_parse(const uint8_t *img, size_t n, struct xmx_cml *out)
       return 0;
    for (uint32_t k = 0; k < nsurf; k++) {
       const uint32_t slot = xmx_rd32(img + XMX_B_SLOT + 4 * k), kind = xmx_rd32(img + XMX_B_KIND + 4 * k);
-      if (slot % 8 || slot + 8 > cross || (kind != XMX_SURF_IMAGE && kind != XMX_SURF_BUFFER))
+      if (slot % 4 || slot + 4 > cross || (kind != XMX_SURF_IMAGE && kind != XMX_SURF_BUFFER))
          return 0;
    }
    const uint32_t smp = xmx_rd32(img + XMX_B_SAMPLER), gc = xmx_rd32(img + XMX_B_GC);
-   if ((smp != XMX_NO_GC && (smp % 8 || smp + 8 > cross)) || (gc != XMX_NO_GC && (gc % 4 || gc + 12 > cross)))
+   if ((smp != XMX_NO_GC && (smp % 4 || smp + 4 > cross)) || (gc != XMX_NO_GC && (gc % 4 || gc + 12 > cross)))
       return 0;
    out->hdr = img;
    out->gc_off = gc;

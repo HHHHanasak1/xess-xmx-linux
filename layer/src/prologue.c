@@ -112,12 +112,14 @@ struct hpro_table {
    uint8_t clr[4][16];            /* r2..r5 = 0 */
    uint8_t imm[64][16];           /* dword i of r2..r5 = immediate */
    unsigned imm_off;
-   uint8_t put[64][16];           /* dword i of r2..r5 = r24.0 + immediate */
-   unsigned put_off;
    uint8_t shl[64][16];           /* r24.0 = push dword w (r20..r23) << immediate */
    unsigned shl_off;
+   uint8_t base[4][16];           /* r25.j = r1.3 (the heap's surface offset) + immediate */
+   unsigned base_off;
+   uint8_t put2[64 * 4][16];      /* [slot * 4 + j]: dword slot of r2..r5 = r24.0 + r25.j */
    uint8_t gc[64 * 3][16];        /* [slot * 3 + i]: dword slot of r2..r5 = num_workgroups[i] (r1.i) */
-   uint8_t addr[16], load[16], wait[16], addso[16], tid[16], r1clr[16];
+   uint8_t load[8][16];           /* r20.. = the first 1, 2, 3, 4, 8, 16, 32 or 64 push dwords */
+   uint8_t addr[16], wait[16], tid[16], r1clr[16];
    uint8_t and41[16], shr42[16], and42[16], shr43[16];
    unsigned and41_off, shr42_off, and42_off, shr43_off;
    uint8_t lid[3][16];
@@ -147,10 +149,40 @@ xmx_heap_full_code(const struct xmx_cml *k, const struct xmx_heap_surf *surf, ui
    for (uint32_t s = 0; s < nsurf; s++)
       if (surf[s].dword >= 64 || surf[s].shift > 31 || xmx_rd32(h + XMX_B_SLOT + 4 * s) / 4 >= nreg * 16)
          return NULL;
-   const size_t max = 16 * (4 + 64 + 3 + 3 + 3 * nsurf + 1 + 9);
+   /* the push data load: the fewest dwords that hold every table's index */
+   static const unsigned sizes[8] = { 1, 2, 3, 4, 8, 16, 32, 64 };
+   unsigned need = 1, li = 0;
+   for (uint32_t s = 0; s < nsurf; s++)
+      if (surf[s].dword + 1 > need)
+         need = surf[s].dword + 1;
+   while (sizes[li] < need)
+      li++;
+   /* the handles' bases surfaces_offset + constant, one per distinct constant (vkd3d-proton: images, raw buffers) */
+   uint32_t consts[4];
+   unsigned nc = 0, ci[24];
+   for (uint32_t s = 0; s < nsurf; s++) {
+      unsigned j = 0;
+      while (j < nc && consts[j] != surf[s].constant)
+         j++;
+      if (j == nc) {
+         if (nc == 4)
+            return NULL;
+         consts[nc++] = surf[s].constant;
+      }
+      ci[s] = j;
+   }
+   const size_t max = 16 * (2 + 4 + 4 + 64 + 3 + 1 + 9 + 1 + 2 * nsurf);
    uint8_t *buf = malloc(max + k->code_size), *p = buf;
    if (!buf)
       return NULL;
+   if (nsurf) {
+      /* the load first: its latency is spent on the cross-thread data and the local ids. r1.3 is read here, before
+       * the local ids overwrite r1 */
+      put(&p, T->addr);
+      put(&p, T->load[li]);
+      for (unsigned j = 0; j < nc; j++)
+         put_imm(&p, T->base[j], T->base_off, consts[j]);
+   }
    for (unsigned r = 0; r < nreg; r++)
       put(&p, T->clr[r]);
    for (unsigned i = 0; i < nreg * 16; i++) {
@@ -161,16 +193,6 @@ xmx_heap_full_code(const struct xmx_cml *k, const struct xmx_heap_surf *surf, ui
    if (k->gc_off != XMX_NO_GC)
       for (unsigned i = 0; i < 3; i++)
          put(&p, T->gc[(k->gc_off / 4 + i) * 3 + i]);
-   if (nsurf) {
-      put(&p, T->addr);
-      put(&p, T->load);
-      put(&p, T->wait);
-      for (uint32_t s = 0; s < nsurf; s++) {
-         put_imm(&p, T->shl[surf[s].dword], T->shl_off, surf[s].shift);
-         put(&p, T->addso);
-         put_imm(&p, T->put[xmx_rd32(h + XMX_B_SLOT + 4 * s) / 4], T->put_off, surf[s].constant);
-      }
-   }
    if (smp != XMX_NO_GC)
       put_imm(&p, T->imm[smp / 4], T->imm_off, sampler_handle);
    put(&p, T->tid);
@@ -181,6 +203,14 @@ xmx_heap_full_code(const struct xmx_cml *k, const struct xmx_heap_surf *surf, ui
    put_imm(&p, T->shr43, T->shr43_off, (uint32_t)sxy);
    for (unsigned i = 0; i < 3; i++)
       put(&p, T->lid[i]);
+   if (nsurf) {
+      /* the push data has arrived: each handle is (push dword << shift) + its base */
+      put(&p, T->wait);
+      for (uint32_t s = 0; s < nsurf; s++) {
+         put_imm(&p, T->shl[surf[s].dword], T->shl_off, surf[s].shift);
+         put(&p, T->put2[xmx_rd32(h + XMX_B_SLOT + 4 * s) / 4 * 4 + ci[s]]);
+      }
+   }
    memcpy(p, k->code, k->code_size);
    *n = (size_t)(p - buf) + k->code_size;
    return buf;
