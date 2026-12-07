@@ -5,7 +5,7 @@
  * compiled for. The layer still compiles every kernel for 128 GRF there: a thread with 256 GRF leaves the EU room for
  * fewer threads, and XeSS' 256-GRF SR kernels run 16-18 % faster at 128 GRF on an Arc B390 (Cyberpunk 2077 benchmark,
  * XMX_LAYER_PROF=1; XeSS SR + FG 3.94 -> 3.72 ms per rendered frame) with the same output.
- * XMX_LAYER_FORCE_GRF=256 gives the kernels their own register count again.
+ * XMX_LAYER_FORCE_GRF=256 gives the kernels their own register count again (a layer built with the developer tools).
  * Xe2 (Lunar Lake, Battlemage): the register count is a mode of the engine (STATE_COMPUTE_MODE Large GRF Mode), which
  * an unpatched ANV never sets (patches/0003 does in the patched driver): every thread gets 128 GRF. The layer compiles
  * every kernel for 128 GRF there (cm-compile.sh CM_MAX_GRF=128). XeSS' SIMD16 kernels, the set XeSS uses on Xe2 and

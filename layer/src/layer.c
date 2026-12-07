@@ -17,7 +17,8 @@
  * On this project's patched driver (its prog_data is longer, layouts.h) the layer serves only the Vulkan path: the
  * driver injects a D3D12 game's kernels itself but has no use for XeSS' descriptor push.
  * GPUs served: Xe3 and Xe2 (gens.h); every kernel is compiled for 128 GRF: on Xe2 the register count an unpatched
- * driver gives its threads, on Xe3 the faster choice. XMX_LAYER_FORCE_GRF=256 gives Xe3 the kernels' own count.
+ * driver gives its threads, on Xe3 the faster choice. XMX_LAYER_FORCE_GRF=256 gives Xe3 the kernels' own count (in a
+ * layer built with the developer tools, tools.h, as are XMX_LAYER_PROF, XMX_LAYER_PACE and the profiling tools).
  * Enabled with VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx (and VK_ADD_LAYER_PATH); log: XMX_LAYER_LOG=1 or a path. */
 #define _GNU_SOURCE
 #include <stdarg.h>
@@ -35,9 +36,11 @@
 #include "anvbin.h"
 #include "cmk.h"
 #include "compile.h"
+#include "drawprof.h"
 #include "gens.h"
 #include "layouts.h"
 #include "map.h"
+#include "memstats.h"
 #include "pace.h"
 #include "placeholder.h"
 #include "prof.h"
@@ -84,13 +87,19 @@ xlog(const char *fmt, ...)
 #define HKEY(h) ((uint64_t)(h))
 
 static struct xmap instances, devices, physdevs, modules, set_layouts, pipe_layouts, pipelines, cmdbufs, cmdpools;
+/* XMX_LAYER_DRAWPROF: shader module -> SPIR-V hash (the value itself), pipeline -> struct xdp_pipe, command pool ->
+ * its queue family + 1 (the value itself) */
+static struct xmap modhash, dpipes, poolfam;
+/* XMX_LAYER_DRAWPROF_CMDS_TRACE: buffer -> struct xtrbuf, image -> struct xtrimg */
+static struct xmap trbufs, trimgs;
 static once_flag maps_once = ONCE_FLAG_INIT;
 static void
 maps_init(void)
 {
    xmap_init(&instances); xmap_init(&devices); xmap_init(&physdevs); xmap_init(&modules);
    xmap_init(&set_layouts); xmap_init(&pipe_layouts); xmap_init(&pipelines); xmap_init(&cmdbufs);
-   xmap_init(&cmdpools);
+   xmap_init(&cmdpools); xmap_init(&modhash); xmap_init(&dpipes); xmap_init(&poolfam);
+   xmap_init(&trbufs); xmap_init(&trimgs);
 }
 
 struct xinstance {
@@ -114,12 +123,57 @@ struct xinstance {
    X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults) \
    X(QueuePresentKHR) X(EndCommandBuffer) X(CmdPushDescriptorSetKHR)
 
+/* The profiling tools (drawprof.h, memstats.h, docs/dev/debugging.md), off by default and only in a layer built with
+ * the developer tools (tools.h): X(function, its alias or ""). While a tool's variable is set, its functions are
+ * fetched by their own names, else by the aliases, and their hooks are handed out under either name the driver has
+ * (tool_hook); with none set, or in a layer built without them, none of these goes through the layer.
+ * XMX_LAYER_DRAWPROF: the draws, the graphics pipelines and the command pools (for their queue families) */
+#define DP_FNS(X) \
+   X(CreateGraphicsPipelines, "") X(CreateCommandPool, "") X(CmdDraw, "") X(CmdDrawIndexed, "") \
+   X(CmdDrawIndirect, "") X(CmdDrawIndexedIndirect, "") X(CmdDrawIndirectCount, "vkCmdDrawIndirectCountKHR") \
+   X(CmdDrawIndexedIndirectCount, "vkCmdDrawIndexedIndirectCountKHR") X(CmdDrawMultiEXT, "") \
+   X(CmdDrawMultiIndexedEXT, "") X(CmdDrawIndirectByteCountEXT, "") X(CmdDrawMeshTasksEXT, "") \
+   X(CmdDrawMeshTasksIndirectEXT, "") X(CmdDrawMeshTasksIndirectCountEXT, "") X(CmdExecuteGeneratedCommandsEXT, "")
+/* XMX_LAYER_DRAWPROF_CMDS: the commands timed besides draws and dispatches; DPC_HOOKED adds those of DEVICE_FNS */
+#define DPC_FNS(X) \
+   X(CmdPipelineBarrier, "") X(CmdPipelineBarrier2, "vkCmdPipelineBarrier2KHR") \
+   X(CmdBeginRendering, "vkCmdBeginRenderingKHR") X(CmdEndRendering, "vkCmdEndRenderingKHR") \
+   X(CmdEndRendering2KHR, "vkCmdEndRendering2EXT") X(CmdBeginRenderPass, "") \
+   X(CmdBeginRenderPass2, "vkCmdBeginRenderPass2KHR") X(CmdNextSubpass, "") \
+   X(CmdNextSubpass2, "vkCmdNextSubpass2KHR") X(CmdEndRenderPass, "") X(CmdEndRenderPass2, "vkCmdEndRenderPass2KHR") \
+   X(CmdClearAttachments, "") X(CmdClearColorImage, "") X(CmdClearDepthStencilImage, "") X(CmdCopyBuffer, "") \
+   X(CmdCopyBuffer2, "vkCmdCopyBuffer2KHR") X(CmdCopyImage, "") X(CmdCopyImage2, "vkCmdCopyImage2KHR") \
+   X(CmdCopyBufferToImage, "") X(CmdCopyBufferToImage2, "vkCmdCopyBufferToImage2KHR") X(CmdCopyImageToBuffer, "") \
+   X(CmdCopyImageToBuffer2, "vkCmdCopyImageToBuffer2KHR") X(CmdBlitImage, "") \
+   X(CmdBlitImage2, "vkCmdBlitImage2KHR") X(CmdResolveImage, "") X(CmdResolveImage2, "vkCmdResolveImage2KHR") \
+   X(CmdFillBuffer, "") X(CmdUpdateBuffer, "") X(CmdCopyQueryPoolResults, "") \
+   X(CmdWriteTimestamp2, "vkCmdWriteTimestamp2KHR") X(CmdSetEvent, "") X(CmdSetEvent2, "vkCmdSetEvent2KHR") \
+   X(CmdResetEvent, "") X(CmdResetEvent2, "vkCmdResetEvent2KHR") X(CmdWaitEvents, "") \
+   X(CmdWaitEvents2, "vkCmdWaitEvents2KHR") X(CmdExecuteCommands, "") X(CmdBeginConditionalRenderingEXT, "") \
+   X(CmdEndConditionalRenderingEXT, "") X(CmdBuildAccelerationStructuresKHR, "") \
+   X(CmdCopyAccelerationStructureKHR, "") X(CmdWriteAccelerationStructuresPropertiesKHR, "") \
+   X(CmdTraceRaysKHR, "") X(CmdTraceRaysIndirectKHR, "") X(CmdTraceRaysIndirect2KHR, "") \
+   X(CmdPreprocessGeneratedCommandsEXT, "") X(CmdBeginQuery, "") X(CmdEndQuery, "")
+#define DPC_HOOKED(X) DPC_FNS(X) X(CmdResetQueryPool, "") X(CmdWriteTimestamp, "")
+/* XMX_LAYER_DRAWPROF_CMDS_TRACE and XMX_LAYER_MEMSTATS: the buffers and images */
+#define OBJ_FNS(X) X(CreateBuffer, "") X(DestroyBuffer, "") X(CreateImage, "") X(DestroyImage, "")
+/* XMX_LAYER_MEMSTATS: the memory calls hooked, then the requirement queries the layer makes itself */
+#define MS_HOOKED(X) \
+   X(AllocateMemory, "") X(FreeMemory, "") X(BindImageMemory, "") X(BindImageMemory2, "vkBindImageMemory2KHR") \
+   X(BindBufferMemory, "") X(BindBufferMemory2, "vkBindBufferMemory2KHR")
+#define MS_FNS(X) \
+   MS_HOOKED(X) X(GetImageMemoryRequirements2, "vkGetImageMemoryRequirements2KHR") \
+   X(GetBufferMemoryRequirements2, "vkGetBufferMemoryRequirements2KHR")
+
 /* vkwrap (the vulkan-1.dll of a Vulkan game with XeSS) hands XeSS' vkCmdPushXeSSDescriptorsINTEL over as
  * vkCmdPushDescriptorSetKHR with no layout and this set number: the descriptors of the next dispatches, for the layer */
 #define XMX_VK_PUSH_SET 0x58455353u   /* "XESS" */
 
 /* XMX_LAYER_PROF: time stamps of a command buffer, two per dispatch of a replaced kernel */
 #define PROF_QUERIES 256
+/* XMX_LAYER_DRAWPROF: time stamps of a primary command buffer, two per call (twice as many with
+ * XMX_LAYER_DRAWPROF_CMDS) */
+#define DP_QUERIES 16384
 
 struct xlayer_set;   /* the layer's descriptor set layout for one mutable type list + flags */
 struct xtemplate;
@@ -146,11 +200,36 @@ struct xdevice {
    struct xtemplate *templates; /* list */
    char dir[512];               /* the prefix's kernel folder */
    bool prof;                   /* XMX_LAYER_PROF */
+   bool dp;                     /* XMX_LAYER_DRAWPROF (drawprof.h) */
+   bool dpc;                    /* XMX_LAYER_DRAWPROF_CMDS (with dp) */
+   bool dpt;                    /* XMX_LAYER_DRAWPROF_CMDS_TRACE (with dpc) */
+   bool ms;                     /* XMX_LAYER_MEMSTATS (memstats.h) */
+   uint32_t dp_queries;         /* XMX_LAYER_DRAWPROF: the time stamps of a primary command buffer's recording */
+   uint32_t dp_families;        /* bit f: queue family f has graphics or compute, so its command buffers are timed */
+#define X(n, a) PFN_vk##n n;
+   DP_FNS(X) DPC_FNS(X) OBJ_FNS(X) MS_FNS(X)
+#undef X
    int prof_mode;               /* 1 per dispatch, 2 per run (prof.h) */
    int prof_run;                /* the slot of the runs in mode 2 */
    double ts_period;            /* ns per time stamp tick */
    uint64_t ts_mask;            /* the valid bits of a time stamp */
    struct xpace *pace;          /* XMX_LAYER_PACE (pace.c), NULL if off */
+};
+
+/* XMX_LAYER_DRAWPROF_CMDS_TRACE: a buffer's and an image's creation parameters */
+struct xtrbuf {
+   struct xdevice *dev;
+   VkDeviceSize size;
+   VkBufferUsageFlags2 usage;
+};
+
+struct xtrimg {
+   struct xdevice *dev;
+   VkFormat format;
+   VkExtent3D extent;
+   uint32_t mips, layers;
+   VkSampleCountFlagBits samples;
+   VkImageUsageFlags usage;
 };
 
 struct xsetlayout {
@@ -245,6 +324,26 @@ struct xcmd {
    unsigned qlost;
    int qk[PROF_QUERIES / 2];
    bool in_run;                 /* mode 2: a run's first time stamp is written, its last not yet */
+   /* XMX_LAYER_DRAWPROF: its pool's queue family + 1 (0: not known), the bound pipelines and the time stamps of this
+    * recording (dok: a primary command buffer begun while recording, on a queue family that is timed) */
+   uint32_t family1;
+   struct xdp_pipe *dgfx, *dcmp;
+   VkQueryPool dqp;
+   uint32_t dnq;
+   unsigned dlost;
+   bool dok;
+   struct xdp_pipe **dk;        /* dev->dp_queries / 2 */
+   /* XMX_LAYER_DRAWPROF_CMDS: the command buffer's own pair in slots 0 and 1 (dcb 1: begun, 2: ended too); dnots: no
+    * time stamp may go here (a render pass instance with multiview or with secondary command buffer contents only,
+    * or between a suspension and its resumption); drflags: the flags of the current vkCmdBeginRendering */
+   uint8_t dcb;
+   bool dnots;
+   VkRenderingFlags drflags;
+   /* XMX_LAYER_DRAWPROF_CMDS_TRACE: the number of this recording of the command buffer (1, 2, ... over all of
+    * them), its traced calls so far, and the first slots of the traced calls with a pair (logged at the harvest) */
+   uint32_t dseq, dtri;
+   struct dpt_pair { uint32_t slot, i; } *dtr;
+   uint32_t dtrn, dtrcap;
 };
 
 /* The device of a handle. Called by every hooked command, so the last device found is kept: a game has one. */
@@ -671,6 +770,8 @@ x_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *ci, const 
    } else if (xmap_get(&modules, HKEY(*out))) {
       free(xmap_take(&modules, HKEY(*out)));   /* a stale entry of a reused handle */
    }
+   if (d->dp)
+      xmap_put(&modhash, HKEY(*out), (void *)(uintptr_t)xdp_hash(ci->pCode, ci->codeSize));
    return r;
 }
 
@@ -680,7 +781,92 @@ x_DestroyShaderModule(VkDevice device, VkShaderModule m, const VkAllocationCallb
    struct xdevice *d = dev_of(device);
    if (m)
       free(xmap_take(&modules, HKEY(m)));
+   if (m && d->dp)
+      xmap_take(&modhash, HKEY(m));
    d->DestroyShaderModule(device, m, alloc);
+}
+
+/* ---- XMX_LAYER_DRAWPROF: pipelines by the SPIR-V of their stages ---- */
+static uint64_t
+dp_stage_hash(const VkPipelineShaderStageCreateInfo *st)
+{
+   if (st->module != VK_NULL_HANDLE)
+      return (uint64_t)(uintptr_t)xmap_get(&modhash, HKEY(st->module));
+   for (const VkBaseInStructure *s = st->pNext; s; s = s->pNext)
+      if (s->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+         const VkShaderModuleCreateInfo *m = (const void *)s;
+         return xdp_hash(m->pCode, m->codeSize);
+      }
+   return 0;
+}
+
+static void
+dp_note(struct xdevice *d, VkPipeline p, uint64_t vs, uint64_t fs, uint64_t oth, uint64_t cs)
+{
+   struct xdp_pipe *e = p ? xdp_pipe_new(d, vs, fs, oth, cs) : NULL;
+   if (!e)
+      return;
+   /* XMX_LAYER_DRAWPROF_TRACE=<hash prefix>: the creation of a pipeline with such a stage is logged (and its binds) */
+   e->trace = xdp_traced(vs) || xdp_traced(fs) || xdp_traced(oth) || xdp_traced(cs);
+   if (e->trace)
+      xlog("drawprof trace: pipeline 0x%llx (device %p) vs %016llx fs %016llx oth %016llx cs %016llx",
+           (unsigned long long)HKEY(p), (void *)d->handle, (unsigned long long)vs, (unsigned long long)fs,
+           (unsigned long long)oth, (unsigned long long)cs);
+   xmap_put(&dpipes, HKEY(p), e);   /* replaces a destroyed pipeline's entry (kept in the report list) */
+}
+
+/* the drawprof entry of a pipeline a command buffer binds, NULL if none */
+static struct xdp_pipe *
+dp_bind(struct xcmd *c, VkPipeline p)
+{
+   struct xdp_pipe *e = xmap_get(&dpipes, HKEY(p));
+   if (e && e->trace) {
+      static atomic_uint binds;
+      const unsigned b = atomic_fetch_add(&binds, 1);
+      char fam[12] = "?";
+      if (c->family1)
+         snprintf(fam, sizeof(fam), "%u", c->family1 - 1);
+      if (b < 20 || !(b & (b - 1)))
+         xlog("drawprof trace: bind #%u of 0x%llx in command buffer %p (primary %d, timed %d, queue family %s)", b + 1,
+              (unsigned long long)HKEY(p), (void *)c->handle, c->primary, c->dok, fam);
+   }
+   return e;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+x_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *cis,
+                          const VkAllocationCallbacks *alloc, VkPipeline *out)
+{
+   struct xdevice *d = dev_of(device);
+   VkResult r = d->CreateGraphicsPipelines(device, cache, n, cis, alloc, out);
+   if (!d->dp || r < 0)
+      return r;
+   for (uint32_t i = 0; i < n; i++) {
+      uint64_t vs = 0, fs = 0, oth = 0;
+      for (uint32_t s = 0; s < cis[i].stageCount; s++) {
+         const uint64_t h = dp_stage_hash(&cis[i].pStages[s]);
+         switch (cis[i].pStages[s].stage) {
+         case VK_SHADER_STAGE_VERTEX_BIT: vs = h; break;
+         case VK_SHADER_STAGE_FRAGMENT_BIT: fs = h; break;
+         default: oth = oth * 31 + h; break;
+         }
+      }
+      /* graphics pipeline libraries: the linked pipeline has the stages of its parts */
+      for (const VkBaseInStructure *s = cis[i].pNext; s; s = s->pNext)
+         if (s->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
+            const VkPipelineLibraryCreateInfoKHR *li = (const void *)s;
+            for (uint32_t l = 0; l < li->libraryCount; l++) {
+               const struct xdp_pipe *e = xmap_get(&dpipes, HKEY(li->pLibraries[l]));
+               if (!e)
+                  continue;
+               vs = vs ? vs : e->vs;
+               fs = fs ? fs : e->fs;
+               oth = oth ? oth : e->oth;
+            }
+         }
+      dp_note(d, out[i], vs, fs, oth, 0);
+   }
+   return r;
 }
 
 /* ---- pipelines ---- */
@@ -986,11 +1172,26 @@ replace(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const struct x
    return p;
 }
 
+static VkResult create_compute(struct xdevice *d, VkDevice device, VkPipelineCache cache, uint32_t n,
+                               const VkComputePipelineCreateInfo *cis, const VkAllocationCallbacks *alloc,
+                               VkPipeline *out);
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 x_CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo *cis,
                          const VkAllocationCallbacks *alloc, VkPipeline *out)
 {
    struct xdevice *d = dev_of(device);
+   VkResult r = create_compute(d, device, cache, n, cis, alloc, out);
+   if (d->dp && r >= 0)
+      for (uint32_t i = 0; i < n; i++)
+         dp_note(d, out[i], 0, 0, 0, dp_stage_hash(&cis[i].stage));
+   return r;
+}
+
+static VkResult
+create_compute(struct xdevice *d, VkDevice device, VkPipelineCache cache, uint32_t n,
+               const VkComputePipelineCreateInfo *cis, const VkAllocationCallbacks *alloc, VkPipeline *out)
+{
    bool any = false;
    struct xmx_placeholder ph_buf[16];
    struct xmx_placeholder *ph = n <= 16 ? ph_buf : malloc(n * sizeof(*ph));
@@ -1039,6 +1240,8 @@ static VKAPI_ATTR void VKAPI_CALL
 x_DestroyPipeline(VkDevice device, VkPipeline p, const VkAllocationCallbacks *alloc)
 {
    struct xdevice *d = dev_of(device);
+   if (p && d->dp)
+      xmap_take(&dpipes, HKEY(p));   /* the entry stays in the report list, recorded command buffers may use it */
    struct xkernel *kr = p ? xmap_take(&pipelines, HKEY(p)) : NULL;
    if (kr) {
       atomic_fetch_sub(&replaced_count, 1);
@@ -1049,6 +1252,161 @@ x_DestroyPipeline(VkDevice device, VkPipeline p, const VkAllocationCallbacks *al
 }
 
 /* ---- command buffers ---- */
+
+/* ---- XMX_LAYER_DRAWPROF: time stamp pairs around the calls of primary command buffers (drawprof.h) ---- */
+
+/* XMX_LAYER_DRAWPROF_CMDS_TRACE: the GPU time of each traced call with a pair, "dpt cb=<n>.<i> gpu_us=<t>" (ts: the
+ * time stamps from slot `first` on, NULL if they could not be read: gpu_us=lost) */
+static void
+dpt_harvest(struct xcmd *c, const uint64_t *ts, uint32_t first)
+{
+   for (uint32_t k = 0; k < c->dtrn; k++) {
+      const uint32_t s = c->dtr[k].slot;
+      if (ts && s >= first && s + 1 < c->dnq)
+         xlog("dpt cb=%u.%u gpu_us=%.2f", c->dseq, c->dtr[k].i,
+              ((ts[s + 1 - first] - ts[s - first]) & c->dev->ts_mask) * c->dev->ts_period / 1000.0);
+      else
+         xlog("dpt cb=%u.%u gpu_us=lost", c->dseq, c->dtr[k].i);
+   }
+   c->dtrn = 0;
+}
+
+/* the time stamps of the last recording, available for the reason prof_harvest's are */
+static void
+dp_harvest(struct xcmd *c)
+{
+   /* XMX_LAYER_DRAWPROF_CMDS: a command buffer not ended (or ended in a suspended render pass) lacks the second time
+    * stamp of its own pair (slots 0 and 1), so only the pairs from slot 2 on are read */
+   const uint32_t first = c->dcb == 1 ? 2 : 0;
+   if (c->dcb == 1) {
+      c->dlost++;
+      xdp_cmdbuf_open();
+   }
+   c->dcb = 0;
+   if (c->dlost)
+      xdp_lost(c->dlost);
+   c->dlost = 0;
+   c->dok = false;
+   if (!c->dqp || c->dnq <= first) {
+      c->dtrn = 0;
+      c->dnq = 0;
+      return;
+   }
+   struct xdevice *d = c->dev;
+   const uint32_t n = c->dnq - first;
+   uint64_t *ts = malloc(n * sizeof(uint64_t));
+   if (ts && d->GetQueryPoolResults(d->handle, c->dqp, first, n, n * 8, ts, 8, VK_QUERY_RESULT_64_BIT) ==
+                VK_SUCCESS) {
+      for (uint32_t i = 0; i + 1 < n; i += 2)
+         xdp_add(c->dk[(first + i) / 2], (uint64_t)(((ts[i + 1] - ts[i]) & d->ts_mask) * d->ts_period));
+      if (c->dtrn)
+         dpt_harvest(c, ts, first);
+   } else {
+      xdp_lost(n / 2);
+      if (c->dtrn)
+         dpt_harvest(c, NULL, first);
+   }
+   free(ts);
+   c->dnq = 0;
+}
+
+/* at a reset or begin of the command buffer */
+static void
+dp_reset(struct xcmd *c)
+{
+   dp_harvest(c);
+   c->dgfx = c->dcmp = NULL;
+   c->dnots = false;
+   c->drflags = 0;
+}
+
+/* before the command buffer is freed */
+static void
+dp_free(struct xcmd *c)
+{
+   dp_harvest(c);
+   if (c->dqp)
+      c->dev->DestroyQueryPool(c->dev->handle, c->dqp, NULL);
+   c->dqp = VK_NULL_HANDLE;
+   free(c->dk);
+   c->dk = NULL;
+   free(c->dtr);
+   c->dtr = NULL;
+   c->dtrn = c->dtrcap = 0;
+}
+
+/* a queue family whose command buffers are timed: one with graphics or compute (the queues vkCmdResetQueryPool may
+ * be recorded for; a copy engine's command buffers are left alone) */
+static inline bool
+dp_family_timed(const struct xcmd *c)
+{
+   return c->family1 && c->family1 <= 32 && (c->dev->dp_families >> (c->family1 - 1) & 1);
+}
+
+/* at the begin of a command buffer; a primary one begun while recording, on a queue family that is timed, gets its
+ * query pool reset (outside any render pass) and its calls timed until it is begun again, reset or freed */
+static void
+dp_begin(struct xcmd *c)
+{
+   struct xdevice *d = c->dev;
+   /* XMX_LAYER_DRAWPROF_CMDS_TRACE: every recording of every command buffer gets a number of its own */
+   if (d->dpt) {
+      static atomic_uint seq;
+      c->dseq = atomic_fetch_add_explicit(&seq, 1, memory_order_relaxed) + 1;
+      c->dtri = 0;
+   }
+   if (!c->primary || !dp_family_timed(c) || !xdp_active())
+      return;
+   if (!c->dqp) {
+      VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, 0, 0, VK_QUERY_TYPE_TIMESTAMP,
+                                   d->dp_queries, 0 };
+      c->dk = calloc(d->dp_queries / 2, sizeof(*c->dk));
+      if (!c->dk || d->CreateQueryPool(d->handle, &qi, NULL, &c->dqp)) {
+         free(c->dk);
+         c->dk = NULL;
+         c->dqp = VK_NULL_HANDLE;
+         return;
+      }
+   }
+   d->CmdResetQueryPool(c->handle, c->dqp, 0, d->dp_queries);
+   c->dok = true;
+   /* XMX_LAYER_DRAWPROF_CMDS: slots 0 and 1 time the command buffer as a whole, from here (after the reset) to
+    * vkEndCommandBuffer, which writes slot 1; the calls' pairs follow from slot 2 */
+   struct xdp_pipe *cbp = d->dpc ? xdp_cmdbuf_pipe(c->family1 - 1) : NULL;
+   if (cbp) {
+      c->dk[0] = cbp;
+      d->CmdWriteTimestamp(c->handle, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->dqp, 0);
+      c->dnq = 2;
+      c->dcb = 1;
+   }
+}
+
+/* a time stamp pair around a call of pipeline p (NULL: none known), dp_before and, if that returned true, dp_after
+ * once the call is recorded: only in a command buffer dp_begin timed (dok), and not where no time stamp may go (dnots,
+ * which only the XMX_LAYER_DRAWPROF_CMDS hooks set). Both at the bottom of the pipe, as XMX_LAYER_PROF's: the first
+ * waits for the work before the call, the second for the call. */
+static inline bool
+dp_before(struct xcmd *c, struct xdp_pipe *p)
+{
+   if (!c->dok || !p || c->dnots) {
+      if (xdp_active())
+         xdp_untimed(!c->primary ? XDP_U_SECONDARY : !c->dok ? XDP_U_NOTBEGUN : !p ? XDP_U_NOPIPE : XDP_U_NOSTAMP);
+      return false;
+   }
+   if (c->dnq + 2 > c->dev->dp_queries) {
+      c->dlost++;
+      return false;
+   }
+   c->dk[c->dnq / 2] = p;
+   c->dev->CmdWriteTimestamp(c->handle, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->dqp, c->dnq++);
+   return true;
+}
+
+static inline void
+dp_after(struct xcmd *c)
+{
+   c->dev->CmdWriteTimestamp(c->handle, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->dqp, c->dnq++);
+}
 
 /* XMX_LAYER_PROF: the time stamps of the last recording. The command buffer is begun, reset or freed again only when
  * its last submission is complete, so they are available. */
@@ -1161,10 +1519,24 @@ cmd_release_pools(struct xcmd *c)
    if (c->qp)
       c->dev->DestroyQueryPool(c->dev->handle, c->qp, NULL);
    c->qp = VK_NULL_HANDLE;
+   if (c->dev->dp)
+      dp_free(c);
    for (unsigned i = 0; i < c->npools; i++)
       c->dev->DestroyDescriptorPool(c->dev->handle, c->pools[i], NULL);
    c->npools = 0;
    c->pools_full = 0;
+}
+
+/* XMX_LAYER_DRAWPROF only (the hook is not handed out otherwise): the queue family of the pool's command buffers */
+static VKAPI_ATTR VkResult VKAPI_CALL
+x_CreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo *ci, const VkAllocationCallbacks *alloc,
+                    VkCommandPool *out)
+{
+   struct xdevice *d = dev_of(device);
+   VkResult r = d->CreateCommandPool(device, ci, alloc, out);
+   if (r == VK_SUCCESS && d->dp)
+      xmap_put(&poolfam, HKEY(*out), (void *)(uintptr_t)(ci->queueFamilyIndex + 1));
+   return r;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -1191,6 +1563,8 @@ x_AllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo *ai,
       cp->cmds = c;
       c->dev = d;
       c->primary = ai->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      if (d->dp)
+         c->family1 = (uint32_t)(uintptr_t)xmap_get(&poolfam, HKEY(ai->commandPool));
       xmap_put(&cmdbufs, (uint64_t)(uintptr_t)out[i], c);
    }
    return r;
@@ -1221,6 +1595,8 @@ static void
 cmd_reset(struct xcmd *c)
 {
    prof_harvest(c);
+   if (c->dev->dp)
+      dp_reset(c);
    c->in_run = false;
    c->bound = NULL;
    c->vk_pushed = false;
@@ -1240,6 +1616,8 @@ x_BeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi)
    VkResult r = d->BeginCommandBuffer(cb, bi);
    if (c && c->qp && r == VK_SUCCESS)
       d->CmdResetQueryPool(cb, c->qp, 0, PROF_QUERIES);
+   if (c && d->dp && r == VK_SUCCESS)
+      dp_begin(c);
    return r;
 }
 
@@ -1250,6 +1628,12 @@ x_EndCommandBuffer(VkCommandBuffer cb)
    struct xdevice *d = c ? c->dev : dev_of(cb);
    if (c)
       prof_run_end(c);
+   /* XMX_LAYER_DRAWPROF_CMDS: the second time stamp of the command buffer's own pair (none if it ends in a suspended
+    * render pass instance: then dp_harvest skips the pair) */
+   if (c && c->dcb == 1 && !c->dnots) {
+      d->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->dqp, 1);
+      c->dcb = 2;
+   }
    return d->EndCommandBuffer(cb);
 }
 
@@ -1294,6 +1678,8 @@ x_DestroyCommandPool(VkDevice device, VkCommandPool pool, const VkAllocationCall
    struct xcmdpool *cp = pool ? xmap_take(&cmdpools, HKEY(pool)) : NULL;
    if (cp)
       cmdpool_free(cp);
+   if (pool && d->dp)
+      xmap_take(&poolfam, HKEY(pool));
    d->DestroyCommandPool(device, pool, alloc);
 }
 
@@ -1302,16 +1688,20 @@ x_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p)
 {
    if (bp != VK_PIPELINE_BIND_POINT_COMPUTE) {
       struct xdevice *d = dev_of(cb);
-      if (d->prof_mode == 2) {
+      if (d->prof_mode == 2 || d->dp) {
          struct xcmd *c = cmd_of(cb);
          if (c)
             prof_run_end(c);
+         if (c && d->dp && bp == VK_PIPELINE_BIND_POINT_GRAPHICS)
+            c->dgfx = dp_bind(c, p);
       }
       d->CmdBindPipeline(cb, bp, p);
       return;
    }
    struct xcmd *c = cmd_of(cb);
    struct xdevice *d = c ? c->dev : dev_of(cb);
+   if (c && d->dp)
+      c->dcmp = dp_bind(c, p);
    if (c) {
       c->bound = atomic_load_explicit(&replaced_count, memory_order_relaxed) ? kernel_of(p) : NULL;
       if (!c->bound)
@@ -1513,7 +1903,10 @@ x_CmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z)
    if (c && c->bound && !prepare_dispatch(c))
       return;
    const bool t = c && c->bound && prof_before(c);
+   const bool dt = d->dp && c && dp_before(c, c->dcmp);
    d->CmdDispatch(cb, x, y, z);
+   if (dt)
+      dp_after(c);
    if (t)
       prof_after(c);
 }
@@ -1526,7 +1919,10 @@ x_CmdDispatchBase(VkCommandBuffer cb, uint32_t bx, uint32_t by, uint32_t bz, uin
    if (c && c->bound && !prepare_dispatch(c))
       return;
    const bool t = c && c->bound && prof_before(c);
+   const bool dt = d->dp && c && dp_before(c, c->dcmp);
    d->CmdDispatchBase(cb, bx, by, bz, x, y, z);
+   if (dt)
+      dp_after(c);
    if (t)
       prof_after(c);
 }
@@ -1539,9 +1935,745 @@ x_CmdDispatchIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off)
    if (c && c->bound && !prepare_dispatch(c))
       return;
    const bool t = c && c->bound && prof_before(c);
+   const bool dt = d->dp && c && dp_before(c, c->dcmp);
    d->CmdDispatchIndirect(cb, b, off);
+   if (dt)
+      dp_after(c);
    if (t)
       prof_after(c);
+}
+
+/* ---- XMX_LAYER_DRAWPROF: the draws (the hooks are not handed out otherwise) ---- */
+#define DP_DRAW(call)                                     \
+   struct xcmd *c = cmd_of(cb);                           \
+   struct xdevice *d = c ? c->dev : dev_of(cb);           \
+   const bool dt = d->dp && c && dp_before(c, c->dgfx);   \
+   d->call;                                               \
+   if (dt)                                                \
+      dp_after(c);
+
+/* device generated commands (vkd3d-proton's ExecuteIndirect): timed as one call of the bound pipeline */
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer cb, VkBool32 pre, const VkGeneratedCommandsInfoEXT *gi)
+{
+   struct xcmd *c = cmd_of(cb);
+   struct xdevice *d = c ? c->dev : dev_of(cb);
+   struct xdp_pipe *p = !c ? NULL : (gi->shaderStages & VK_SHADER_STAGE_COMPUTE_BIT) ? c->dcmp : c->dgfx;
+   if (d->dp) {
+      xdp_untimed(XDP_U_DGC);
+      if (!p)
+         xdp_untimed(XDP_U_DGC_NOPIPE);
+   }
+   const bool dt = d->dp && c && dp_before(c, p);
+   d->CmdExecuteGeneratedCommandsEXT(cb, pre, gi);
+   if (dt)
+      dp_after(c);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdDraw(VkCommandBuffer cb, uint32_t nv, uint32_t ni, uint32_t fv, uint32_t fi)
+{
+   DP_DRAW(CmdDraw(cb, nv, ni, fv, fi))
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdDrawIndexed(VkCommandBuffer cb, uint32_t nx, uint32_t ni, uint32_t fx, int32_t vo, uint32_t fi)
+{
+   DP_DRAW(CmdDrawIndexed(cb, nx, ni, fx, vo, fi))
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdDrawIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, uint32_t n, uint32_t stride)
+{
+   DP_DRAW(CmdDrawIndirect(cb, b, off, n, stride))
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, uint32_t n, uint32_t stride)
+{
+   DP_DRAW(CmdDrawIndexedIndirect(cb, b, off, n, stride))
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdDrawIndirectCount(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkBuffer cbuf, VkDeviceSize coff,
+                       uint32_t max, uint32_t stride)
+{
+   DP_DRAW(CmdDrawIndirectCount(cb, b, off, cbuf, coff, max, stride))
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdDrawIndexedIndirectCount(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkBuffer cbuf, VkDeviceSize coff,
+                              uint32_t max, uint32_t stride)
+{
+   DP_DRAW(CmdDrawIndexedIndirectCount(cb, b, off, cbuf, coff, max, stride))
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdDrawMultiEXT(VkCommandBuffer cb, uint32_t n, const VkMultiDrawInfoEXT *di, uint32_t ni, uint32_t fi,
+                  uint32_t stride)
+{
+   DP_DRAW(CmdDrawMultiEXT(cb, n, di, ni, fi, stride))
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdDrawMultiIndexedEXT(VkCommandBuffer cb, uint32_t n, const VkMultiDrawIndexedInfoEXT *di, uint32_t ni,
+                         uint32_t fi, uint32_t stride, const int32_t *vo)
+{
+   DP_DRAW(CmdDrawMultiIndexedEXT(cb, n, di, ni, fi, stride, vo))
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdDrawIndirectByteCountEXT(VkCommandBuffer cb, uint32_t ni, uint32_t fi, VkBuffer cbuf, VkDeviceSize coff,
+                              uint32_t off, uint32_t stride)
+{
+   DP_DRAW(CmdDrawIndirectByteCountEXT(cb, ni, fi, cbuf, coff, off, stride))
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdDrawMeshTasksEXT(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z)
+{
+   DP_DRAW(CmdDrawMeshTasksEXT(cb, x, y, z))
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, uint32_t n, uint32_t stride)
+{
+   DP_DRAW(CmdDrawMeshTasksIndirectEXT(cb, b, off, n, stride))
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkBuffer cbuf, VkDeviceSize coff,
+                                   uint32_t max, uint32_t stride)
+{
+   DP_DRAW(CmdDrawMeshTasksIndirectCountEXT(cb, b, off, cbuf, coff, max, stride))
+}
+
+/* ---- XMX_LAYER_DRAWPROF_CMDS: the other commands, each type a pseudo pipeline (drawprof.h) ---- */
+/* the hooks are handed out only with XMX_LAYER_DRAWPROF_CMDS and only for commands the driver has */
+
+/* a time stamp pair around a command, as dp_before's */
+static inline bool
+dpc_before(struct xcmd *c, unsigned type)
+{
+   if (!c || !c->dev->dpc)
+      return false;
+   if (c->dok && !c->dnots)
+      return dp_before(c, xdp_cmd_pipe(type));
+   if (xdp_active())
+      xdp_untimed(!c->primary           ? XDP_U_CMD_SECONDARY
+                  : !dp_family_timed(c) ? XDP_U_CMD_FAMILY
+                  : !c->dok             ? XDP_U_CMD_NOTBEGUN
+                                        : XDP_U_NOSTAMP);
+   return false;
+}
+
+/* ---- XMX_LAYER_DRAWPROF_CMDS_TRACE: the parameters of the fills, updates, copies and blits while recording ----
+ * A log line per call (at most XDP_TRACE_MAX per type and recording):
+ *   dpt r<recording> cb=<n>.<i> fam=<queue family|?> <primary|secondary> timed=<0|1> cs=<bound compute shader|->
+ *       <command> <parameters>
+ * n numbers the recordings of all command buffers (1, 2, ...), i the traced calls in one (0, 1, ...). A buffer is
+ * <handle>(<size>B u0x<usage>), an image <handle>(f<VkFormat> <w>x<h>x<d> m<mip levels> a<array layers> s<samples>
+ * u0x<usage>), "(?)" if its creation was not seen. The GPU time of a timed call follows when its command buffer is
+ * harvested (begun again, reset or freed): "dpt cb=<n>.<i> gpu_us=<time|lost>". */
+struct dpt_s {
+   char b[640];
+   size_t n;
+};
+
+static void __attribute__((format(printf, 2, 3)))
+dpt_add(struct dpt_s *s, const char *fmt, ...)
+{
+   if (s->n + 1 >= sizeof(s->b))
+      return;
+   va_list ap;
+   va_start(ap, fmt);
+   const int k = vsnprintf(s->b + s->n, sizeof(s->b) - s->n, fmt, ap);
+   va_end(ap);
+   if (k > 0)
+      s->n = s->n + (size_t)k < sizeof(s->b) ? s->n + (size_t)k : sizeof(s->b) - 1;
+}
+
+static void
+dpt_buf(struct dpt_s *s, const char *key, VkBuffer b)
+{
+   const struct xtrbuf *e = b ? xmap_get(&trbufs, HKEY(b)) : NULL;
+   if (e)
+      dpt_add(s, " %s=0x%llx(%lluB u0x%llx)", key, (unsigned long long)HKEY(b), (unsigned long long)e->size,
+              (unsigned long long)e->usage);
+   else
+      dpt_add(s, " %s=0x%llx(?)", key, (unsigned long long)HKEY(b));
+}
+
+/* the image and its layout in the command (lkey=<VkImageLayout>) */
+static void
+dpt_img(struct dpt_s *s, const char *key, VkImage im, const char *lkey, VkImageLayout l)
+{
+   const struct xtrimg *e = im ? xmap_get(&trimgs, HKEY(im)) : NULL;
+   if (e)
+      dpt_add(s, " %s=0x%llx(f%d %ux%ux%u m%u a%u s%d u0x%x)", key, (unsigned long long)HKEY(im), (int)e->format,
+              e->extent.width, e->extent.height, e->extent.depth, e->mips, e->layers, (int)e->samples, e->usage);
+   else
+      dpt_add(s, " %s=0x%llx(?)", key, (unsigned long long)HKEY(im));
+   dpt_add(s, " %s=%d", lkey, (int)l);
+}
+
+/* a region of " ext=": "<w>x<h>x<d>@m<mip>", "a<layers>" added if not 1; the first DPT_REGIONS, then ",+<others>" */
+#define DPT_REGIONS 4
+#define DPT_PRE(k) ((k) ? "," : " ext=")
+static void
+dpt_ext(struct dpt_s *s, const char *pre, VkExtent3D e, const VkImageSubresourceLayers *sr)
+{
+   dpt_add(s, "%s%ux%ux%u@m%u", pre, e.width, e.height, e.depth, sr->mipLevel);
+   if (sr->layerCount != 1)
+      dpt_add(s, "a%u", sr->layerCount);
+}
+
+static void
+dpt_more(struct dpt_s *s, uint32_t nr)
+{
+   if (nr > DPT_REGIONS)
+      dpt_add(s, ",+%u", nr - DPT_REGIONS);
+}
+
+/* the line; a timed call's pair (its first time stamp was just written) is kept for its time at the harvest */
+static void
+dpt_line(struct xcmd *c, bool dt, unsigned type, const struct dpt_s *s)
+{
+   const uint32_t i = c->dtri++;
+   char cs[20] = "-", fam[12] = "?";
+   if (c->dcmp && c->dcmp->cs)
+      snprintf(cs, sizeof(cs), "%016llx", (unsigned long long)c->dcmp->cs);
+   if (c->family1)
+      snprintf(fam, sizeof(fam), "%u", c->family1 - 1);
+   xlog("dpt r%u cb=%u.%u fam=%s %s timed=%d cs=%s %s%s", xdp_recording(), c->dseq, i, fam,
+        c->primary ? "primary" : "secondary", dt, cs, xdp_cmd_name(type), s->b);
+   if (!dt)
+      return;
+   if (c->dtrn == c->dtrcap) {
+      const uint32_t cap = c->dtrcap ? 2 * c->dtrcap : 64;
+      struct dpt_pair *p = realloc(c->dtr, cap * sizeof(*p));
+      if (!p)
+         return;
+      c->dtr = p;
+      c->dtrcap = cap;
+   }
+   c->dtr[c->dtrn++] = (struct dpt_pair){ c->dnq - 1, i };
+}
+
+static void
+dpt_fill(struct xcmd *c, bool dt, VkBuffer b, VkDeviceSize off, VkDeviceSize size, uint32_t v)
+{
+   if (!xdp_trace_take(XDP_C_FILL_BUFFER))
+      return;
+   struct dpt_s s = { .n = 0 };
+   dpt_buf(&s, "dst", b);
+   if (size == VK_WHOLE_SIZE)
+      dpt_add(&s, " off=%llu size=whole data=0x%08x", (unsigned long long)off, v);
+   else
+      dpt_add(&s, " off=%llu size=%llu data=0x%08x", (unsigned long long)off, (unsigned long long)size, v);
+   dpt_line(c, dt, XDP_C_FILL_BUFFER, &s);
+}
+
+static void
+dpt_update(struct xcmd *c, bool dt, VkBuffer b, VkDeviceSize off, VkDeviceSize size)
+{
+   if (!xdp_trace_take(XDP_C_UPDATE_BUFFER))
+      return;
+   struct dpt_s s = { .n = 0 };
+   dpt_buf(&s, "dst", b);
+   dpt_add(&s, " off=%llu size=%llu", (unsigned long long)off, (unsigned long long)size);
+   dpt_line(c, dt, XDP_C_UPDATE_BUFFER, &s);
+}
+
+/* (here and below: r1 the regions of a command's first version, r2 of its second; the other NULL) */
+static void
+dpt_copy_buffer(struct xcmd *c, bool dt, unsigned type, VkBuffer src, VkBuffer dst, uint32_t nr,
+                const VkBufferCopy *r1, const VkBufferCopy2 *r2)
+{
+   if (!xdp_trace_take(type))
+      return;
+   struct dpt_s s = { .n = 0 };
+   dpt_buf(&s, "src", src);
+   dpt_buf(&s, "dst", dst);
+   unsigned long long bytes = 0;
+   for (uint32_t k = 0; k < nr; k++)
+      bytes += r1 ? r1[k].size : r2[k].size;
+   dpt_add(&s, " regions=%u bytes=%llu", nr, bytes);
+   dpt_line(c, dt, type, &s);
+}
+
+/* region extents: those of the source */
+static void
+dpt_copy_image(struct xcmd *c, bool dt, unsigned type, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl,
+               uint32_t nr, const VkImageCopy *r1, const VkImageCopy2 *r2)
+{
+   if (!xdp_trace_take(type))
+      return;
+   struct dpt_s s = { .n = 0 };
+   dpt_img(&s, "src", src, "slay", sl);
+   dpt_img(&s, "dst", dst, "dlay", dl);
+   dpt_add(&s, " regions=%u", nr);
+   for (uint32_t k = 0; k < nr && k < DPT_REGIONS; k++)
+      dpt_ext(&s, DPT_PRE(k), r1 ? r1[k].extent : r2[k].extent, r1 ? &r1[k].srcSubresource : &r2[k].srcSubresource);
+   dpt_more(&s, nr);
+   dpt_line(c, dt, type, &s);
+}
+
+static VkExtent3D
+dpt_span(const VkOffset3D *o)
+{
+   return (VkExtent3D){ (uint32_t)llabs((long long)o[1].x - o[0].x), (uint32_t)llabs((long long)o[1].y - o[0].y),
+                        (uint32_t)llabs((long long)o[1].z - o[0].z) };
+}
+
+/* region extents: source->destination */
+static void
+dpt_blit(struct xcmd *c, bool dt, unsigned type, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl,
+         uint32_t nr, const VkImageBlit *r1, const VkImageBlit2 *r2, VkFilter f)
+{
+   if (!xdp_trace_take(type))
+      return;
+   struct dpt_s s = { .n = 0 };
+   dpt_img(&s, "src", src, "slay", sl);
+   dpt_img(&s, "dst", dst, "dlay", dl);
+   dpt_add(&s, " filter=%d regions=%u", (int)f, nr);
+   for (uint32_t k = 0; k < nr && k < DPT_REGIONS; k++) {
+      dpt_ext(&s, DPT_PRE(k), dpt_span(r1 ? r1[k].srcOffsets : r2[k].srcOffsets),
+              r1 ? &r1[k].srcSubresource : &r2[k].srcSubresource);
+      dpt_ext(&s, "->", dpt_span(r1 ? r1[k].dstOffsets : r2[k].dstOffsets),
+              r1 ? &r1[k].dstSubresource : &r2[k].dstSubresource);
+   }
+   dpt_more(&s, nr);
+   dpt_line(c, dt, type, &s);
+}
+
+/* to_image: vkCmdCopyBufferToImage(2), else vkCmdCopyImageToBuffer(2); region extents: the image's */
+static void
+dpt_buffer_image(struct xcmd *c, bool dt, unsigned type, bool to_image, VkBuffer b, VkImage im, VkImageLayout l,
+                 uint32_t nr, const VkBufferImageCopy *r1, const VkBufferImageCopy2 *r2)
+{
+   if (!xdp_trace_take(type))
+      return;
+   struct dpt_s s = { .n = 0 };
+   if (to_image) {
+      dpt_buf(&s, "src", b);
+      dpt_img(&s, "dst", im, "dlay", l);
+   } else {
+      dpt_img(&s, "src", im, "slay", l);
+      dpt_buf(&s, "dst", b);
+   }
+   dpt_add(&s, " regions=%u", nr);
+   for (uint32_t k = 0; k < nr && k < DPT_REGIONS; k++)
+      dpt_ext(&s, DPT_PRE(k), r1 ? r1[k].imageExtent : r2[k].imageExtent,
+              r1 ? &r1[k].imageSubresource : &r2[k].imageSubresource);
+   dpt_more(&s, nr);
+   dpt_line(c, dt, type, &s);
+}
+
+/* ---- XMX_LAYER_DRAWPROF_CMDS_TRACE and XMX_LAYER_MEMSTATS (the hooks are not handed out otherwise): the buffers and
+ * images, their creation parameters for the trace lines, their memory requirements for the summaries ---- */
+static VKAPI_ATTR VkResult VKAPI_CALL
+x_CreateBuffer(VkDevice device, const VkBufferCreateInfo *ci, const VkAllocationCallbacks *alloc, VkBuffer *out)
+{
+   struct xdevice *d = dev_of(device);
+   const VkResult r = d->CreateBuffer(device, ci, alloc, out);
+   struct xtrbuf *e = r == VK_SUCCESS && d->dpt ? malloc(sizeof(*e)) : NULL;
+   if (e) {
+      e->dev = d;
+      e->size = ci->size;
+      e->usage = ci->usage;
+      for (const VkBaseInStructure *s = ci->pNext; s; s = s->pNext)
+         if (s->sType == VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO)
+            e->usage = ((const VkBufferUsageFlags2CreateInfo *)(const void *)s)->usage;
+      free(xmap_take(&trbufs, HKEY(*out)));   /* a stale entry of a reused handle */
+      xmap_put(&trbufs, HKEY(*out), e);
+   }
+   if (r == VK_SUCCESS && d->ms) {
+      VkMemoryDedicatedRequirements dr = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+      VkMemoryRequirements2 mr = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dr };
+      const VkBufferMemoryRequirementsInfo2 ri = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, NULL, *out };
+      d->GetBufferMemoryRequirements2(device, &ri, &mr);
+      xms_buffer(d, *out, ci, &mr.memoryRequirements,
+                 dr.requiresDedicatedAllocation ? 2 : dr.prefersDedicatedAllocation ? 1 : 0);
+   }
+   return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_DestroyBuffer(VkDevice device, VkBuffer b, const VkAllocationCallbacks *alloc)
+{
+   struct xdevice *d = dev_of(device);
+   if (b && d->dpt)
+      free(xmap_take(&trbufs, HKEY(b)));
+   if (b && d->ms)
+      xms_buffer_gone(b);
+   d->DestroyBuffer(device, b, alloc);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+x_CreateImage(VkDevice device, const VkImageCreateInfo *ci, const VkAllocationCallbacks *alloc, VkImage *out)
+{
+   struct xdevice *d = dev_of(device);
+   const VkResult r = d->CreateImage(device, ci, alloc, out);
+   struct xtrimg *e = r == VK_SUCCESS && d->dpt ? malloc(sizeof(*e)) : NULL;
+   if (e) {
+      *e = (struct xtrimg){ d, ci->format, ci->extent, ci->mipLevels, ci->arrayLayers, ci->samples, ci->usage };
+      free(xmap_take(&trimgs, HKEY(*out)));   /* a stale entry of a reused handle */
+      xmap_put(&trimgs, HKEY(*out), e);
+   }
+   if (r == VK_SUCCESS && d->ms) {
+      /* (a disjoint image has requirements per plane: not asked) */
+      VkMemoryDedicatedRequirements dr = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+      VkMemoryRequirements2 mr = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dr };
+      const bool q = !(ci->flags & VK_IMAGE_CREATE_DISJOINT_BIT);
+      if (q) {
+         const VkImageMemoryRequirementsInfo2 ri = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, *out };
+         d->GetImageMemoryRequirements2(device, &ri, &mr);
+      }
+      xms_image(d, *out, ci, q ? &mr.memoryRequirements : NULL,
+                dr.requiresDedicatedAllocation ? 2 : dr.prefersDedicatedAllocation ? 1 : 0);
+   }
+   return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_DestroyImage(VkDevice device, VkImage im, const VkAllocationCallbacks *alloc)
+{
+   struct xdevice *d = dev_of(device);
+   if (im && d->dpt)
+      free(xmap_take(&trimgs, HKEY(im)));
+   if (im && d->ms)
+      xms_image_gone(im);
+   d->DestroyImage(device, im, alloc);
+}
+
+/* ---- XMX_LAYER_MEMSTATS: allocations and bindings (memstats.c; the hooks are not handed out otherwise) ---- */
+static VKAPI_ATTR VkResult VKAPI_CALL
+x_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *alloc,
+                 VkDeviceMemory *out)
+{
+   struct xdevice *d = dev_of(device);
+   const VkResult r = d->AllocateMemory(device, ai, alloc, out);
+   if (r == VK_SUCCESS && d->ms)
+      xms_alloc(d, *out, ai);
+   return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_FreeMemory(VkDevice device, VkDeviceMemory mem, const VkAllocationCallbacks *alloc)
+{
+   struct xdevice *d = dev_of(device);
+   if (mem && d->ms)
+      xms_free(mem);
+   d->FreeMemory(device, mem, alloc);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+x_BindImageMemory(VkDevice device, VkImage im, VkDeviceMemory mem, VkDeviceSize off)
+{
+   struct xdevice *d = dev_of(device);
+   const VkResult r = d->BindImageMemory(device, im, mem, off);
+   if (r == VK_SUCCESS && d->ms)
+      xms_bind_image(im, mem, off);
+   return r;
+}
+
+/* (a swap chain image's binding has no memory: skipped) */
+static VKAPI_ATTR VkResult VKAPI_CALL
+x_BindImageMemory2(VkDevice device, uint32_t n, const VkBindImageMemoryInfo *bi)
+{
+   struct xdevice *d = dev_of(device);
+   const VkResult r = d->BindImageMemory2(device, n, bi);
+   for (uint32_t i = 0; r == VK_SUCCESS && d->ms && i < n; i++)
+      if (bi[i].memory)
+         xms_bind_image(bi[i].image, bi[i].memory, bi[i].memoryOffset);
+   return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+x_BindBufferMemory(VkDevice device, VkBuffer b, VkDeviceMemory mem, VkDeviceSize off)
+{
+   struct xdevice *d = dev_of(device);
+   const VkResult r = d->BindBufferMemory(device, b, mem, off);
+   if (r == VK_SUCCESS && d->ms)
+      xms_bind_buffer(b, mem, off);
+   return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+x_BindBufferMemory2(VkDevice device, uint32_t n, const VkBindBufferMemoryInfo *bi)
+{
+   struct xdevice *d = dev_of(device);
+   const VkResult r = d->BindBufferMemory2(device, n, bi);
+   for (uint32_t i = 0; r == VK_SUCCESS && d->ms && i < n; i++)
+      xms_bind_buffer(bi[i].buffer, bi[i].memory, bi[i].memoryOffset);
+   return r;
+}
+
+/* x_<function>(params): the call (args) bracketed as the pseudo pipeline of XDP_C_<type>; trace: its trace line
+ * (DPC_FN: none), written after the pair's first time stamp */
+#define DP_CMD_T(type, call, trace)                    \
+   struct xcmd *c = cmd_of(cb);                        \
+   struct xdevice *d = c ? c->dev : dev_of(cb);        \
+   const bool dt = dpc_before(c, XDP_C_##type);        \
+   if (c && d->dpt)                                    \
+      trace;                                           \
+   d->call;                                            \
+   if (dt)                                             \
+      dp_after(c);
+#define DPC_FN_T(n, type, params, args, trace) \
+   static VKAPI_ATTR void VKAPI_CALL x_##n params { DP_CMD_T(type, n args, trace) }
+#define DPC_FN(n, type, params, args) DPC_FN_T(n, type, params, args, (void)0)
+
+DPC_FN(CmdPipelineBarrier, PIPELINE_BARRIER,
+       (VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags f, uint32_t nm,
+        const VkMemoryBarrier *m, uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni,
+        const VkImageMemoryBarrier *im),
+       (cb, src, dst, f, nm, m, nb, b, ni, im))
+DPC_FN(CmdPipelineBarrier2, PIPELINE_BARRIER2, (VkCommandBuffer cb, const VkDependencyInfo *di), (cb, di))
+DPC_FN(CmdClearAttachments, CLEAR_ATTACHMENTS,
+       (VkCommandBuffer cb, uint32_t na, const VkClearAttachment *a, uint32_t nr, const VkClearRect *r),
+       (cb, na, a, nr, r))
+DPC_FN(CmdClearColorImage, CLEAR_COLOR_IMAGE,
+       (VkCommandBuffer cb, VkImage im, VkImageLayout l, const VkClearColorValue *v, uint32_t nr,
+        const VkImageSubresourceRange *r),
+       (cb, im, l, v, nr, r))
+DPC_FN(CmdClearDepthStencilImage, CLEAR_DEPTH_STENCIL_IMAGE,
+       (VkCommandBuffer cb, VkImage im, VkImageLayout l, const VkClearDepthStencilValue *v, uint32_t nr,
+        const VkImageSubresourceRange *r),
+       (cb, im, l, v, nr, r))
+DPC_FN_T(CmdCopyBuffer, COPY_BUFFER,
+         (VkCommandBuffer cb, VkBuffer s, VkBuffer t, uint32_t nr, const VkBufferCopy *r), (cb, s, t, nr, r),
+         dpt_copy_buffer(c, dt, XDP_C_COPY_BUFFER, s, t, nr, r, NULL))
+DPC_FN_T(CmdCopyBuffer2, COPY_BUFFER2, (VkCommandBuffer cb, const VkCopyBufferInfo2 *i), (cb, i),
+         dpt_copy_buffer(c, dt, XDP_C_COPY_BUFFER2, i->srcBuffer, i->dstBuffer, i->regionCount, NULL, i->pRegions))
+DPC_FN_T(CmdCopyImage, COPY_IMAGE,
+         (VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage t, VkImageLayout tl, uint32_t nr,
+          const VkImageCopy *r),
+         (cb, s, sl, t, tl, nr, r), dpt_copy_image(c, dt, XDP_C_COPY_IMAGE, s, sl, t, tl, nr, r, NULL))
+DPC_FN_T(CmdCopyImage2, COPY_IMAGE2, (VkCommandBuffer cb, const VkCopyImageInfo2 *i), (cb, i),
+         dpt_copy_image(c, dt, XDP_C_COPY_IMAGE2, i->srcImage, i->srcImageLayout, i->dstImage, i->dstImageLayout,
+                        i->regionCount, NULL, i->pRegions))
+DPC_FN_T(CmdCopyBufferToImage, COPY_BUFFER_TO_IMAGE,
+         (VkCommandBuffer cb, VkBuffer s, VkImage t, VkImageLayout tl, uint32_t nr, const VkBufferImageCopy *r),
+         (cb, s, t, tl, nr, r), dpt_buffer_image(c, dt, XDP_C_COPY_BUFFER_TO_IMAGE, true, s, t, tl, nr, r, NULL))
+DPC_FN_T(CmdCopyBufferToImage2, COPY_BUFFER_TO_IMAGE2, (VkCommandBuffer cb, const VkCopyBufferToImageInfo2 *i),
+         (cb, i),
+         dpt_buffer_image(c, dt, XDP_C_COPY_BUFFER_TO_IMAGE2, true, i->srcBuffer, i->dstImage, i->dstImageLayout,
+                          i->regionCount, NULL, i->pRegions))
+DPC_FN_T(CmdCopyImageToBuffer, COPY_IMAGE_TO_BUFFER,
+         (VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkBuffer t, uint32_t nr, const VkBufferImageCopy *r),
+         (cb, s, sl, t, nr, r), dpt_buffer_image(c, dt, XDP_C_COPY_IMAGE_TO_BUFFER, false, t, s, sl, nr, r, NULL))
+DPC_FN_T(CmdCopyImageToBuffer2, COPY_IMAGE_TO_BUFFER2, (VkCommandBuffer cb, const VkCopyImageToBufferInfo2 *i),
+         (cb, i),
+         dpt_buffer_image(c, dt, XDP_C_COPY_IMAGE_TO_BUFFER2, false, i->dstBuffer, i->srcImage, i->srcImageLayout,
+                          i->regionCount, NULL, i->pRegions))
+DPC_FN_T(CmdBlitImage, BLIT_IMAGE,
+         (VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage t, VkImageLayout tl, uint32_t nr,
+          const VkImageBlit *r, VkFilter f),
+         (cb, s, sl, t, tl, nr, r, f), dpt_blit(c, dt, XDP_C_BLIT_IMAGE, s, sl, t, tl, nr, r, NULL, f))
+DPC_FN_T(CmdBlitImage2, BLIT_IMAGE2, (VkCommandBuffer cb, const VkBlitImageInfo2 *i), (cb, i),
+         dpt_blit(c, dt, XDP_C_BLIT_IMAGE2, i->srcImage, i->srcImageLayout, i->dstImage, i->dstImageLayout,
+                  i->regionCount, NULL, i->pRegions, i->filter))
+DPC_FN(CmdResolveImage, RESOLVE_IMAGE,
+       (VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage t, VkImageLayout tl, uint32_t nr,
+        const VkImageResolve *r),
+       (cb, s, sl, t, tl, nr, r))
+DPC_FN(CmdResolveImage2, RESOLVE_IMAGE2, (VkCommandBuffer cb, const VkResolveImageInfo2 *i), (cb, i))
+DPC_FN_T(CmdFillBuffer, FILL_BUFFER,
+         (VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkDeviceSize size, uint32_t v), (cb, b, off, size, v),
+         dpt_fill(c, dt, b, off, size, v))
+DPC_FN_T(CmdUpdateBuffer, UPDATE_BUFFER,
+         (VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkDeviceSize size, const void *p), (cb, b, off, size, p),
+         dpt_update(c, dt, b, off, size))
+DPC_FN(CmdCopyQueryPoolResults, COPY_QUERY_POOL_RESULTS,
+       (VkCommandBuffer cb, VkQueryPool qp, uint32_t first, uint32_t nq, VkBuffer b, VkDeviceSize off,
+        VkDeviceSize stride, VkQueryResultFlags f),
+       (cb, qp, first, nq, b, off, stride, f))
+DPC_FN(CmdResetQueryPool, RESET_QUERY_POOL, (VkCommandBuffer cb, VkQueryPool qp, uint32_t first, uint32_t nq),
+       (cb, qp, first, nq))
+DPC_FN(CmdBeginQuery, BEGIN_QUERY, (VkCommandBuffer cb, VkQueryPool qp, uint32_t q, VkQueryControlFlags f),
+       (cb, qp, q, f))
+DPC_FN(CmdEndQuery, END_QUERY, (VkCommandBuffer cb, VkQueryPool qp, uint32_t q), (cb, qp, q))
+DPC_FN(CmdWriteTimestamp, WRITE_TIMESTAMP,
+       (VkCommandBuffer cb, VkPipelineStageFlagBits st, VkQueryPool qp, uint32_t q), (cb, st, qp, q))
+DPC_FN(CmdWriteTimestamp2, WRITE_TIMESTAMP2,
+       (VkCommandBuffer cb, VkPipelineStageFlags2 st, VkQueryPool qp, uint32_t q), (cb, st, qp, q))
+DPC_FN(CmdSetEvent, SET_EVENT, (VkCommandBuffer cb, VkEvent e, VkPipelineStageFlags st), (cb, e, st))
+DPC_FN(CmdSetEvent2, SET_EVENT2, (VkCommandBuffer cb, VkEvent e, const VkDependencyInfo *di), (cb, e, di))
+DPC_FN(CmdResetEvent, RESET_EVENT, (VkCommandBuffer cb, VkEvent e, VkPipelineStageFlags st), (cb, e, st))
+DPC_FN(CmdResetEvent2, RESET_EVENT2, (VkCommandBuffer cb, VkEvent e, VkPipelineStageFlags2 st), (cb, e, st))
+DPC_FN(CmdWaitEvents, WAIT_EVENTS,
+       (VkCommandBuffer cb, uint32_t ne, const VkEvent *e, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+        uint32_t nm, const VkMemoryBarrier *m, uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni,
+        const VkImageMemoryBarrier *im),
+       (cb, ne, e, src, dst, nm, m, nb, b, ni, im))
+DPC_FN(CmdWaitEvents2, WAIT_EVENTS2,
+       (VkCommandBuffer cb, uint32_t ne, const VkEvent *e, const VkDependencyInfo *di), (cb, ne, e, di))
+/* not inside a render pass instance with secondary command buffer contents only (dnots): no pair there */
+DPC_FN(CmdExecuteCommands, EXECUTE_COMMANDS, (VkCommandBuffer cb, uint32_t ns, const VkCommandBuffer *s),
+       (cb, ns, s))
+DPC_FN(CmdBeginConditionalRenderingEXT, BEGIN_CONDITIONAL_RENDERING,
+       (VkCommandBuffer cb, const VkConditionalRenderingBeginInfoEXT *i), (cb, i))
+DPC_FN(CmdEndConditionalRenderingEXT, END_CONDITIONAL_RENDERING, (VkCommandBuffer cb), (cb))
+DPC_FN(CmdBuildAccelerationStructuresKHR, BUILD_ACCELERATION_STRUCTURES,
+       (VkCommandBuffer cb, uint32_t ni, const VkAccelerationStructureBuildGeometryInfoKHR *i,
+        const VkAccelerationStructureBuildRangeInfoKHR *const *r),
+       (cb, ni, i, r))
+DPC_FN(CmdCopyAccelerationStructureKHR, COPY_ACCELERATION_STRUCTURE,
+       (VkCommandBuffer cb, const VkCopyAccelerationStructureInfoKHR *i), (cb, i))
+DPC_FN(CmdWriteAccelerationStructuresPropertiesKHR, WRITE_ACCELERATION_STRUCTURES_PROPERTIES,
+       (VkCommandBuffer cb, uint32_t na, const VkAccelerationStructureKHR *as, VkQueryType qt, VkQueryPool qp,
+        uint32_t first),
+       (cb, na, as, qt, qp, first))
+DPC_FN(CmdTraceRaysKHR, TRACE_RAYS,
+       (VkCommandBuffer cb, const VkStridedDeviceAddressRegionKHR *rg, const VkStridedDeviceAddressRegionKHR *ms,
+        const VkStridedDeviceAddressRegionKHR *ht, const VkStridedDeviceAddressRegionKHR *cl, uint32_t w, uint32_t h,
+        uint32_t z),
+       (cb, rg, ms, ht, cl, w, h, z))
+DPC_FN(CmdTraceRaysIndirectKHR, TRACE_RAYS_INDIRECT,
+       (VkCommandBuffer cb, const VkStridedDeviceAddressRegionKHR *rg, const VkStridedDeviceAddressRegionKHR *ms,
+        const VkStridedDeviceAddressRegionKHR *ht, const VkStridedDeviceAddressRegionKHR *cl, VkDeviceAddress a),
+       (cb, rg, ms, ht, cl, a))
+DPC_FN(CmdTraceRaysIndirect2KHR, TRACE_RAYS_INDIRECT2, (VkCommandBuffer cb, VkDeviceAddress a), (cb, a))
+DPC_FN(CmdPreprocessGeneratedCommandsEXT, PREPROCESS_GENERATED_COMMANDS,
+       (VkCommandBuffer cb, const VkGeneratedCommandsInfoEXT *gi, VkCommandBuffer state), (cb, gi, state))
+
+/* Render pass instances: a command that begins, moves on in or ends one gets its pair only where the state before
+ * and after it allows time stamps; nots: none may go after it. With multiview a time stamp would take one query per
+ * view; with secondary command buffer contents only, the primary may hold nothing but vkCmdExecuteCommands; between a
+ * suspension and the resumption no action command may go. (Multiview of a VkRenderPass is not seen: not tracked.) */
+static inline bool
+dpc_rp_before(struct xcmd *c, bool nots, unsigned type)
+{
+   if (c && nots)
+      c->dnots = true;
+   return dpc_before(c, type);
+}
+
+static inline void
+dpc_rp_after(struct xcmd *c, bool nots, bool dt)
+{
+   if (dt)
+      dp_after(c);
+   if (c)
+      c->dnots = nots;
+}
+
+/* first time stamp outside, second inside (with the load operations: clears) */
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo *ri)
+{
+   struct xcmd *c = cmd_of(cb);
+   struct xdevice *d = c ? c->dev : dev_of(cb);
+   const VkRenderingFlags f = ri->flags;
+   const bool nots = ri->viewMask || ((f & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) &&
+                                      !(f & VK_RENDERING_CONTENTS_INLINE_BIT_KHR));
+   /* a resumption: its first time stamp would follow the suspension */
+   const bool dt = dpc_rp_before(c, nots || (f & VK_RENDERING_RESUMING_BIT), XDP_C_BEGIN_RENDERING);
+   d->CmdBeginRendering(cb, ri);
+   dpc_rp_after(c, nots, dt);
+   if (c)
+      c->drflags = f;
+}
+
+/* first time stamp inside, second outside (with the store operations and resolves); a suspension: no second */
+static inline bool
+dpc_end_rendering_before(struct xcmd *c, unsigned type)
+{
+   return dpc_rp_before(c, c && (c->drflags & VK_RENDERING_SUSPENDING_BIT), type);
+}
+
+static inline void
+dpc_end_rendering_after(struct xcmd *c, bool dt)
+{
+   dpc_rp_after(c, c && (c->drflags & VK_RENDERING_SUSPENDING_BIT), dt);
+   if (c)
+      c->drflags = 0;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdEndRendering(VkCommandBuffer cb)
+{
+   struct xcmd *c = cmd_of(cb);
+   struct xdevice *d = c ? c->dev : dev_of(cb);
+   const bool dt = dpc_end_rendering_before(c, XDP_C_END_RENDERING);
+   d->CmdEndRendering(cb);
+   dpc_end_rendering_after(c, dt);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdEndRendering2KHR(VkCommandBuffer cb, const VkRenderingEndInfoKHR *ei)
+{
+   struct xcmd *c = cmd_of(cb);
+   struct xdevice *d = c ? c->dev : dev_of(cb);
+   const bool dt = dpc_end_rendering_before(c, XDP_C_END_RENDERING2);
+   d->CmdEndRendering2KHR(cb, ei);
+   dpc_end_rendering_after(c, dt);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdBeginRenderPass(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents sc)
+{
+   struct xcmd *c = cmd_of(cb);
+   struct xdevice *d = c ? c->dev : dev_of(cb);
+   const bool nots = sc == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
+   const bool dt = dpc_rp_before(c, nots, XDP_C_BEGIN_RENDER_PASS);
+   d->CmdBeginRenderPass(cb, bi, sc);
+   dpc_rp_after(c, nots, dt);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdBeginRenderPass2(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, const VkSubpassBeginInfo *sbi)
+{
+   struct xcmd *c = cmd_of(cb);
+   struct xdevice *d = c ? c->dev : dev_of(cb);
+   const bool nots = sbi->contents == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
+   const bool dt = dpc_rp_before(c, nots, XDP_C_BEGIN_RENDER_PASS2);
+   d->CmdBeginRenderPass2(cb, bi, sbi);
+   dpc_rp_after(c, nots, dt);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdNextSubpass(VkCommandBuffer cb, VkSubpassContents sc)
+{
+   struct xcmd *c = cmd_of(cb);
+   struct xdevice *d = c ? c->dev : dev_of(cb);
+   const bool nots = sc == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
+   const bool dt = dpc_rp_before(c, nots, XDP_C_NEXT_SUBPASS);
+   d->CmdNextSubpass(cb, sc);
+   dpc_rp_after(c, nots, dt);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdNextSubpass2(VkCommandBuffer cb, const VkSubpassBeginInfo *sbi, const VkSubpassEndInfo *sei)
+{
+   struct xcmd *c = cmd_of(cb);
+   struct xdevice *d = c ? c->dev : dev_of(cb);
+   const bool nots = sbi->contents == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
+   const bool dt = dpc_rp_before(c, nots, XDP_C_NEXT_SUBPASS2);
+   d->CmdNextSubpass2(cb, sbi, sei);
+   dpc_rp_after(c, nots, dt);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdEndRenderPass(VkCommandBuffer cb)
+{
+   struct xcmd *c = cmd_of(cb);
+   struct xdevice *d = c ? c->dev : dev_of(cb);
+   const bool dt = dpc_rp_before(c, false, XDP_C_END_RENDER_PASS);
+   d->CmdEndRenderPass(cb);
+   dpc_rp_after(c, false, dt);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdEndRenderPass2(VkCommandBuffer cb, const VkSubpassEndInfo *sei)
+{
+   struct xcmd *c = cmd_of(cb);
+   struct xdevice *d = c ? c->dev : dev_of(cb);
+   const bool dt = dpc_rp_before(c, false, XDP_C_END_RENDER_PASS2);
+   d->CmdEndRenderPass2(cb, sei);
+   dpc_rp_after(c, false, dt);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -1550,6 +2682,10 @@ x_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pi)
    struct xdevice *d = dev_of(queue);
    if (d->prof)
       xprof_present(xlog);
+   if (d->dp)
+      xdp_present(xlog);
+   if (d->ms)
+      xms_tick();
    if (d->pace)
       return xpace_present(d->pace, queue, pi);
    return d->QueuePresentKHR(queue, pi);
@@ -1560,6 +2696,7 @@ x_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pi)
 static int of_dev(void *v, void *u) { return *(struct xdevice **)v == u; }
 static void free_entry(void *v, void *u) { (void)u; free(v); }
 static void free_kernel(void *v, void *u) { (void)u; atomic_fetch_sub(&replaced_count, 1); free(v); }
+static void keep_entry(void *v, void *u) { (void)v; (void)u; }   /* xdp_pipe: stays in the report list */
 struct pool_purge { struct xdevice *dev; struct xcmdpool *list; };
 static int pool_of_dev(void *v, void *u) { return ((struct xcmdpool *)v)->dev == ((struct pool_purge *)u)->dev; }
 static void
@@ -1579,6 +2716,8 @@ x_DestroyDevice(VkDevice device, const VkAllocationCallbacks *alloc)
       return;
    if (d->prof)
       xprof_final(xlog);
+   if (d->ms)
+      xms_device_gone(d);
    xpace_destroy(d->pace);
    struct xdevice *cached = d;
    atomic_compare_exchange_strong(&last_dev, &cached, NULL);
@@ -1587,6 +2726,12 @@ x_DestroyDevice(VkDevice device, const VkAllocationCallbacks *alloc)
    xmap_take_if(&set_layouts, of_dev, free_entry, d);
    xmap_take_if(&pipe_layouts, of_dev, free_entry, d);
    xmap_take_if(&pipelines, of_dev, free_kernel, d);
+   if (d->dp)
+      xmap_take_if(&dpipes, of_dev, keep_entry, d);
+   if (d->dpt) {
+      xmap_take_if(&trbufs, of_dev, free_entry, d);
+      xmap_take_if(&trimgs, of_dev, free_entry, d);
+   }
    atomic_fetch_add(&pipe_epoch, 1);
    /* command pools: collected under the map's lock, their descriptor pools destroyed outside it */
    struct pool_purge pp = { d, NULL };
@@ -1632,6 +2777,31 @@ phys_has_ext(struct xinstance *in, VkPhysicalDevice phys, const char *name)
       r = !strcmp(p[i].extensionName, name);
    free(p);
    return r;
+}
+
+/* a layer built without the developer tools (the default, tools.h) ignores their variables: one line in the log, the
+ * first time a device is created with one of them set */
+static void
+tools_hint(void)
+{
+   static const char *const vars[] = {
+      "XMX_LAYER_PROF", "XMX_LAYER_PROF_SEC", "XMX_LAYER_PACE", "XMX_LAYER_PACE_IMAGES", "XMX_LAYER_PACE_K",
+      "XMX_LAYER_PACE_LOG", "XMX_LAYER_PACE_TRACE", "XMX_LAYER_FORCE_GRF", "XMX_LAYER_DRAWPROF",
+      "XMX_LAYER_DRAWPROF_CMDS", "XMX_LAYER_DRAWPROF_CMDS_TRACE", "XMX_LAYER_DRAWPROF_SPV", "XMX_LAYER_DRAWPROF_TRACE",
+      "XMX_LAYER_MEMSTATS",
+   };
+   static atomic_flag said = ATOMIC_FLAG_INIT;
+   if (XMX_LAYER_TOOLS)
+      return;
+   for (size_t i = 0; i < sizeof(vars) / sizeof(vars[0]); i++) {
+      const char *e = getenv(vars[i]);
+      if (e && *e && strcmp(e, "0")) {
+         if (!atomic_flag_test_and_set(&said))
+            xlog("%s ignored: the developer tools are only in the layer of the debug package (or one built with "
+                 "XMX_LAYER_TOOLS=1)", vars[i]);
+         return;
+      }
+   }
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -1710,6 +2880,47 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
 #define X(n) d->n = (PFN_vk##n)gdpa(*out, "vk" #n);
    DEVICE_FNS(X)
 #undef X
+   /* the profiling tools' functions, under the conditions tool_hook hands out their hooks */
+#define X(n, a)                           \
+   d->n = (PFN_vk##n)gdpa(*out, "vk" #n); \
+   if (!d->n && *a)                       \
+      d->n = (PFN_vk##n)gdpa(*out, a);
+   if (xdp_enabled()) {
+      DP_FNS(X)
+   }
+   if (xdp_cmds()) {
+      DPC_FNS(X)
+   }
+   if (xdp_cmds_trace() || xms_enabled()) {
+      OBJ_FNS(X)
+   }
+   if (xms_enabled()) {
+      MS_FNS(X)
+   }
+#undef X
+   /* XMX_LAYER_MEMSTATS: the memory types (logged) and the heaps' budget for the summaries */
+   if (xms_enabled()) {
+      PFN_vkGetPhysicalDeviceMemoryProperties gmp =
+         (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(in->handle, "vkGetPhysicalDeviceMemoryProperties");
+      PFN_vkGetPhysicalDeviceMemoryProperties2 gmp2 = NULL;
+      if (phys_has_ext(in, phys, "VK_EXT_memory_budget")) {
+         gmp2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)gipa(in->handle, "vkGetPhysicalDeviceMemoryProperties2");
+         if (!gmp2)
+            gmp2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)gipa(in->handle,
+                                                                  "vkGetPhysicalDeviceMemoryProperties2KHR");
+      }
+      d->ms = gmp && d->AllocateMemory && d->FreeMemory && d->BindImageMemory && d->BindBufferMemory &&
+              d->GetImageMemoryRequirements2 && d->GetBufferMemoryRequirements2 && d->CreateImage &&
+              d->DestroyImage && d->CreateBuffer && d->DestroyBuffer;
+      if (d->ms) {
+         VkPhysicalDeviceMemoryProperties mp;
+         memset(&mp, 0, sizeof(mp));   /* the padding too: xms_device compares it with the last device's */
+         gmp(phys, &mp);
+         xms_device(d, phys, &mp, gmp2, xlog);
+      } else {
+         xlog("memstats: XMX_LAYER_MEMSTATS off for this device: the driver lacks a memory call");
+      }
+   }
    d->pace = xpace_create(*out, gdpa);
    VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
    in->GetPhysicalDeviceProperties2(phys, &p2);
@@ -1719,17 +2930,25 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
    if (d->gen) {
       d->info.gen = d->gen->name;
       d->info.max_grf = d->gen->max_grf;
-      /* XMX_LAYER_FORCE_GRF=256: on Xe3, the kernels' own register count (up to 256), to compare it with the 128 GRF
-       * the layer compiles for; Xe2 has no 256-GRF threads on an unpatched driver. 128 is the default. */
-      const char *fg = getenv("XMX_LAYER_FORCE_GRF");
+      /* XMX_LAYER_FORCE_GRF=256 (a layer built with the developer tools): on Xe3, the kernels' own register count (up
+       * to 256), to compare it with the 128 GRF the layer compiles for; Xe2 has no 256-GRF threads on an unpatched
+       * driver. 128 is the default. */
+      const char *fg = XMX_LAYER_TOOLS ? getenv("XMX_LAYER_FORCE_GRF") : NULL;
       if (fg && !strcmp(fg, "256") && !strcmp(d->gen->name, "xe3"))
          d->info.max_grf = 0;
       else if (fg && fg[0] && strcmp(fg, "128"))
          xlog("XMX_LAYER_FORCE_GRF=%s ignored (256 on Xe3 only; 128 is the default)", fg);
    }
-   d->prof = xprof_enabled() && d->CreateQueryPool && d->CmdWriteTimestamp && d->GetQueryPoolResults &&
-             p2.properties.limits.timestampComputeAndGraphics;
-   if (d->prof) {
+   const bool ts_ok = d->CreateQueryPool && d->CmdWriteTimestamp && d->GetQueryPoolResults &&
+                      p2.properties.limits.timestampComputeAndGraphics;
+   d->prof = xprof_enabled() && ts_ok;
+   /* (the optional draws need no check: their hooks are handed out only where the driver has them) */
+   d->dp = xdp_enabled() && ts_ok && d->CreateGraphicsPipelines && d->CreateCommandPool && d->CmdDraw &&
+           d->CmdDrawIndexed && d->CmdDrawIndirect && d->CmdDrawIndexedIndirect;
+   d->dpc = d->dp && xdp_cmds();
+   d->dpt = d->dpc && xdp_cmds_trace() && d->CreateBuffer && d->DestroyBuffer && d->CreateImage && d->DestroyImage;
+   d->dp_queries = d->dpc ? 2 * DP_QUERIES : DP_QUERIES;
+   if (d->prof || d->dp) {
       d->ts_period = p2.properties.limits.timestampPeriod;
       uint32_t nf = 0;
       in->GetPhysicalDeviceQueueFamilyProperties(phys, &nf, NULL);
@@ -1737,14 +2956,25 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
       nf = nf > 16 ? 16 : nf;
       in->GetPhysicalDeviceQueueFamilyProperties(phys, &nf, qf);
       uint32_t bits = 64;
-      for (uint32_t i = 0; i < nf; i++)
+      for (uint32_t i = 0; i < nf; i++) {
          if (qf[i].timestampValidBits && qf[i].timestampValidBits < bits)
             bits = qf[i].timestampValidBits;
+         if (qf[i].timestampValidBits && (qf[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)))
+            d->dp_families |= 1u << i;
+      }
       d->ts_mask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
       d->prof_mode = xprof_mode();
       d->prof_run = d->prof_mode == 2 ? xprof_kernel("runs") : -1;
-      xlog("profiling: time stamp period %.3f ns, %u valid bits", d->ts_period, bits);
+      xlog("profiling: time stamp period %.3f ns, %u valid bits%s%s", d->ts_period, bits,
+           d->dp ? ", draw profiling (XMX_LAYER_DRAWPROF)" : "",
+           d->dpc ? " with the other commands and whole command buffers (XMX_LAYER_DRAWPROF_CMDS)" : "");
+      if (d->dpc)
+         xdp_cmd_table(xlog);
+      if (d->dpt)
+         xlog("drawprof: XMX_LAYER_DRAWPROF_CMDS_TRACE: \"dpt\" lines for fills, updates, copies and blits while "
+              "recording, at most %d per type and recording", XDP_TRACE_MAX);
    }
+   tools_hint();
    const char *sd = getenv("ANV_CM_SPV_DIR"), *pfx = getenv("WINEPREFIX");
    if (sd && *sd)
       snprintf(d->dir, sizeof(d->dir), "%s", sd);
@@ -1873,6 +3103,30 @@ x_DestroyInstance(VkInstance instance, const VkAllocationCallbacks *alloc)
    HOOK(CmdDispatch); HOOK(CmdDispatchBase); HOOK(CmdDispatchIndirect); HOOK(QueuePresentKHR); HOOK(EndCommandBuffer); \
    HOOK(CmdPushDescriptorSetKHR)
 
+/* the profiling tools' function for a command, by its name or alias, while the tool's variable is set (NULL with
+ * none set: the command never goes through the layer); handed out only if the next layer has that name too */
+static PFN_vkVoidFunction
+tool_hook(const char *name)
+{
+#define X(n, a)                                             \
+   if (!strcmp(name, "vk" #n) || (*a && !strcmp(name, a))) \
+      return (PFN_vkVoidFunction)x_##n;
+   if (xdp_enabled()) {
+      DP_FNS(X)
+   }
+   if (xdp_cmds() && !strncmp(name, "vkCmd", 5)) {
+      DPC_HOOKED(X)
+   }
+   if (xdp_cmds_trace() || xms_enabled()) {
+      OBJ_FNS(X)
+   }
+   if (xms_enabled()) {
+      MS_HOOKED(X)
+   }
+#undef X
+   return NULL;
+}
+
 EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 xmx_GetDeviceProcAddr(VkDevice device, const char *name)
 {
@@ -1880,6 +3134,10 @@ xmx_GetDeviceProcAddr(VkDevice device, const char *name)
    if (pf)
       return pf;
    DEVICE_HOOKS;
+   if ((pf = tool_hook(name))) {
+      struct xdevice *d = dev_of(device);
+      return d && d->gdpa(device, name) ? pf : NULL;
+   }
    if (!strcmp(name, "vkCmdDispatchBaseKHR"))
       return (PFN_vkVoidFunction)x_CmdDispatchBase;
    if (!strcmp(name, "vkGetDeviceProcAddr"))
@@ -1899,6 +3157,11 @@ xmx_GetInstanceProcAddr(VkInstance instance, const char *name)
    if (!strcmp(name, "vkGetPhysicalDeviceFeatures2KHR"))
       return (PFN_vkVoidFunction)x_GetPhysicalDeviceFeatures2;
    DEVICE_HOOKS;
+   PFN_vkVoidFunction pf = tool_hook(name);
+   if (pf) {
+      struct xinstance *in = instance ? xmap_get(&instances, DKEY(instance)) : NULL;
+      return in && in->gipa(instance, name) ? pf : NULL;
+   }
    if (!strcmp(name, "vkGetInstanceProcAddr"))
       return (PFN_vkVoidFunction)xmx_GetInstanceProcAddr;
    if (!strcmp(name, "vkGetDeviceProcAddr"))

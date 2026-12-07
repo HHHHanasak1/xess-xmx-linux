@@ -333,7 +333,7 @@ These variables tune what the FSR routes and optical flow hand to XeSS. You can 
 | `FFX_XEFG_OFLOW_DIV=1..4` | Run optical flow at `1/n` of the display resolution (`1` to `4`, default `1`) |
 | `FFX_XEFG_CAP=auto\|<us>\|0` | Rendered frame interval in microseconds via XeLL: `auto` (default with `OFLOW_FG=1`), `<us>` fixed interval per rendered frame, or `0` (off) |
 | `FFX_XEFG_REFRESH=<Hz>` | Override the display refresh rate for `FFX_XEFG_CAP=auto` when Windows/Wine reports a wrong one (default from `EnumDisplaySettingsA`, or `144` Hz) |
-| `XMX_LAYER_PACE=1` | Experiment, off by default, needs the layer (`stock` mode): spaces each rendered frame's images evenly on the display instead of one refresh apart. Use it only with a fixed cap at 3x or more (`FFX_XEFG_CAP=<us>`); at 2x under the automatic cap it lowers the frame rate by about 6% |
+| `XMX_LAYER_PACE=1` | Experiment, off by default, only in the layer of the debug archive (`xess-xmx-linux-<date>-debug.zip`, `stock` mode): spaces each rendered frame's images evenly on the display instead of one refresh apart. Use it only with a fixed cap at 3x or more (`FFX_XEFG_CAP=<us>`); at 2x under the automatic cap it lowers the frame rate by about 6% |
 
 The other `FFX_XESS_*` and `FFX_XEFG_*` variables are for logs and debugging (the log files and levels, `FFX_XEFG_MULT`, `FFX_XEFG_TIMES`, `FFX_XEFG_VENDOR`, `FFX_XEFG_EXCLUSIVE`, the optical flow's depth and cap padding, the exposure switches): [dev/debugging.md](dev/debugging.md).
 

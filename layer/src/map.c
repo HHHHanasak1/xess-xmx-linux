@@ -116,6 +116,16 @@ xmap_take(struct xmap *m, uint64_t k)
 }
 
 void
+xmap_each(struct xmap *m, void (*f)(void *v, void *user), void *user)
+{
+   pthread_rwlock_rdlock(&m->lock);
+   for (unsigned i = 0; i < m->cap; i++)
+      if (m->keys[i] != EMPTY && m->keys[i] != GONE)
+         f(m->vals[i], user);
+   pthread_rwlock_unlock(&m->lock);
+}
+
+void
 xmap_take_if(struct xmap *m, int (*pred)(void *v, void *user), void (*f)(void *v, void *user), void *user)
 {
    pthread_rwlock_wrlock(&m->lock);

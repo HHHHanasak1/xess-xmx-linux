@@ -4,7 +4,8 @@ Builds release/xess-xmx-linux-<version>.zip from the working tree: the binaries 
 lib/mesa-<version>/libvulkan_intel.so, the default's name in lib/active, and lib/libvulkan_intel.so built from
 icd/xmx-icd.c, which loads one of them),
 lib/bundled/ (tools/build-deps.sh), the Vulkan layer for an unpatched driver (layer/), the scripts,
-tools, patches and docs. Shell and Python scripts get the executable bit.
+tools, patches and docs. Shell and Python scripts get the executable bit. A version ending in -debug is the debug
+archive, whose layer has the developer tools (layer/build.sh with XMX_LAYER_TOOLS=1); any other takes the layer without.
 Kernels are not included (they are compiled on the user's machine). Refuses to run if a binary is missing."""
 import os, sys, zipfile
 
@@ -55,7 +56,8 @@ bundled = ["lib/bundled/" + f for f in ("libSPIRV-Tools.so", "libdisplay-info.so
                                          "LICENSE.libdisplay-info", "SOURCES.txt")]
 files += bundled
 # layer/: VK_LAYER_XESS_xmx for an unpatched ANV (stock mode, xmx-stock.sh). The release is packed in a fresh clone, so
-# libVkLayer_xess_xmx.so is the CI artifact "xmx-layer" (job "layer", layer/build.sh) copied into layer/; the manifest
+# libVkLayer_xess_xmx.so is the CI artifact "xmx-layer" (job "layer", layer/build.sh) copied into layer/, for the debug
+# archive (<version>-debug) "xmx-layer-debug" (XMX_LAYER_TOOLS=1, the developer tools built in); the manifest
 # is the repository's layer/VkLayer_xess_xmx.json (library_path ./libVkLayer_xess_xmx.so, next to it). At run time it
 # needs tools/cm-compile.sh and the compiler bundle (igc/), which the package has anyway. BLAKE3 is compiled into it
 # (its licences ship). layer/gpu-ids.txt: the GPUs the layer serves, which install.sh reads for its stock-mode choice
@@ -66,6 +68,9 @@ if os.path.isfile(so):
     d = open(so, "rb").read()
     if not d.startswith(b"\x7fELF") or b"xmx_NegotiateLoaderLayerInterfaceVersion" not in d:
         sys.exit("layer/libVkLayer_xess_xmx.so is not the layer (layer/build.sh)")
+    if (b"drawprof: recording" in d) != version.endswith("-debug"):
+        sys.exit("layer/libVkLayer_xess_xmx.so: the developer tools belong in the debug archive's layer only "
+                 "(<version>-debug: CI artifact xmx-layer-debug; any other version: xmx-layer)")
 files += layer
 for dp, dn, fn in os.walk(os.path.join(root, "docs")):   # docs/ and docs/dev/
     dn.sort()

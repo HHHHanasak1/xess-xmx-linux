@@ -34,6 +34,9 @@
 #include <unistd.h>
 
 #include "pace.h"
+#if !XMX_LAYER_TOOLS
+#error "pace.c belongs to the layer with the developer tools: build it with -DXMX_LAYER_TOOLS=1"
+#endif
 
 #define MAXQ 16
 #define MAXSW 8
