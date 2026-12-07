@@ -40,8 +40,8 @@ main(int argc, char **argv)
       return 2;
    const char *sdir = argv[1], *refroot = argv[2], *oldhelper = argv[3];
    const bool xe2 = getenv("TEST_GEN") && !strcmp(getenv("TEST_GEN"), "xe2");
-   const struct xmx_dev_info dev = xe2 ? (struct xmx_dev_info){ 0xe20b, 64, 128, "xe2" }
-                                       : (struct xmx_dev_info){ 0xb080, 64, 0, "xe3" };
+   const struct xmx_dev_info dev = xe2 ? (struct xmx_dev_info){ 0xe20b, 64, 128, "xe2", false }
+                                       : (struct xmx_dev_info){ 0xb080, 64, 0, "xe3", false };
    const int ids[] = { 3, 1, 0 };   /* dyn_1 is the kernel with group_count */
    for (unsigned t = 0; t < 3; t++) {
       const int id = ids[t];
@@ -72,7 +72,7 @@ main(int argc, char **argv)
       CHECK(strstr(path, xe2 ? "_xe2-g128_" : "_xe3_"));
       if (xe2 && t == 0) {
          /* the same kernel for an Xe3 device on the same toolchain: its own file, at the kernel's 256 GRF */
-         const struct xmx_dev_info x3 = { 0xe20b, 64, 0, "xe3" };   /* same id on purpose: only the cap differs */
+         const struct xmx_dev_info x3 = { 0xe20b, 64, 0, "xe3", false };   /* same id on purpose: only the cap differs */
          char p3[700], d3[512];
          xmx_cache_path(&x3, hash, d3, sizeof(d3), p3, sizeof(p3));
          CHECK(strcmp(p3, path) != 0);

@@ -112,10 +112,12 @@ jobs:
             v=$(objdump -T $so | grep -o 'GLIBC_2\.[0-9]*' | sort -t. -k2 -n -u | tail -1 | cut -d. -f2)
             echo "$so: GLIBC_2.$v"; [ "$v" -le 38 ]
           done
-          grep -aq 'drawprof: recording' out-debug/libVkLayer_xess_xmx.so
-          if grep -aq 'drawprof: recording' out/libVkLayer_xess_xmx.so; then
-            echo "out/libVkLayer_xess_xmx.so has the developer tools"; exit 1
-          fi
+          for s in 'drawprof: recording' 'heap: capture mode'; do
+            grep -aq "$s" out-debug/libVkLayer_xess_xmx.so
+            if grep -aq "$s" out/libVkLayer_xess_xmx.so; then
+              echo "out/libVkLayer_xess_xmx.so has the developer tools ($s)"; exit 1
+            fi
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: xmx-layer

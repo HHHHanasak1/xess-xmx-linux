@@ -431,7 +431,7 @@ main(int argc, char **argv)
    /* 3. kernels */
    /* the compile of the device's generation (gens.h); a GPU the layer does not serve compiles as the Xe3 B390 */
    const struct xmx_gen *gen = xmx_gen_of(dev_id);
-   struct xmx_dev_info di = { gen ? dev_id : 0xb080, 64, 0, "xe3" };
+   struct xmx_dev_info di = { gen ? dev_id : 0xb080, 64, 0, "xe3", false };
    if (!gen)
       gen = xmx_gen_of(0xb080);
    di.gen = gen->name;

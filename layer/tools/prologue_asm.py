@@ -158,3 +158,97 @@ if __name__ == '__main__':
         gv = struct.unpack_from('<I', d, 472)[0]
         g = None if gv == 0xffffffff else gv
     open(args[-1], 'wb').write(prologue_bytes(d, g, gen))
+
+
+# ---- the heap-mode prologue (kernels compiled with bindless surfaces, vkd3d-proton's VK_EXT_descriptor_heap) ----
+# The inline data (r1) is laid out by the layer: dwords 0-2 num_workgroups, 3 the resource heap's offset from the
+# bindless surface state base (ANV's heap.surfaces_offset), 4-5 the address of this dispatch's push data. The
+# cross-thread data may fill r2..r5 (bindless handles are 8 bytes each), so the scratch registers are r20 and up:
+# r20-r23 the 256 bytes of push data, r24 a handle being built, r26 the load address, r28 the thread id work.
+def hclr(r):                  # rR = 0 (r2..r5)
+    return ins(f'mov (16|M0)              r{r}.0<1>:ud    0x0:ud')
+
+
+def himm(slot, v):            # dword `slot` of r2..r5 = v
+    return ins(f'mov (1|M0)               r{2 + slot // 16}.{slot % 16}<1>:ud    0x{v:x}:ud')
+
+
+def hgc(slot, i):             # dword `slot` of r2..r5 = num_workgroups[i] (inline dword i)
+    return ins(f'mov (1|M0)               r{2 + slot // 16}.{slot % 16}<1>:ud    r1.{i}<0;1,0>:ud')
+
+
+def haddr():                  # r26.0:uq = the push data address (inline dwords 4-5)
+    return ins('mov (1|M0)               r26.0<1>:uq   r1.2<0;1,0>:uq')
+
+
+def hload():                  # r20..r23 = the 64 dwords of push data (A64 transposed load)
+    return '(W)     send.ugm (1|M0)          r20      r26  null:0  0x0            0x0240F580           {A@1,$0}'
+
+
+def hwait():
+    return '        sync.nop                 null                             {$0.dst}'
+
+
+def hshl(w, s):               # r24.0 = push dword w << s
+    return ins(f'shl (1|M0)               r24.0<1>:ud   r{20 + w // 16}.{w % 16}<0;1,0>:ud   0x{s:x}:ud')
+
+
+def haddso():                 # r24.0 += the heap's surface offset (inline dword 3)
+    return ins('add (1|M0)               r24.0<1>:ud   r24.0<0;1,0>:ud   r1.3<0;1,0>:ud')
+
+
+def hput(slot, c):            # dword `slot` of r2..r5 = r24.0 + c
+    return ins(f'add (1|M0)               r{2 + slot // 16}.{slot % 16}<1>:ud    r24.0<0;1,0>:ud   0x{c:x}:ud')
+
+
+def htid():                   # r28.0 = thread id in the group
+    return ins('and (1|M0)               r28.0<1>:ud   r0.2<0;1,0>:ud    0xff:ud')
+
+
+def hand41(m):
+    return ins(f'and (1|M0)               r28.1<1>:ud   r28.0<0;1,0>:ud   0x{m:x}:ud')
+
+
+def hshr42(s):
+    return ins(f'shr (1|M0)               r28.2<1>:ud   r28.0<0;1,0>:ud   0x{s:x}:ud')
+
+
+def hand42(m):
+    return ins(f'and (1|M0)               r28.2<1>:ud   r28.2<0;1,0>:ud   0x{m:x}:ud')
+
+
+def hshr43(s):
+    return ins(f'shr (1|M0)               r28.3<1>:ud   r28.0<0;1,0>:ud   0x{s:x}:ud')
+
+
+def hlid(i):                  # r1.i:uw = local id i
+    return ins(f'mov (1|M0)               r1.{i}<1>:uw    r28.{i + 1}<0;1,0>:ud')
+
+
+def heap_prologue_lines(hdr, surfaces, sampler_handle=None):
+    """hdr: a CMLB image (512-byte header). surfaces: [(push dword, shift, constant)] per surface, in surface order;
+    the handle of surface k = (push[dword] << shift) + surfaces_offset + constant. Mirrors prologue.c
+    (xmx_heap_prologue)."""
+    code_size, grf, slm, barriers, lx, ly, lz, cross, per = struct.unpack_from('<9I', hdr, 4)
+    cd = hdr[40:40 + 256]
+    nsurf = struct.unpack_from('<I', hdr, 296)[0]
+    slots = struct.unpack_from(f'<{nsurf}I', hdr, 300)
+    smp, gc_off = struct.unpack_from('<2I', hdr, 492)
+    nreg = max(1, (cross + 63) // 64)
+    L = [hclr(2 + r) for r in range(nreg)]
+    for i in range(nreg * 16):
+        v = struct.unpack_from('<I', cd, 4 * i)[0]
+        if v and 4 * i < cross:
+            L.append(himm(i, v))
+    if gc_off != 0xffffffff:
+        for i in range(3):
+            L.append(hgc(gc_off // 4 + i, i))
+    if nsurf:
+        L += [haddr(), hload(), hwait()]
+        for k, (w, s, c) in enumerate(surfaces):
+            L += [hshl(w, s), haddso(), hput(slots[k] // 4, c)]
+    if smp != 0xffffffff and sampler_handle is not None:
+        L.append(himm(smp // 4, sampler_handle))
+    L += [htid(), r1clr(), hand41(lx - 1), hshr42(log2(lx)), hand42(ly - 1), hshr43(log2(lx * ly)),
+          hlid(0), hlid(1), hlid(2)]
+    return L

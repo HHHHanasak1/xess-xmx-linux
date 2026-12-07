@@ -69,3 +69,12 @@ struct anvbin_kernel {
  * into t and kc). false and err if the template lacks an entry the kernel needs. */
 bool anvbin_kernel(const struct anvbin *t, const struct anvbin_kernel *kc, struct anvbin *out, char *err,
                    size_t errlen);
+
+/* Heap mode (vkd3d-proton's VK_EXT_descriptor_heap): t is the heap template (template_heap.comp, created with
+ * VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT). anvbin_heap_template checks that its bind map is what the heap
+ * prologue needs (heap binding mode, the push data address inline, the client push data as push range 0) and gives
+ * the inline id of the heap's surface offset; info describes the template either way. anvbin_kernel_heap writes the
+ * kernel's binary: no binding or sampler table, inline dwords num_workgroups x3, so_dword, push address lo/hi. */
+bool anvbin_heap_template(const struct anvbin *t, uint8_t *so_dword, char *info, size_t infolen);
+bool anvbin_kernel_heap(const struct anvbin *t, const struct anvbin_kernel *kc, uint8_t so_dword, struct anvbin *out,
+                        char *err, size_t errlen);

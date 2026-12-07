@@ -38,6 +38,16 @@ struct anv_layout {
                                  * slots get the kernel's first surface instead (never accessed) */
    uint16_t layout_type_direct;
    uint8_t inl_num_wg[3];       /* inline dword ids of num_workgroups x/y/z */
+   /* vkd3d-proton's VK_EXT_descriptor_heap mode (docs/dev/descriptor-heap-design.md); dyn_state_base 0: not served on
+    * this version. layout_type_heap: the binding mode in the bind map of a shader compiled for a heap pipeline. Mesa
+    * 26.3 takes a shader's binding mode from its descriptor set layouts (anv_shader_compile.c,
+    * set_layouts_get_layout_type), and a heap pipeline has none: ANV_SHADER_BINDING_MODE_UNKNOWN (0), measured on
+    * 26.3.1 (the command buffer's mode comes from vkCmdBindResourceHeapEXT instead). The two addresses are ANV's
+    * virtual address layout (anv_va.c, Gfx12.5+ with direct descriptors), not measured: the dynamic state pool
+    * (DynamicStateBaseAddress, what a sampler header pointer is relative to) and the dynamic visible pool (where
+    * descriptor heap buffers live, 2 GiB; vkd3d-proton's heaps were seen there) */
+   uint16_t layout_type_heap;
+   uint64_t dyn_state_base, dyn_visible_base;
 };
 
 static const struct anv_layout anv_layouts[] = {
@@ -64,6 +74,7 @@ static const struct anv_layout anv_layouts[] = {
       .generate_local_id = 125, .walk_order = 128, .uses_sampler = 132,
       .uses_inline_push_addr = -1, .uses_systolic = -1, .zero_prog_data = false,
       .layout_type_direct = 1, .inl_num_wg = { 66, 67, 68 }, .null_set = -1,
+      .layout_type_heap = 0, .dyn_state_base = 0x2c0000000ull, .dyn_visible_base = 0x300000000ull,
    },
    {
       /* 27.0.0-devel since Mesa !45002 (2026-11-21): the 928-byte intel_shader_info in front of the code (source_hash
@@ -83,6 +94,7 @@ static const struct anv_layout anv_layouts[] = {
       .generate_local_id = 384, .walk_order = 352, .uses_sampler = 382, .masks_u8 = true,
       .uses_inline_push_addr = -1, .uses_systolic = 99, .zero_prog_data = false,
       .layout_type_direct = 1, .inl_num_wg = { 66, 67, 68 }, .null_set = -1,
+      .layout_type_heap = 0, .dyn_state_base = 0x2c0000000ull, .dyn_visible_base = 0x300000000ull,
    },
 };
 

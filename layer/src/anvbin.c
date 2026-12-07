@@ -260,18 +260,14 @@ s32(uint8_t *p, unsigned off, uint32_t v)
 }
 
 
-bool
-anvbin_kernel(const struct anvbin *t, const struct anvbin_kernel *kc, struct anvbin *b, char *err, size_t errlen)
+/* the kernel's code and prog_data over template t's (both formats: the CMLB header has the same fields at 4..39) */
+static void
+kernel_prog_data(const struct anvbin *t, const struct anvbin_kernel *kc, struct anvbin *b)
 {
    const struct anv_layout *L = t->L;
-   if (t->layout_type != L->layout_type_direct) {
-      snprintf(err, errlen, "template layout_type %u is not the direct one (%u)", t->layout_type, L->layout_type_direct);
-      return false;
-   }
    const uint8_t *h = kc->k->hdr;
    const uint32_t grf = xmx_rd32(h + XMX_H_GRF), slm = xmx_rd32(h + XMX_H_SLM), bar = xmx_rd32(h + XMX_H_BARRIERS);
    const uint32_t lx = xmx_rd32(h + XMX_H_LWS), ly = xmx_rd32(h + XMX_H_LWS + 4), lz = xmx_rd32(h + XMX_H_LWS + 8);
-   const uint32_t nsurf = xmx_rd32(h + XMX_H_NSURF);
    const bool gc = kc->k->gc_off != XMX_NO_GC;
    *b = *t;
    b->code = kc->code;
@@ -322,6 +318,20 @@ anvbin_kernel(const struct anvbin *t, const struct anvbin_kernel *kc, struct anv
    b->used_descriptors = 0;
    b->fully_promoted = 0;
    b->push_set_buffer = 0;
+}
+
+bool
+anvbin_kernel(const struct anvbin *t, const struct anvbin_kernel *kc, struct anvbin *b, char *err, size_t errlen)
+{
+   const struct anv_layout *L = t->L;
+   if (t->layout_type != L->layout_type_direct) {
+      snprintf(err, errlen, "template layout_type %u is not the direct one (%u)", t->layout_type, L->layout_type_direct);
+      return false;
+   }
+   const uint8_t *h = kc->k->hdr;
+   const uint32_t nsurf = xmx_rd32(h + XMX_H_NSURF);
+   const bool gc = kc->k->gc_off != XMX_NO_GC;
+   kernel_prog_data(t, kc, b);
 
    /* binding table: BTI bti[k] = the entry of (set, binding k); BTI 0 and the gaps = the null surface, or where
     * its id is not measured, the kernel's first surface (those slots are never accessed) */
@@ -419,5 +429,79 @@ anvbin_kernel(const struct anvbin *t, const struct anvbin_kernel *kc, struct anv
    b->pushed_sets = 0;
    b->binding_mask = t->binding_mask;
    b->inferred_behavior = 0;
+   return true;
+}
+
+/* ---- heap mode (vkd3d-proton's VK_EXT_descriptor_heap; docs/dev/descriptor-heap-design.md) ---- */
+#define ANV_INLINE_PUSH_LDW 255   /* ANV_INLINE_DWORD_PUSH_ADDRESS_LDW / _UDW */
+#define ANV_INLINE_PUSH_UDW 254
+#define ANV_SET_PUSH_CONSTANTS 253   /* ANV_DESCRIPTOR_SET_PUSH_CONSTANTS */
+
+bool
+anvbin_heap_template(const struct anvbin *t, uint8_t *so_dword, char *info, size_t infolen)
+{
+   const struct anv_layout *L = t->L;
+   char inl[64] = "";
+   for (unsigned i = 0; i < t->inline_count; i++)
+      snprintf(inl + strlen(inl), sizeof(inl) - strlen(inl), "%s%u", i ? "," : "", t->inline_dwords[i]);
+   const uint8_t *r0 = t->push_ranges;   /* struct anv_push_range: u32 index, u8 set, u8 dynamic offset, u8 start,
+                                          * u8 length (32-byte units) */
+   snprintf(info, infolen, "binding mode %u, %u surfaces, %u samplers, inline [%s], push range 0: set %u start %u "
+            "length %u, binding mask %#x", t->layout_type, t->surface_count, t->sampler_count, inl, r0[4], r0[6] * 32,
+            r0[7] * 32, t->binding_mask);
+   if (!L->dyn_state_base || t->layout_type != L->layout_type_heap)
+      return false;
+   bool lo = false, hi = false;
+   int so = -1, extra = 0;
+   for (unsigned i = 0; i < t->inline_count; i++) {
+      const uint8_t v = t->inline_dwords[i];
+      if (v == ANV_INLINE_PUSH_LDW)
+         lo = true;
+      else if (v == ANV_INLINE_PUSH_UDW)
+         hi = true;
+      else if (v == L->inl_num_wg[0] || v == L->inl_num_wg[1] || v == L->inl_num_wg[2])
+         ;
+      else if (v >= 64 && so < 0)
+         so = v;   /* the one driver dword of the heap template besides num_workgroups: heap.surfaces_offset */
+      else
+         extra++;
+   }
+   /* the push data address inline, the whole client push data (256 bytes) in the push buffer from its start */
+   if (!lo || !hi || so < 0 || extra || r0[4] != ANV_SET_PUSH_CONSTANTS || r0[6] != 0 || r0[7] != 8)
+      return false;
+   *so_dword = (uint8_t)so;
+   return true;
+}
+
+bool
+anvbin_kernel_heap(const struct anvbin *t, const struct anvbin_kernel *kc, uint8_t so_dword, struct anvbin *b,
+                   char *err, size_t errlen)
+{
+   const struct anv_layout *L = t->L;
+   if (!L->dyn_state_base || t->layout_type != L->layout_type_heap) {
+      snprintf(err, errlen, "template binding mode %u is not the heap one (%u)", t->layout_type, L->layout_type_heap);
+      return false;
+   }
+   kernel_prog_data(t, kc, b);
+   /* no binding table, no sampler table: the kernel reaches its surfaces and sampler through bindless handles its
+    * prologue computes (prologue.h) */
+   b->surface_count = 0;
+   b->sampler_count = 0;
+   b->embedded_count = 0;
+   b->emb = NULL;
+   b->used_surface_sets = 0;
+   b->used_sampler_sets = 0;
+   b->pushed_sets = 0;
+   b->inferred_behavior = 0;
+   /* the inline data the prologue reads: num_workgroups, the heap's surface offset, the push data address */
+   b->inline_count = 6;
+   b->inline_dwords[0] = L->inl_num_wg[0];
+   b->inline_dwords[1] = L->inl_num_wg[1];
+   b->inline_dwords[2] = L->inl_num_wg[2];
+   b->inline_dwords[3] = so_dword;
+   b->inline_dwords[4] = ANV_INLINE_PUSH_LDW;
+   b->inline_dwords[5] = ANV_INLINE_PUSH_UDW;
+   /* the template's push ranges and binding mask stay: the whole client push data in the push buffer,
+    * num_workgroups kept up to date */
    return true;
 }

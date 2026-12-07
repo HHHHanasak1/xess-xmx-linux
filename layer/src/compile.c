@@ -187,6 +187,10 @@ xmx_cache_path(const struct xmx_dev_info *dev, const char *hash, char *dir, size
    char grf[16] = "";
    if (dev->max_grf)
       snprintf(grf, sizeof(grf), "-g%u", dev->max_grf);
+   if (dev->bindless) {   /* CMLB images of bindless compiles: never the file of a stateful one */
+      tc = (tc ^ 0x62u) * 16777619u;
+      snprintf(grf + strlen(grf), sizeof(grf) - strlen(grf), "-bl");
+   }
    snprintf(path, pathlen, "%s/%s_%04x_%s%s_%08x.cml", dir, hash, dev->pci_id, dev->gen ? dev->gen : "any", grf, tc);
 }
 
@@ -305,7 +309,7 @@ compile_one(const struct xmx_dev_info *dev, const char *sdir, const char *name, 
    unsigned nenv = 0;
    while (environ[nenv])
       nenv++;
-   char **envp = calloc(nenv + 6, sizeof(char *));
+   char **envp = calloc(nenv + 8, sizeof(char *));
    if (!envp) {
       rm_dir(outdir);
       return false;
@@ -314,7 +318,7 @@ compile_one(const struct xmx_dev_info *dev, const char *sdir, const char *name, 
    for (unsigned e = 0; e < nenv; e++)
       if (strncmp(environ[e], "CM_PCI_ID=", 10) && strncmp(environ[e], "CM_GRF_BYTES=", 13) &&
           strncmp(environ[e], "CM_OUT_DIR=", 11) && strncmp(environ[e], "CM_NO_LOAD_PAYLOAD=", 19) &&
-          strncmp(environ[e], "CM_MAX_GRF=", 11))
+          strncmp(environ[e], "CM_MAX_GRF=", 11) && strncmp(environ[e], "CM_BINDLESS=", 12))
          envp[ne++] = environ[e];
    envp[ne++] = pci;
    envp[ne++] = grf;
@@ -322,6 +326,8 @@ compile_one(const struct xmx_dev_info *dev, const char *sdir, const char *name, 
    envp[ne++] = (char *)"CM_NO_LOAD_PAYLOAD=1";
    if (dev->max_grf)
       envp[ne++] = maxgrf;   /* Xe2: the script drops the kernel's 256-GRF options */
+   if (dev->bindless)
+      envp[ne++] = (char *)"CM_BINDLESS=1";   /* heap mode: surfaces as bindless handles in the cross-thread data */
    char *argv[] = { (char *)"/bin/sh", helper, spv, opt, ignored, NULL };
    struct timespec t0, t1;
    clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -360,6 +366,8 @@ compile_one(const struct xmx_dev_info *dev, const char *sdir, const char *name, 
       snprintf(err, sizeof(err), "helper exit %d", rc);
    } else if (!info || !strstr((char *)info, "-noLoadPayload")) {
       snprintf(err, sizeof(err), "the compile script does not support CM_NO_LOAD_PAYLOAD (older package?)");
+   } else if (dev->bindless && !strstr((char *)info, "-bindless")) {
+      snprintf(err, sizeof(err), "the compile script does not support CM_BINDLESS (older package?)");
    } else if (!find_zebin(outdir, bin, sizeof(bin))) {
       snprintf(err, sizeof(err), "no zebin");
    } else {
@@ -368,9 +376,23 @@ compile_one(const struct xmx_dev_info *dev, const char *sdir, const char *name, 
       if (z && o) {
          uint64_t lws[3];
          xmx_opt_lws(o, on, lws);
-         size_t cn, mn;
-         uint32_t gc;
-         uint8_t *cmk = xmx_pack(z, zn, lws, dev->grf_bytes, &cn, &gc, err, sizeof(err));
+         size_t cn = 0, mn = 0;
+         uint32_t gc = XMX_NO_GC;
+         uint8_t *cmk = NULL, *cml = NULL;
+         if (dev->bindless) {
+            /* heap mode: the CMLB image straight from the zebin */
+            cml = xmx_pack_bindless(z, zn, lws, dev->grf_bytes, &mn, err, sizeof(err));
+            if (cml)
+               gc = xmx_rd32(cml + XMX_B_GC);
+            if (cml && dev->max_grf && xmx_rd32(cml + XMX_H_GRF) > dev->max_grf) {
+               snprintf(err, sizeof(err), "kernel compiled for %u GRF, more than the %u this GPU runs",
+                        xmx_rd32(cml + XMX_H_GRF), dev->max_grf);
+               free(cml);
+               cml = NULL;
+            }
+         } else {
+            cmk = xmx_pack(z, zn, lws, dev->grf_bytes, &cn, &gc, err, sizeof(err));
+         }
          if (cmk && dev->max_grf && xmx_rd32(cmk + XMX_H_GRF) > dev->max_grf) {
             /* a script that ignores CM_MAX_GRF (older package): the driver would run it with too few registers */
             snprintf(err, sizeof(err), "kernel compiled for %u GRF, more than the %u this GPU runs (compile script "
@@ -378,7 +400,8 @@ compile_one(const struct xmx_dev_info *dev, const char *sdir, const char *name, 
             free(cmk);
             cmk = NULL;
          }
-         uint8_t *cml = cmk ? xmx_cml_from_cmk(cmk, cn, gc, XMX_CML_NO_LOAD_PAYLOAD, &mn) : NULL;
+         if (cmk)
+            cml = xmx_cml_from_cmk(cmk, cn, gc, XMX_CML_NO_LOAD_PAYLOAD, &mn);
          if (cml) {
             static atomic_int seq;
             char tmp[800];
@@ -673,18 +696,21 @@ xmx_kernel_get(const struct xmx_dev_info *dev, const char *sdir, int id, const c
    char cdir[512], path[700];
    xmx_cache_path(dev, hash, cdir, sizeof(cdir), path, sizeof(path));
    struct xmx_cml m;
-   if ((*img = read_file(path, n)) && xmx_cml_parse(*img, *n, &m))
+   int (*parse)(const uint8_t *, size_t, struct xmx_cml *) = dev->bindless ? xmx_cmlb_parse : xmx_cml_parse;
+   if ((*img = read_file(path, n)) && parse(*img, *n, &m))
       return true;
    free(*img);
    *img = NULL;
    bool fresh;
    if (compile_needed(dev, sdir, name, hash, cdir, path, id < 0, &fresh) && (*img = read_file(path, n)) &&
-       xmx_cml_parse(*img, *n, &m))
+       parse(*img, *n, &m))
       return true;
    free(*img);
    *img = NULL;
    if (!fresh)
       return false;   /* failed before in this process: marked then */
+   if (dev->bindless)
+      return false;   /* heap mode is an experiment (XMX_LAYER_HEAP_SERVE): it never marks a kernel for the shim */
    char mark[600];
    snprintf(mark, sizeof(mark), "%s/compile_failed.txt", sdir);
    pthread_mutex_lock(&jobs_mtx);   /* one appending thread at a time */

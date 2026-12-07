@@ -18,9 +18,11 @@
  * driver injects a D3D12 game's kernels itself but has no use for XeSS' descriptor push.
  * GPUs served: Xe3 and Xe2 (gens.h); every kernel is compiled for 128 GRF: on Xe2 the register count an unpatched
  * driver gives its threads, on Xe3 the faster choice. XMX_LAYER_FORCE_GRF=256 gives Xe3 the kernels' own count (in a
- * layer built with the developer tools, tools.h, as are XMX_LAYER_PROF, XMX_LAYER_PACE and the profiling tools).
+ * layer built with the developer tools, tools.h, as are XMX_LAYER_PROF, XMX_LAYER_PACE, the profiling tools and the
+ * heap capture XMX_LAYER_HEAP_LOG).
  * Enabled with VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx (and VK_ADD_LAYER_PATH); log: XMX_LAYER_LOG=1 or a path. */
 #define _GNU_SOURCE
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,6 +40,7 @@
 #include "compile.h"
 #include "drawprof.h"
 #include "gens.h"
+#include "heaplog.h"
 #include "layouts.h"
 #include "map.h"
 #include "memstats.h"
@@ -45,6 +48,7 @@
 #include "placeholder.h"
 #include "prof.h"
 #include "prologue.h"
+#include "template_heap_spv.h"
 #include "template_spv.h"
 
 #define EXPORT __attribute__((visibility("default")))
@@ -82,6 +86,18 @@ xlog(const char *fmt, ...)
    mtx_unlock(&log_mtx);
 }
 
+/* heaplog.c's lines (XMX_LAYER_HEAP_LOG): into the layer's log, or to stderr when that is off */
+static void
+xlog_line(const char *line)
+{
+   call_once(&log_once, log_init);
+   FILE *f = log_file ? log_file : stderr;
+   mtx_lock(&log_mtx);
+   fprintf(f, "xmx-layer[%d]: %s\n", (int)getpid(), line);
+   fflush(f);
+   mtx_unlock(&log_mtx);
+}
+
 /* ---- objects ---- */
 #define DKEY(h) ((uint64_t)(uintptr_t)(*(void **)(h)))
 #define HKEY(h) ((uint64_t)(h))
@@ -110,6 +126,7 @@ struct xinstance {
    PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2;
    PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2;
    PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties;
+   PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
 };
 
 #define DEVICE_FNS(X) \
@@ -121,7 +138,11 @@ struct xinstance {
    X(ResetDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateSampler) X(DestroySampler) \
    X(CreatePipelineBinariesKHR) X(GetPipelineBinaryDataKHR) X(DestroyPipelineBinaryKHR) \
    X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults) \
-   X(QueuePresentKHR) X(EndCommandBuffer) X(CmdPushDescriptorSetKHR)
+   X(QueuePresentKHR) X(EndCommandBuffer) X(CmdPushDescriptorSetKHR) \
+   X(GetBufferMemoryRequirements) X(MapMemory) X(GetBufferDeviceAddress) X(WriteSamplerDescriptorsEXT)
+/* also fetched for every device, for the buffer of heap mode's static samplers (heap_sampler): members of the profiling
+ * tools' tables below (OBJ_FNS, MS_HOOKED), which fetch them only while one of those tools is on */
+#define HEAP_FNS(X) X(CreateBuffer) X(DestroyBuffer) X(AllocateMemory) X(FreeMemory) X(BindBufferMemory)
 
 /* The profiling tools (drawprof.h, memstats.h, docs/dev/debugging.md), off by default and only in a layer built with
  * the developer tools (tools.h): X(function, its alias or ""). While a tool's variable is set, its functions are
@@ -214,6 +235,20 @@ struct xdevice {
    double ts_period;            /* ns per time stamp tick */
    uint64_t ts_mask;            /* the valid bits of a time stamp */
    struct xpace *pace;          /* XMX_LAYER_PACE (pace.c), NULL if off */
+   struct xheaplog *heaplog;    /* XMX_LAYER_HEAP_LOG (heaplog.c), NULL if off */
+   /* XMX_LAYER_HEAP_SERVE: kernels in vkd3d-proton's VK_EXT_descriptor_heap mode (bindless, see replace_heap) */
+   struct xmx_dev_info info_bl; /* info, compiling bindless kernels (CMLB) */
+   bool heap_tested, heap_ok;   /* the heap template (template_heap.comp) was tried / is usable */
+   uint8_t *heap_data;          /* its exported binary */
+   size_t heap_n;
+   struct anvbin heap_bin;
+   uint8_t heap_so;             /* inline id of ANV's heap.surfaces_offset */
+   VkBuffer smp_buf;            /* the layer's SAMPLER_STATEs for static samplers (heap mode) */
+   VkDeviceMemory smp_mem;
+   uint8_t *smp_map;
+   VkDeviceAddress smp_va;
+   VkSamplerCreateInfo smp_ci[16];
+   unsigned nsmp;
 };
 
 /* XMX_LAYER_DRAWPROF_CMDS_TRACE: a buffer's and an image's creation parameters */
@@ -282,6 +317,7 @@ struct xkernel {
    uint32_t nsurf, table_off[24], elem[24];
    bool sampler;
    bool vkpush;                 /* a Vulkan game's kernel: its descriptors come from the XeSS push (vkwrap), not a heap */
+   bool heap;                   /* VK_EXT_descriptor_heap mode: the kernel finds its surfaces itself, nothing per dispatch */
    int sampler_mode;            /* 0 static, 1 heap, 2 default, 3 the push's */
    VkSampler static_sampler;
    uint32_t sampler_heap_set, sampler_heap_binding, sampler_pc_off;
@@ -397,7 +433,11 @@ create_from_binary(struct xdevice *d, const uint8_t *data, size_t n, VkPipelineL
    if (*res)
       return VK_NULL_HANDLE;
    VkPipelineBinaryInfoKHR pbi = { VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR, 0, 1, &bin };
-   VkComputePipelineCreateInfo ci = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, &pbi, 0,
+   /* no layout: a pipeline of vkd3d-proton's VK_EXT_descriptor_heap mode (the binary's bind map is a heap one) */
+   VkPipelineCreateFlags2CreateInfo f2 = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, &pbi,
+                                           VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT };
+   VkComputePipelineCreateInfo ci = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                      layout ? (const void *)&pbi : (const void *)&f2, 0,
                                       { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0,
                                         VK_SHADER_STAGE_COMPUTE_BIT, VK_NULL_HANDLE, "main", 0 },
                                       layout, VK_NULL_HANDLE, -1 };
@@ -730,6 +770,7 @@ x_DestroyPipelineLayout(VkDevice device, VkPipelineLayout l, const VkAllocationC
 struct xmodule {
    struct xdevice *dev;
    struct xmx_placeholder ph;
+   char bind[192];              /* XMX_LAYER_HEAP_LOG: the resources its SPIR-V declares */
 };
 
 static bool
@@ -765,6 +806,9 @@ x_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *ci, const 
       struct xmodule *m = malloc(sizeof(*m));
       m->dev = d;
       m->ph = ph;
+      m->bind[0] = 0;
+      if (d->heaplog)
+         xhl_spv_bindings(ci->pCode, ci->codeSize, m->bind, sizeof(m->bind));
       free(xmap_take(&modules, HKEY(*out)));
       xmap_put(&modules, HKEY(*out), m);
    } else if (xmap_get(&modules, HKEY(*out))) {
@@ -912,13 +956,46 @@ canary_layout(const VkComputePipelineCreateInfo *ci)
    return 0;
 }
 
+/* a pipeline that vkd3d-proton creates in its VK_EXT_descriptor_heap mode: VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT,
+ * or no layout and a descriptor mapping in its stage */
+static bool
+heap_pipeline(const VkComputePipelineCreateInfo *ci)
+{
+   for (const VkBaseInStructure *s = ci->pNext; s; s = s->pNext)
+      if (s->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO &&
+          (((const VkPipelineCreateFlags2CreateInfo *)s)->flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT))
+         return true;
+   if (ci->layout == VK_NULL_HANDLE)
+      for (const VkBaseInStructure *s = ci->stage.pNext; s; s = s->pNext)
+         if (s->sType == VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT)
+            return true;
+   return false;
+}
+
+/* heap mode (XMX_LAYER_HEAP_SERVE), below */
+static const char *heap_serve_env(void);
+static bool heap_template(struct xdevice *d);
+static const VkShaderDescriptorSetAndBindingMappingInfoEXT *heap_mapping_info(const VkComputePipelineCreateInfo *ci);
+
 static void
 answer_canary(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const struct xmx_placeholder *ph)
 {
    self_test(d);
    if (!d->ok || !d->dir[0] || (ph->kind == XMX_PH_CANARY && !ph->canary_ok))
       return;
-   const int lay = canary_layout(ci);
+   int lay = canary_layout(ci);
+   if (!lay && heap_serve_env() && heap_pipeline(ci) && heap_mapping_info(ci) && heap_template(d)) {
+      /* XMX_LAYER_HEAP_SERVE: the layer serves kernels in VK_EXT_descriptor_heap mode (replace_heap) */
+      lay = 2;
+      xlog("self-test placeholder in VK_EXT_descriptor_heap mode: answered (XMX_LAYER_HEAP_SERVE=%s)",
+           heap_serve_env());
+   }
+   if (!lay && d->heaplog && xhl_mode() >= 2 && heap_pipeline(ci)) {
+      /* a capture run only: the kernels are not replaced in heap mode, they run as the shim's no-op placeholders */
+      lay = 2;
+      xlog("self-test placeholder in VK_EXT_descriptor_heap mode answered for a capture (XMX_LAYER_HEAP_LOG=2): XeSS "
+           "takes its XMX path, its kernels stay the shim's placeholders (wrong image)");
+   }
    if (!lay) {
       const struct xpipelayout *pl = xmap_get(&pipe_layouts, HKEY(ci->layout));
       xlog("self-test placeholder NOT answered: its pipeline layout (%d sets, %u bytes of push constants) has no "
@@ -1172,6 +1249,422 @@ replace(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const struct x
    return p;
 }
 
+/* ---- vkd3d-proton's VK_EXT_descriptor_heap mode (XMX_LAYER_HEAP_SERVE; docs/dev/descriptor-heap-design.md) ----
+ * An experiment, off by default. vkd3d-proton gives a placeholder pipeline no layout, only a descriptor mapping:
+ * descriptor table t is "set t", whose descriptors are at heap offset heapOffset + push[pushOffset] * stride. The
+ * kernel is compiled with bindless surfaces (CMLB), and its prologue computes each surface's handle from the push
+ * data, the resource heap's offset ANV puts into the inline data and the mapping's constants (prologue.h), so that a
+ * dispatch needs nothing from the layer. The kernel's binary is built from a heap-mode template (template_heap.comp).
+ * XMX_LAYER_HEAP_SERVE=all serves every kernel, a list of kernel hashes serves those; the others stay the shim's
+ * placeholders. The self-test is answered in heap mode once the heap template is usable. A kernel is never marked
+ * failed here. */
+static const char *
+heap_serve_env(void)
+{
+   const char *e = getenv("XMX_LAYER_HEAP_SERVE");
+   return e && *e && strcmp(e, "0") ? e : NULL;
+}
+
+static bool
+heap_serves(const char *hash)
+{
+   const char *e = heap_serve_env();
+   return e && (!strcmp(e, "all") || (hash && hash[0] && strstr(e, hash)));
+}
+
+/* XMX_LAYER_HEAP_DUMP=1 (a layer built with the developer tools, tools.h): the heap template's exported binary and the
+ * first heap kernel's binary (its prologue and everything after the code: prog_data, bind map) as hex in the log, 64
+ * bytes a line */
+static bool
+heap_dump_on(void)
+{
+   const char *e = XMX_LAYER_TOOLS ? getenv("XMX_LAYER_HEAP_DUMP") : NULL;
+   return e && *e && strcmp(e, "0");
+}
+
+static void
+heap_dump(const char *what, const uint8_t *d, size_t n)
+{
+   for (size_t o = 0; o < n; o += 64) {
+      char line[64 * 2 + 1];
+      size_t m = 0;
+      for (size_t i = o; i < n && i < o + 64; i++)
+         m += (size_t)snprintf(line + m, sizeof(line) - m, "%02x", d[i]);
+      line[m] = 0;
+      xlog("heap dump %s +%zu: %s", what, o, line);
+   }
+}
+
+/* the heap template, made and checked once per device; false if heap mode cannot be served on it */
+static bool
+heap_template(struct xdevice *d)
+{
+   mtx_lock(&d->mtx);
+   if (d->heap_tested) {
+      const bool ok = d->heap_ok;
+      mtx_unlock(&d->mtx);
+      return ok;
+   }
+   d->heap_tested = true;
+   char why[400] = "", info[300] = "";
+   VkPipeline p = VK_NULL_HANDLE;
+   if (!d->ok || !d->L || !d->L->dyn_state_base || d->L == &d->Lp) {
+      snprintf(why, sizeof(why), "not on this driver (%s)", !d->ok ? "self-test not passed" :
+               d->L == &d->Lp ? "the project's patched driver" : "no heap entry in layouts.h");
+      goto out;
+   }
+   /* the template's image: the resource heap at offset 0 */
+   VkDescriptorSetAndBindingMappingEXT m = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT, 0, 0, 0, 1,
+                                             VK_SPIRV_RESOURCE_TYPE_ALL_EXT,
+                                             VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT };
+   m.sourceData.constantOffset.heapArrayStride = 64;
+   VkShaderDescriptorSetAndBindingMappingInfoEXT mi = { VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT,
+                                                        0, 1, &m };
+   VkShaderModuleCreateInfo smci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, &mi, 0,
+                                     sizeof(xmx_template_heap_spv), xmx_template_heap_spv };
+   VkPipelineCreateFlags2CreateInfo f2 = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, 0,
+                                           VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT |
+                                           VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR };
+   VkComputePipelineCreateInfo ci = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, &f2, 0,
+                                      { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &smci, 0,
+                                        VK_SHADER_STAGE_COMPUTE_BIT, VK_NULL_HANDLE, "main", 0 },
+                                      VK_NULL_HANDLE, VK_NULL_HANDLE, -1 };
+   VkResult r = d->CreateComputePipelines(d->handle, VK_NULL_HANDLE, 1, &ci, NULL, &p);
+   if (r) {
+      snprintf(why, sizeof(why), "heap template pipeline: %d", r);
+      p = VK_NULL_HANDLE;
+      goto out;
+   }
+   VkPipelineBinaryCreateInfoKHR bci = { VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR, 0, 0, p, 0 };
+   VkPipelineBinaryKHR bin[2];
+   VkPipelineBinaryHandlesInfoKHR hi = { VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR, 0, 0, 0 };
+   r = d->CreatePipelineBinariesKHR(d->handle, &bci, NULL, &hi);
+   if (r || hi.pipelineBinaryCount != 1) {
+      snprintf(why, sizeof(why), "heap template binaries: %d (%u)", r, hi.pipelineBinaryCount);
+      goto out;
+   }
+   hi.pPipelineBinaries = bin;
+   r = d->CreatePipelineBinariesKHR(d->handle, &bci, NULL, &hi);
+   if (r) {
+      snprintf(why, sizeof(why), "heap template binary: %d", r);
+      goto out;
+   }
+   VkPipelineBinaryDataInfoKHR di = { VK_STRUCTURE_TYPE_PIPELINE_BINARY_DATA_INFO_KHR, 0, bin[0] };
+   VkPipelineBinaryKeyKHR key = { VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR };
+   size_t dn = 0;
+   r = d->GetPipelineBinaryDataKHR(d->handle, &di, &key, &dn, NULL);
+   uint8_t *data = r ? NULL : malloc(dn);
+   if (data)
+      r = d->GetPipelineBinaryDataKHR(d->handle, &di, &key, &dn, data);
+   d->DestroyPipelineBinaryKHR(d->handle, bin[0], NULL);
+   if (r || !data) {
+      free(data);
+      snprintf(why, sizeof(why), "heap template binary data: %d", r);
+      goto out;
+   }
+   if (heap_dump_on())
+      heap_dump("template", data, dn);
+   char err[200] = "";
+   if (!anvbin_parse(d->L, data, dn, 0, 0, 0, &d->heap_bin, err, sizeof(err))) {
+      snprintf(why, sizeof(why), "heap template does not parse: %s", err);
+      free(data);
+      goto out;
+   }
+   size_t wn;
+   uint8_t *w = anvbin_write(&d->heap_bin, &wn);
+   const bool same = w && wn == dn && !memcmp(w, data, dn);
+   free(w);
+   if (!same) {
+      snprintf(why, sizeof(why), "heap template: re-serialization differs");
+      free(data);
+      goto out;
+   }
+   d->heap_data = data;
+   d->heap_n = dn;
+   if (!anvbin_heap_template(&d->heap_bin, &d->heap_so, info, sizeof(info))) {
+      snprintf(why, sizeof(why), "heap template's bind map is not the expected one");
+      goto out;
+   }
+   d->heap_ok = true;
+out:
+   if (p)
+      d->DestroyPipeline(d->handle, p, NULL);
+   d->info_bl = d->info;
+   d->info_bl.bindless = true;
+   xlog("heap mode (XMX_LAYER_HEAP_SERVE=%s): %s%s%s (heap template %zu bytes: %s; surfaces offset inline id %u)",
+        heap_serve_env() ? heap_serve_env() : "", d->heap_ok ? "served" : "NOT served: ", why, "", d->heap_n,
+        info[0] ? info : "-", d->heap_so);
+   const bool ok = d->heap_ok;
+   mtx_unlock(&d->mtx);
+   return ok;
+}
+
+/* the SAMPLER_STATE pointer (from DynamicStateBaseAddress) of a static sampler, in a buffer of the layer's in the
+ * dynamic visible pool, as ANV places a descriptor heap; 0 and why if there is none (d->mtx held) */
+static uint32_t
+heap_sampler(struct xdevice *d, const VkSamplerCreateInfo *sci, char *why, size_t whylen)
+{
+   const VkDeviceSize size = 64 * 16;
+   if (!d->WriteSamplerDescriptorsEXT || !d->GetBufferDeviceAddress || !d->inst->GetPhysicalDeviceMemoryProperties ||
+       !d->L->dyn_state_base) {
+      snprintf(why, whylen, "no vkWriteSamplerDescriptorsEXT or no address layout");
+      return 0;
+   }
+   if (!d->smp_buf) {
+      VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 0, 0, size,
+                                 VK_BUFFER_USAGE_DESCRIPTOR_HEAP_BIT_EXT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                                 VK_SHARING_MODE_EXCLUSIVE, 0, 0 };
+      VkBuffer b;
+      if (d->CreateBuffer(d->handle, &bci, NULL, &b)) {
+         snprintf(why, whylen, "sampler buffer");
+         return 0;
+      }
+      VkMemoryRequirements mr;
+      d->GetBufferMemoryRequirements(d->handle, b, &mr);
+      VkPhysicalDeviceMemoryProperties mp;
+      d->inst->GetPhysicalDeviceMemoryProperties(d->phys, &mp);
+      const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+      uint32_t type = ~0u;
+      for (uint32_t i = 0; i < mp.memoryTypeCount && type == ~0u; i++)
+         if ((mr.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want)
+            type = i;
+      VkMemoryAllocateFlagsInfo fi = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, 0,
+                                       VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };
+      VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fi, mr.size, type };
+      VkDeviceMemory mem = VK_NULL_HANDLE;
+      void *map = NULL;
+      if (type == ~0u || d->AllocateMemory(d->handle, &ai, NULL, &mem) || d->BindBufferMemory(d->handle, b, mem, 0) ||
+          d->MapMemory(d->handle, mem, 0, VK_WHOLE_SIZE, 0, &map)) {
+         d->DestroyBuffer(d->handle, b, NULL);
+         if (mem)
+            d->FreeMemory(d->handle, mem, NULL);
+         snprintf(why, whylen, "sampler buffer memory");
+         return 0;
+      }
+      VkBufferDeviceAddressInfo dai = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, 0, b };
+      const VkDeviceAddress va = d->GetBufferDeviceAddress(d->handle, &dai);
+      xlog("heap mode: the layer's sampler states at %#" PRIx64 " (dynamic state base %#" PRIx64 ")", (uint64_t)va,
+           (uint64_t)d->L->dyn_state_base);
+      d->smp_buf = b;
+      d->smp_mem = mem;
+      d->smp_map = map;
+      d->smp_va = va;
+   }
+   /* the address layout the pointer relies on: the buffer in the dynamic visible pool (2 GiB), DSBA below it */
+   if (d->smp_va < d->L->dyn_visible_base || d->smp_va + size > d->L->dyn_visible_base + (2ull << 30) ||
+       d->smp_va - d->L->dyn_state_base > 0xffffffffull) {
+      snprintf(why, whylen, "sampler buffer at %#" PRIx64 ", outside the expected pool", (uint64_t)d->smp_va);
+      return 0;
+   }
+   unsigned i = 0;
+   for (; i < d->nsmp; i++) {
+      const VkSamplerCreateInfo *o = &d->smp_ci[i];
+      if (o->magFilter == sci->magFilter && o->minFilter == sci->minFilter && o->mipmapMode == sci->mipmapMode &&
+          o->addressModeU == sci->addressModeU && o->addressModeV == sci->addressModeV &&
+          o->addressModeW == sci->addressModeW && o->mipLodBias == sci->mipLodBias &&
+          o->anisotropyEnable == sci->anisotropyEnable && o->maxAnisotropy == sci->maxAnisotropy &&
+          o->compareEnable == sci->compareEnable && o->compareOp == sci->compareOp && o->minLod == sci->minLod &&
+          o->maxLod == sci->maxLod && o->borderColor == sci->borderColor &&
+          o->unnormalizedCoordinates == sci->unnormalizedCoordinates && o->flags == sci->flags)
+         break;
+   }
+   if (i == d->nsmp) {
+      if (i == 16 || sci->pNext) {
+         snprintf(why, whylen, i == 16 ? "too many static samplers" : "static sampler with a pNext chain");
+         return 0;
+      }
+      d->smp_ci[i] = *sci;
+      d->smp_ci[i].pNext = NULL;
+      VkHostAddressRangeEXT dst = { d->smp_map + 64 * i, 64 };
+      if (d->WriteSamplerDescriptorsEXT(d->handle, 1, &d->smp_ci[i], &dst)) {
+         snprintf(why, whylen, "vkWriteSamplerDescriptorsEXT failed");
+         return 0;
+      }
+      d->nsmp++;
+   }
+   return (uint32_t)(d->smp_va + 64 * i - d->L->dyn_state_base);
+}
+
+static const VkShaderDescriptorSetAndBindingMappingInfoEXT *
+heap_mapping_info(const VkComputePipelineCreateInfo *ci)
+{
+   for (const VkBaseInStructure *s = ci->stage.pNext; s; s = s->pNext)
+      if (s->sType == VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT)
+         return (const void *)s;
+   return NULL;
+}
+
+#define HEAP_IMG_BITS (VK_SPIRV_RESOURCE_TYPE_SAMPLED_IMAGE_BIT_EXT | VK_SPIRV_RESOURCE_TYPE_READ_ONLY_IMAGE_BIT_EXT | \
+                       VK_SPIRV_RESOURCE_TYPE_READ_WRITE_IMAGE_BIT_EXT)
+#define HEAP_BUF_BITS (VK_SPIRV_RESOURCE_TYPE_READ_ONLY_STORAGE_BUFFER_BIT_EXT | \
+                       VK_SPIRV_RESOURCE_TYPE_READ_WRITE_STORAGE_BUFFER_BIT_EXT)
+
+/* the mapping of (set, binding) for resources of `bits`; NULL if none */
+static const VkDescriptorSetAndBindingMappingEXT *
+heap_find(const VkShaderDescriptorSetAndBindingMappingInfoEXT *mi, uint32_t set, uint32_t binding, uint32_t bits)
+{
+   for (uint32_t i = 0; i < mi->mappingCount; i++) {
+      const VkDescriptorSetAndBindingMappingEXT *m = &mi->pMappings[i];
+      if (m->descriptorSet == set && binding >= m->firstBinding &&
+          (m->bindingCount == UINT32_MAX || binding - m->firstBinding < m->bindingCount) && (m->resourceMask & bits))
+         return m;
+   }
+   return NULL;
+}
+
+/* the replacement pipeline of a kernel placeholder in heap mode; VK_NULL_HANDLE leaves the placeholder as it is */
+static VkPipeline
+replace_heap(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const struct xmx_placeholder *ph)
+{
+   self_test(d);
+   if (!d->ok || !heap_serves(ph->hash) || !heap_template(d))
+      return VK_NULL_HANDLE;
+   const VkShaderDescriptorSetAndBindingMappingInfoEXT *mi = heap_mapping_info(ci);
+   if (!mi) {
+      xlog("kernel %s (heap mode): no descriptor mapping in the stage", ph->hash);
+      return VK_NULL_HANDLE;
+   }
+   char name[32];
+   if (ph->kind == XMX_PH_LEGACY_KERNEL)
+      snprintf(name, sizeof(name), "dyn_%d", ph->dyn_id);
+   else
+      snprintf(name, sizeof(name), "%s", ph->hash);
+   uint8_t *img = NULL;
+   size_t in;
+   if (!xmx_kernel_get(&d->info_bl, d->dir, ph->dyn_id, name, ph->hash, &img, &in)) {
+      xlog("kernel %s (heap mode): bindless compile failed (compile.log)", ph->hash);
+      return VK_NULL_HANDLE;
+   }
+   struct xmx_cml k;
+   if (!xmx_cmlb_parse(img, in, &k)) {
+      xlog("kernel %s (heap mode): bad CMLB image", ph->hash);
+      free(img);
+      return VK_NULL_HANDLE;
+   }
+   const uint32_t nsurf = xmx_rd32(k.hdr + XMX_B_NSURF), smp_slot = xmx_rd32(k.hdr + XMX_B_SAMPLER);
+   struct xmx_heap_surf surf[24];
+   char why[300] = "", desc[700] = "";
+   /* surface k = descriptor table k = "set k"; its descriptor: element 0 of the table (binding 0) */
+   for (uint32_t s = 0; s < nsurf && !why[0]; s++) {
+      const bool image = xmx_rd32(k.hdr + XMX_B_KIND + 4 * s) == XMX_SURF_IMAGE;
+      const VkDescriptorSetAndBindingMappingEXT *m = heap_find(mi, s, 0, image ? HEAP_IMG_BITS : HEAP_BUF_BITS);
+      if (!m || m->source != VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT) {
+         snprintf(why, sizeof(why), "surface %u (%s): %s", s, image ? "image" : "buffer",
+                  m ? "mapping not HEAP_WITH_PUSH_INDEX" : "no mapping for its table");
+         break;
+      }
+      const VkDescriptorMappingSourcePushIndexEXT *pi = &m->sourceData.pushIndex;
+      const uint32_t st = pi->heapIndexStride;
+      if (pi->pushOffset % 4 || pi->pushOffset >= 256 || !st || (st & (st - 1))) {
+         snprintf(why, sizeof(why), "surface %u: push offset %u, stride %u", s, pi->pushOffset, st);
+         break;
+      }
+      unsigned sh = 0;
+      while ((1u << sh) < st)
+         sh++;
+      surf[s] = (struct xmx_heap_surf){ pi->pushOffset / 4, sh,
+                                        pi->heapOffset + (0 - m->firstBinding) * pi->heapArrayStride };
+      snprintf(desc + strlen(desc), sizeof(desc) - strlen(desc), "%s%c%u:+%u", s ? " " : "", image ? 'i' : 'b',
+               pi->pushOffset, surf[s].constant);
+   }
+   uint32_t smp_handle = 0;
+   if (!why[0] && smp_slot != XMX_NO_GC) {
+      /* XeSS' samplers are static ones of the root signature: an embedded sampler of the mapping */
+      const VkSamplerCreateInfo *emb = NULL;
+      for (uint32_t i = 0; i < mi->mappingCount && !emb; i++) {
+         const VkDescriptorSetAndBindingMappingEXT *m = &mi->pMappings[i];
+         if ((m->resourceMask & VK_SPIRV_RESOURCE_TYPE_SAMPLER_BIT_EXT) &&
+             m->source == VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT &&
+             m->sourceData.constantOffset.pEmbeddedSampler)
+            emb = m->sourceData.constantOffset.pEmbeddedSampler;
+      }
+      if (!emb) {
+         snprintf(why, sizeof(why), "a sampler that is not a static (embedded) one");
+      } else {
+         mtx_lock(&d->mtx);
+         smp_handle = heap_sampler(d, emb, why, sizeof(why));
+         mtx_unlock(&d->mtx);
+      }
+   }
+   VkPipeline p = VK_NULL_HANDLE;
+   size_t cn = 0;
+   uint8_t *code = why[0] ? NULL : xmx_heap_full_code(&k, surf, smp_handle, d->gen->isa, &cn);
+   if (!why[0] && !code)
+      snprintf(why, sizeof(why), "no prologue (work-group size or cross-thread data)");
+   if (code) {
+      struct anvbin_kernel kc = { &k, code, (uint32_t)cn, 0, 0, smp_slot != XMX_NO_GC, 0 };
+      struct anvbin b;
+      char err[200] = "";
+      if (anvbin_kernel_heap(&d->heap_bin, &kc, d->heap_so, &b, err, sizeof(err))) {
+         size_t bn;
+         uint8_t *bd = anvbin_write(&b, &bn);
+         VkResult r = VK_ERROR_UNKNOWN;
+         static atomic_bool dumped;
+         if (bd && heap_dump_on() && bn > 8 + cn && !atomic_exchange(&dumped, true)) {
+            /* the serialized form: stage, code size, code (prologue first), then prog_data and the bind map */
+            char what[64];
+            snprintf(what, sizeof(what), "kernel %s prologue", ph->hash);
+            heap_dump(what, bd + 8, cn - k.code_size);
+            snprintf(what, sizeof(what), "kernel %s after the code", ph->hash);
+            heap_dump(what, bd + 8 + cn, bn - 8 - cn);
+         }
+         if (bd)
+            p = create_from_binary(d, bd, bn, VK_NULL_HANDLE, &r);
+         if (!p)
+            snprintf(why, sizeof(why), "pipeline from binary: %d", r);
+         free(bd);
+      } else {
+         snprintf(why, sizeof(why), "%s", err);
+      }
+   }
+   free(code);
+   free(img);
+   if (!p) {
+      xlog("kernel %s (heap mode): not replaced (%s)", ph->hash, why);
+      return VK_NULL_HANDLE;
+   }
+   struct xkernel *kr = calloc(1, sizeof(*kr));
+   kr->dev = d;
+   kr->heap = true;
+   kr->nsurf = nsurf;
+   kr->sampler = smp_slot != XMX_NO_GC;
+   snprintf(kr->hash, sizeof(kr->hash), "%s", ph->hash);
+   kr->prof = d->prof ? xprof_kernel(ph->hash) : -1;
+   xmap_put(&pipelines, HKEY(p), kr);
+   atomic_fetch_add(&replaced_count, 1);
+   atomic_fetch_add(&pipe_epoch, 1);
+   /* desc: per surface i(mage)/b(uffer), push data byte offset of its table, heap offset of its descriptor */
+   if (kr->sampler)
+      xlog("kernel %s: replaced in heap mode (%u surfaces %s; static sampler, state pointer %#x)", ph->hash, nsurf,
+           desc, smp_handle);
+   else
+      xlog("kernel %s: replaced in heap mode (%u surfaces %s; no sampler)", ph->hash, nsurf, desc);
+   return p;
+}
+
+/* XMX_LAYER_HEAP_LOG: a placeholder pipeline that vkd3d-proton created in VK_EXT_descriptor_heap mode, logged with
+ * the resources its SPIR-V declares (heaplog.c) */
+static void
+heap_capture(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const struct xmx_placeholder *ph, VkPipeline p,
+             VkResult r)
+{
+   char bind[192] = "";
+   const VkPipelineShaderStageCreateInfo *st = &ci->stage;
+   if (st->module != VK_NULL_HANDLE) {
+      const struct xmodule *m = xmap_get(&modules, HKEY(st->module));
+      if (m)
+         snprintf(bind, sizeof(bind), "%s", m->bind);
+   } else {
+      for (const VkBaseInStructure *s = st->pNext; s; s = s->pNext)
+         if (s->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+            const VkShaderModuleCreateInfo *m = (const void *)s;
+            xhl_spv_bindings(m->pCode, m->codeSize, bind, sizeof(bind));
+         }
+   }
+   const bool kernel = ph->kind == XMX_PH_KERNEL || ph->kind == XMX_PH_LEGACY_KERNEL;
+   xhl_pipeline(d->heaplog, ci, kernel ? "kernel" : "canary", kernel ? ph->hash : "self-test", bind, p, r);
+}
+
 static VkResult create_compute(struct xdevice *d, VkDevice device, VkPipelineCache cache, uint32_t n,
                                const VkComputePipelineCreateInfo *cis, const VkAllocationCallbacks *alloc,
                                VkPipeline *out);
@@ -1221,14 +1714,27 @@ create_compute(struct xdevice *d, VkDevice device, VkPipelineCache cache, uint32
    VkResult res = VK_SUCCESS;
    for (uint32_t i = 0; i < n; i++) {
       out[i] = VK_NULL_HANDLE;
+      /* vkd3d-proton's VK_EXT_descriptor_heap mode: XMX_LAYER_HEAP_SERVE replaces the kernels there (replace_heap);
+       * XMX_LAYER_HEAP_LOG logs those placeholders and leaves the others as they are - not replaced, not marked
+       * failed (a capture must not change the next normal launch) */
+      const bool heap = ph[i].kind != XMX_PH_NONE && heap_pipeline(&cis[i]);
+      const bool hcap = d->heaplog && heap;
       if (ph[i].kind == XMX_PH_CANARY || ph[i].kind == XMX_PH_LEGACY_CANARY)
          answer_canary(d, &cis[i], &ph[i]);
-      if (ph[i].kind == XMX_PH_KERNEL || ph[i].kind == XMX_PH_LEGACY_KERNEL)
-         out[i] = replace(d, &cis[i], &ph[i]);
+      if (ph[i].kind == XMX_PH_KERNEL || ph[i].kind == XMX_PH_LEGACY_KERNEL) {
+         if (heap && heap_serve_env())
+            out[i] = replace_heap(d, &cis[i], &ph[i]);
+         else if (!hcap)
+            out[i] = replace(d, &cis[i], &ph[i]);
+         if (out[i] && hcap)
+            heap_capture(d, &cis[i], &ph[i], out[i], VK_SUCCESS);   /* served: its dispatches logged too */
+      }
       if (!out[i]) {
          VkResult r = d->CreateComputePipelines(device, cache, 1, &cis[i], alloc, &out[i]);
          if (r && res == VK_SUCCESS)
             res = r;
+         if (hcap)
+            heap_capture(d, &cis[i], &ph[i], out[i], r);
       }
    }
    if (ph != ph_buf)
@@ -1248,6 +1754,8 @@ x_DestroyPipeline(VkDevice device, VkPipeline p, const VkAllocationCallbacks *al
       atomic_fetch_add(&pipe_epoch, 1);
       free(kr);
    }
+   if (d->heaplog)
+      xhl_pipeline_gone(p);
    d->DestroyPipeline(device, p, alloc);
 }
 
@@ -1585,6 +2093,8 @@ x_FreeCommandBuffers(VkDevice device, VkCommandPool pool, uint32_t n, const VkCo
          if (c->next)
             c->next->prev = c->prev;
          cmd_release_pools(c);
+         if (d->heaplog)
+            xhl_cmd_gone(c->handle);
          free(c);
       }
    }
@@ -1597,6 +2107,8 @@ cmd_reset(struct xcmd *c)
    prof_harvest(c);
    if (c->dev->dp)
       dp_reset(c);
+   if (c->dev->heaplog)
+      xhl_cmd_reset(c->handle);
    c->in_run = false;
    c->bound = NULL;
    c->vk_pushed = false;
@@ -1655,6 +2167,8 @@ cmdpool_free(struct xcmdpool *cp)
       n = c->next;
       xmap_take(&cmdbufs, (uint64_t)(uintptr_t)c->handle);
       cmd_release_pools(c);
+      if (c->dev->heaplog)
+         xhl_cmd_gone(c->handle);
       free(c);
    }
    atomic_fetch_add(&cmd_epoch, 1);
@@ -1707,6 +2221,8 @@ x_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p)
       if (!c->bound)
          prof_run_end(c);
    }
+   if (d->heaplog)
+      xhl_bind(cb, p);
    d->CmdBindPipeline(cb, bp, p);
 }
 
@@ -1900,7 +2416,9 @@ x_CmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z)
 {
    struct xcmd *c = cmd_of(cb);
    struct xdevice *d = c ? c->dev : dev_of(cb);
-   if (c && c->bound && !prepare_dispatch(c))
+   if (d->heaplog)
+      xhl_dispatch(cb, "Dispatch", x, y, z);
+   if (c && c->bound && !c->bound->heap && !prepare_dispatch(c))
       return;
    const bool t = c && c->bound && prof_before(c);
    const bool dt = d->dp && c && dp_before(c, c->dcmp);
@@ -1916,7 +2434,9 @@ x_CmdDispatchBase(VkCommandBuffer cb, uint32_t bx, uint32_t by, uint32_t bz, uin
 {
    struct xcmd *c = cmd_of(cb);
    struct xdevice *d = c ? c->dev : dev_of(cb);
-   if (c && c->bound && !prepare_dispatch(c))
+   if (d->heaplog)
+      xhl_dispatch(cb, "DispatchBase", x, y, z);
+   if (c && c->bound && !c->bound->heap && !prepare_dispatch(c))
       return;
    const bool t = c && c->bound && prof_before(c);
    const bool dt = d->dp && c && dp_before(c, c->dcmp);
@@ -1932,7 +2452,9 @@ x_CmdDispatchIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off)
 {
    struct xcmd *c = cmd_of(cb);
    struct xdevice *d = c ? c->dev : dev_of(cb);
-   if (c && c->bound && !prepare_dispatch(c))
+   if (d->heaplog)
+      xhl_dispatch(cb, "DispatchIndirect", 0, 0, 0);
+   if (c && c->bound && !c->bound->heap && !prepare_dispatch(c))
       return;
    const bool t = c && c->bound && prof_before(c);
    const bool dt = d->dp && c && dp_before(c, c->dcmp);
@@ -2740,6 +3262,13 @@ x_DestroyDevice(VkDevice device, const VkAllocationCallbacks *alloc)
       n = cp->next;
       cmdpool_free(cp);
    }
+   xhl_destroy(d->heaplog);
+   d->heaplog = NULL;
+   free(d->heap_data);
+   if (d->smp_buf) {
+      d->DestroyBuffer(device, d->smp_buf, NULL);
+      d->FreeMemory(device, d->smp_mem, NULL);
+   }
    if (d->default_sampler)
       d->DestroySampler(device, d->default_sampler, NULL);
    for (struct xtemplate *t = d->templates, *n; t; t = n) {
@@ -2788,7 +3317,8 @@ tools_hint(void)
       "XMX_LAYER_PROF", "XMX_LAYER_PROF_SEC", "XMX_LAYER_PACE", "XMX_LAYER_PACE_IMAGES", "XMX_LAYER_PACE_K",
       "XMX_LAYER_PACE_LOG", "XMX_LAYER_PACE_TRACE", "XMX_LAYER_FORCE_GRF", "XMX_LAYER_DRAWPROF",
       "XMX_LAYER_DRAWPROF_CMDS", "XMX_LAYER_DRAWPROF_CMDS_TRACE", "XMX_LAYER_DRAWPROF_SPV", "XMX_LAYER_DRAWPROF_TRACE",
-      "XMX_LAYER_MEMSTATS",
+      "XMX_LAYER_MEMSTATS", "XMX_LAYER_HEAP_LOG", "XMX_LAYER_HEAP_LOG_N", "XMX_LAYER_HEAP_LOG_DESC",
+      "XMX_LAYER_HEAP_DUMP",
    };
    static atomic_flag said = ATOMIC_FLAG_INIT;
    if (XMX_LAYER_TOOLS)
@@ -2879,6 +3409,7 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
    mtx_init(&d->mtx, mtx_plain);
 #define X(n) d->n = (PFN_vk##n)gdpa(*out, "vk" #n);
    DEVICE_FNS(X)
+   HEAP_FNS(X)
 #undef X
    /* the profiling tools' functions, under the conditions tool_hook hands out their hooks */
 #define X(n, a)                           \
@@ -2985,6 +3516,14 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
                                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                0, 0, 1, 0, VK_COMPARE_OP_NEVER, 0, 14 };
    d->CreateSampler(*out, &sci, NULL, &d->default_sampler);
+   if (xhl_mode()) {
+      /* XMX_LAYER_HEAP_LOG (heaplog.c): before the device is visible, so that its commands are hooked from the start */
+      xhl_set_log(xlog_line);
+      d->heaplog = xhl_create(*out, phys, gdpa, in->GetPhysicalDeviceProperties2,
+                              (PFN_vkGetPhysicalDeviceDescriptorSizeEXT)in->gipa(in->handle,
+                                                                                "vkGetPhysicalDeviceDescriptorSizeEXT"),
+                              ci_in, &d->info);
+   }
    xmap_put(&devices, DKEY(*out), d);
    char grf[32] = "kernels' own GRF";
    if (d->info.max_grf)
@@ -3067,6 +3606,8 @@ x_CreateInstance(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *al
    in->GetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2)gipa(*out, "vkGetPhysicalDeviceFeatures2");
    in->GetPhysicalDeviceQueueFamilyProperties =
       (PFN_vkGetPhysicalDeviceQueueFamilyProperties)gipa(*out, "vkGetPhysicalDeviceQueueFamilyProperties");
+   in->GetPhysicalDeviceMemoryProperties =
+      (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(*out, "vkGetPhysicalDeviceMemoryProperties");
    xmap_put(&instances, DKEY(*out), in);
    /* physical devices -> instance */
    PFN_vkEnumeratePhysicalDevices enumerate = (PFN_vkEnumeratePhysicalDevices)gipa(*out, "vkEnumeratePhysicalDevices");
@@ -3131,6 +3672,9 @@ EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 xmx_GetDeviceProcAddr(VkDevice device, const char *name)
 {
    PFN_vkVoidFunction pf = xpace_proc(device, name);
+   if (pf)
+      return pf;
+   pf = xhl_proc(device, name);   /* XMX_LAYER_HEAP_LOG only */
    if (pf)
       return pf;
    DEVICE_HOOKS;

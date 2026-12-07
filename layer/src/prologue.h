@@ -19,3 +19,13 @@ uint8_t *xmx_prologue(const struct xmx_cml *k, enum xmx_isa isa, size_t *n);
 
 /* prologue + kernel code, malloc'd */
 uint8_t *xmx_full_code(const struct xmx_cml *k, enum xmx_isa isa, size_t *n);
+
+/* Heap mode (a CMLB kernel, vkd3d-proton's VK_EXT_descriptor_heap): surface k's bindless handle is
+ * (push data dword `dword` << `shift`) + the heap's surface offset (inline dword 3) + `constant`. The bind map puts
+ * num_workgroups into inline dwords 0-2, the heap's surface offset into 3 and the push data address into 4-5 (see
+ * anvbin_kernel_heap). sampler_handle: the SAMPLER_STATE pointer for the kernel's sampler argument, if it has one. */
+struct xmx_heap_surf {
+   uint32_t dword, shift, constant;
+};
+uint8_t *xmx_heap_full_code(const struct xmx_cml *k, const struct xmx_heap_surf *surf, uint32_t sampler_handle,
+                            enum xmx_isa isa, size_t *n);

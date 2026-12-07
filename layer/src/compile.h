@@ -11,6 +11,8 @@ struct xmx_dev_info {
    uint32_t max_grf;     /* 0: as the kernel's options ask (up to 256 GRF; XMX_LAYER_FORCE_GRF=256 on Xe3, a layer
                           * with the developer tools); 128: every kernel compiled for 128 GRF (Xe2 and Xe3, gens.h) */
    const char *gen;      /* generation name (gens.h), part of the cache file name; NULL = "any" */
+   bool bindless;        /* compiled with bindless surfaces (CM_BINDLESS=1) into CMLB images, for vkd3d-proton's
+                          * VK_EXT_descriptor_heap mode; their cache files are separate ("-bl") */
 };
 
 /* Cache file of a kernel: <XDG_CACHE_HOME or ~/.cache>/xess-xmx/kernels/<hash>_<pci>_<gen>[-g128]_<toolchain>.cml;
