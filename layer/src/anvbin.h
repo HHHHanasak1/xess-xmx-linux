@@ -4,8 +4,10 @@
  *
  * Two wrappings of the same payload:
  *   shader object (vkGetShaderBinaryDataEXT): an 80-byte header (size at 40, BLAKE3 of the whole at 48) + payload
- *   pipeline binary (vkGetPipelineBinaryDataKHR): the payload alone (26.1.2 and 26.3.0-rc3).
- * Alignment inside the payload is relative to `align_base` (offset of the payload's alignment origin in the data). */
+ *   pipeline binary (vkGetPipelineBinaryDataKHR): the payload alone (26.1.2, 26.3.0-rc3 and 27.0 main).
+ * Alignment inside the payload is relative to `align_base` (offset of the payload's alignment origin in the data).
+ * The order of the payload differs between the versions (layouts.h); `prog_data` holds brw_cs_prog_data (26.x) or
+ * intel_shader_info (27.0). */
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
@@ -23,7 +25,7 @@ struct anvbin {
    uint8_t header[80];
    uint32_t stage, code_len;
    const uint8_t *code;
-   uint8_t prog_data[768];   /* 664 on the patched 26.3 driver (layouts.h) */
+   uint8_t prog_data[1024];  /* 664 on the patched 26.3 driver, 928 on 27.0 (layouts.h) */
    uint32_t num_relocs;
    const uint8_t *relocs;
    uint32_t num_stats;

@@ -119,3 +119,12 @@ if [ -n "${TEMPLATES:-}" ] && ls "$TEMPLATES"/*.blob >/dev/null 2>&1; then
 else
   echo "test_anvbin: skipped (TEMPLATES not set)"
 fi
+# exports of other versions (`probe export`: <name>.so shader objects, <name>.pb pipeline binaries), one folder per
+# Mesa version: EXPORTS="26.3=<dir> 27.0=<dir>"
+if [ -n "${EXPORTS:-}" ]; then
+  for e in $EXPORTS; do
+    "$O/test_anvbin" -v "Mesa ${e%%=*}." "${e#*=}"/*.so "${e#*=}"/*.pb
+  done
+else
+  echo "test_anvbin: exports skipped (EXPORTS not set)"
+fi
