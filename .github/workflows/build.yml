@@ -80,7 +80,8 @@ jobs:
           path: out/libvulkan_intel.so
 
   # layer/ of the release: VK_LAYER_XESS_xmx (an unpatched ANV: stock mode, xmx-stock.sh). It needs VK_KHR_pipeline_binary,
-  # newer than Ubuntu's headers: Vulkan-Headers at a fixed tag, checked against its commit
+  # newer than Ubuntu's headers: Vulkan-Headers at a fixed tag, checked against its commit. xmx-layer is the release's
+  # layer; xmx-layer-debug, the same with the developer tools (XMX_LAYER_TOOLS=1), is the debug archive's
   layer:
     runs-on: ubuntu-latest
     env:
@@ -99,19 +100,33 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends glslang-tools
       - name: build
         run: VULKAN_HEADERS="$PWD/vulkan-headers" bash layer/build.sh out
+      - name: build with the developer tools (the debug archive's layer)
+        run: XMX_LAYER_TOOLS=1 VULKAN_HEADERS="$PWD/vulkan-headers" bash layer/build.sh out-debug
       - name: unit tests (those without IGC, kernel sets or a device are skipped by the script)
         run: bash layer/tests/build.sh out/tests
-      - name: exports, glibc floor at most 2.38
+      - name: exports, glibc floor at most 2.38, the developer tools only in the debug layer
         run: |
-          nm -D --defined-only out/libVkLayer_xess_xmx.so | grep -q ' xmx_NegotiateLoaderLayerInterfaceVersion$'
-          v=$(objdump -T out/libVkLayer_xess_xmx.so | grep -o 'GLIBC_2\.[0-9]*' | sort -t. -k2 -n -u | tail -1 | cut -d. -f2)
-          echo "GLIBC_2.$v"; [ "$v" -le 38 ]
+          for so in out/libVkLayer_xess_xmx.so out-debug/libVkLayer_xess_xmx.so; do
+            nm -D --defined-only $so | grep -q ' xmx_NegotiateLoaderLayerInterfaceVersion$'
+            v=$(objdump -T $so | grep -o 'GLIBC_2\.[0-9]*' | sort -t. -k2 -n -u | tail -1 | cut -d. -f2)
+            echo "$so: GLIBC_2.$v"; [ "$v" -le 38 ]
+          done
+          grep -aq 'drawprof: recording' out-debug/libVkLayer_xess_xmx.so
+          if grep -aq 'drawprof: recording' out/libVkLayer_xess_xmx.so; then
+            echo "out/libVkLayer_xess_xmx.so has the developer tools"; exit 1
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: xmx-layer
           path: |
             out/libVkLayer_xess_xmx.so
             out/VkLayer_xess_xmx.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xmx-layer-debug
+          path: |
+            out-debug/libVkLayer_xess_xmx.so
+            out-debug/VkLayer_xess_xmx.json
 
   # lib/bundled/ of the release: SPIRV-Tools and libdisplay-info for systems without them, built on Debian 12 so they
   # run on anything with glibc >= 2.36 (the drivers need 2.38)

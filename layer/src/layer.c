@@ -17,7 +17,8 @@
  * On this project's patched driver (its prog_data is longer, layouts.h) the layer serves only the Vulkan path: the
  * driver injects a D3D12 game's kernels itself but has no use for XeSS' descriptor push.
  * GPUs served: Xe3 and Xe2 (gens.h); every kernel is compiled for 128 GRF: on Xe2 the register count an unpatched
- * driver gives its threads, on Xe3 the faster choice. XMX_LAYER_FORCE_GRF=256 gives Xe3 the kernels' own count.
+ * driver gives its threads, on Xe3 the faster choice. XMX_LAYER_FORCE_GRF=256 gives Xe3 the kernels' own count (in a
+ * layer built with the developer tools, tools.h, as are XMX_LAYER_PROF, XMX_LAYER_PACE and the profiling tools).
  * Enabled with VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx (and VK_ADD_LAYER_PATH); log: XMX_LAYER_LOG=1 or a path. */
 #define _GNU_SOURCE
 #include <stdarg.h>
@@ -122,9 +123,10 @@ struct xinstance {
    X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults) \
    X(QueuePresentKHR) X(EndCommandBuffer) X(CmdPushDescriptorSetKHR)
 
-/* The profiling tools (drawprof.h, memstats.h, docs/dev/debugging.md), off by default: X(function, its alias or "").
- * While a tool's variable is set, its functions are fetched by their own names, else by the aliases, and their hooks
- * are handed out under either name the driver has (tool_hook); with none set, none of these goes through the layer.
+/* The profiling tools (drawprof.h, memstats.h, docs/dev/debugging.md), off by default and only in a layer built with
+ * the developer tools (tools.h): X(function, its alias or ""). While a tool's variable is set, its functions are
+ * fetched by their own names, else by the aliases, and their hooks are handed out under either name the driver has
+ * (tool_hook); with none set, or in a layer built without them, none of these goes through the layer.
  * XMX_LAYER_DRAWPROF: the draws, the graphics pipelines and the command pools (for their queue families) */
 #define DP_FNS(X) \
    X(CreateGraphicsPipelines, "") X(CreateCommandPool, "") X(CmdDraw, "") X(CmdDrawIndexed, "") \
@@ -2777,6 +2779,31 @@ phys_has_ext(struct xinstance *in, VkPhysicalDevice phys, const char *name)
    return r;
 }
 
+/* a layer built without the developer tools (the default, tools.h) ignores their variables: one line in the log, the
+ * first time a device is created with one of them set */
+static void
+tools_hint(void)
+{
+   static const char *const vars[] = {
+      "XMX_LAYER_PROF", "XMX_LAYER_PROF_SEC", "XMX_LAYER_PACE", "XMX_LAYER_PACE_IMAGES", "XMX_LAYER_PACE_K",
+      "XMX_LAYER_PACE_LOG", "XMX_LAYER_PACE_TRACE", "XMX_LAYER_FORCE_GRF", "XMX_LAYER_DRAWPROF",
+      "XMX_LAYER_DRAWPROF_CMDS", "XMX_LAYER_DRAWPROF_CMDS_TRACE", "XMX_LAYER_DRAWPROF_SPV", "XMX_LAYER_DRAWPROF_TRACE",
+      "XMX_LAYER_MEMSTATS",
+   };
+   static atomic_flag said = ATOMIC_FLAG_INIT;
+   if (XMX_LAYER_TOOLS)
+      return;
+   for (size_t i = 0; i < sizeof(vars) / sizeof(vars[0]); i++) {
+      const char *e = getenv(vars[i]);
+      if (e && *e && strcmp(e, "0")) {
+         if (!atomic_flag_test_and_set(&said))
+            xlog("%s ignored: the developer tools are only in the layer of the debug package (or one built with "
+                 "XMX_LAYER_TOOLS=1)", vars[i]);
+         return;
+      }
+   }
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkAllocationCallbacks *alloc,
                VkDevice *out)
@@ -2903,9 +2930,10 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
    if (d->gen) {
       d->info.gen = d->gen->name;
       d->info.max_grf = d->gen->max_grf;
-      /* XMX_LAYER_FORCE_GRF=256: on Xe3, the kernels' own register count (up to 256), to compare it with the 128 GRF
-       * the layer compiles for; Xe2 has no 256-GRF threads on an unpatched driver. 128 is the default. */
-      const char *fg = getenv("XMX_LAYER_FORCE_GRF");
+      /* XMX_LAYER_FORCE_GRF=256 (a layer built with the developer tools): on Xe3, the kernels' own register count (up
+       * to 256), to compare it with the 128 GRF the layer compiles for; Xe2 has no 256-GRF threads on an unpatched
+       * driver. 128 is the default. */
+      const char *fg = XMX_LAYER_TOOLS ? getenv("XMX_LAYER_FORCE_GRF") : NULL;
       if (fg && !strcmp(fg, "256") && !strcmp(d->gen->name, "xe3"))
          d->info.max_grf = 0;
       else if (fg && fg[0] && strcmp(fg, "128"))
@@ -2946,6 +2974,7 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
          xlog("drawprof: XMX_LAYER_DRAWPROF_CMDS_TRACE: \"dpt\" lines for fills, updates, copies and blits while "
               "recording, at most %d per type and recording", XDP_TRACE_MAX);
    }
+   tools_hint();
    const char *sd = getenv("ANV_CM_SPV_DIR"), *pfx = getenv("WINEPREFIX");
    if (sd && *sd)
       snprintf(d->dir, sizeof(d->dir), "%s", sd);

@@ -1,6 +1,9 @@
-/* drawprof.c - see drawprof.h */
+/* drawprof.c - see drawprof.h; built into the layer only with XMX_LAYER_TOOLS=1 (layer/build.sh) */
 #define _GNU_SOURCE
 #include "drawprof.h"
+#if !XMX_LAYER_TOOLS
+#error "drawprof.c belongs to the layer with the developer tools: build it with -DXMX_LAYER_TOOLS=1"
+#endif
 
 #include <ctype.h>
 #include <stdio.h>

@@ -48,7 +48,7 @@ tools/fsr-trace.py            reads the frame time line a debug build of the fra
 tools/gen_placeholders.py     placeholder templates for run-time kernels; tools/check_placeholders.py consistency check
 tools/split_patch.py          writes patches 0001 / 0002 from the marked source tree
 tools/build-deps.sh           builds the bundled SPIRV-Tools and libdisplay-info (lib/bundled/)
-tools/make-release.py         builds the release archive (the developer tools stay out of it)
+tools/make-release.py         builds the release archive and the debug archive (the developer scripts stay out of both)
 tools/tests/install-sandbox.sh  test: the install scripts in a sandbox (CI job install-scripts)
 docs/                         user guides (install, drivers, games, frame generation, launch options, performance, troubleshooting)
 docs/dev/                     developer documents (how it works, building, debugging)
@@ -188,10 +188,11 @@ Build the layer on Linux with `gcc`, `glslangValidator` (`glslang-tools`), and `
 
 ```bash
 VULKAN_HEADERS=<Vulkan-Headers checkout> layer/build.sh out   # -> out/libVkLayer_xess_xmx.so, out/VkLayer_xess_xmx.json
+XMX_LAYER_TOOLS=1 VULKAN_HEADERS=<Vulkan-Headers checkout> layer/build.sh out-debug   # the debug archive's layer
 layer/tests/build.sh                                          # unit tests
 ```
 
-If you omit the output directory argument (`layer/build.sh`), it defaults to `layer/out`. `layer/build.sh` compiles `layer/src/template.comp` into a SPIR-V C array (`template_spv.h`), compiles the layer sources with the portable BLAKE3 implementation in `layer/third_party/blake3/`, and copies `layer/VkLayer_xess_xmx.json`. For a release archive, copy the CI artifact `xmx-layer` (`libVkLayer_xess_xmx.so`) into `layer/` alongside the repository's `layer/VkLayer_xess_xmx.json`.
+If you omit the output directory argument (`layer/build.sh`), it defaults to `layer/out`. `layer/build.sh` compiles `layer/src/template.comp` into a SPIR-V C array (`template_spv.h`), compiles the layer sources with the portable BLAKE3 implementation in `layer/third_party/blake3/`, and copies `layer/VkLayer_xess_xmx.json`. With `XMX_LAYER_TOOLS=1` it also builds in the developer tools (`XMX_LAYER_PROF`, `XMX_LAYER_PACE`, `XMX_LAYER_FORCE_GRF`, `XMX_LAYER_DRAWPROF` and `XMX_LAYER_MEMSTATS`: `layer/src/prof.c`, `pace.c`, `drawprof.c`, `memstats.c`; [debugging.md](debugging.md#3-gpu-profiling-with-the-vulkan-layer)). Without it, those files are not compiled, their functions are constant stubs (`layer/src/tools.h`), and the layer ignores their variables and logs one line when one of them is set. CI builds both: the artifact `xmx-layer` without the tools and `xmx-layer-debug` with them. For a release archive, copy `xmx-layer`'s `libVkLayer_xess_xmx.so` into `layer/` alongside the repository's `layer/VkLayer_xess_xmx.json`; the debug archive takes `xmx-layer-debug`'s ([Packaging a Release Archive](#packaging-a-release-archive-toolsmake-releasepy)).
 
 ### Layer Unit Tests and Probing a New Mesa Version
 
@@ -365,4 +366,4 @@ With all binaries built and placed in their release locations in the working tre
 python3 tools/make-release.py <version> [out dir]
 ```
 
-`tools/make-release.py` checks that every required file exists and verifies signature strings inside each binary (preventing stock or third-party DLLs from being packed by mistake), excludes developer-only scripts (`gen_placeholders.py`, `check_placeholders.py`, `build-deps.sh`, `split_patch.py`, `fsr-trace.py`), sets executable permissions (`0755`) on `.sh` and `.py` files, and writes `release/xess-xmx-linux-<version>.zip`. Besides the binaries, scripts, patches, and `docs/`, the archive gets `layer/README.md` (the user guides link to it) and the license texts that go with the binaries: `shim/LICENSE.md` and `shim/dxvk-igdext_third-party-programs.md` for `igdext64.dll`, `patches/mesa-license/` for the drivers in `lib/mesa-*/`, and those in `lib/bundled/`, `ffxfg/`, and `layer/third_party/blake3/`.
+`tools/make-release.py` checks that every required file exists and verifies signature strings inside each binary (preventing stock or third-party DLLs from being packed by mistake), excludes developer-only scripts (`gen_placeholders.py`, `check_placeholders.py`, `build-deps.sh`, `split_patch.py`, `fsr-trace.py`), sets executable permissions (`0755`) on `.sh` and `.py` files, and writes `release/xess-xmx-linux-<version>.zip`. The debug archive, `xess-xmx-linux-<version>-debug.zip`, is the same package packed as `<version>-debug` with the debug builds in place: the DLLs in `ffxfg/` built with `FFXFG_DEBUG=1` and the layer with the developer tools (CI artifact `xmx-layer-debug`). The script refuses a layer with the developer tools for any other version, and one without them for a `-debug` version. Besides the binaries, scripts, patches, and `docs/`, the archive gets `layer/README.md` (the user guides link to it) and the license texts that go with the binaries: `shim/LICENSE.md` and `shim/dxvk-igdext_third-party-programs.md` for `igdext64.dll`, `patches/mesa-license/` for the drivers in `lib/mesa-*/`, and those in `lib/bundled/`, `ffxfg/`, and `layer/third_party/blake3/`.

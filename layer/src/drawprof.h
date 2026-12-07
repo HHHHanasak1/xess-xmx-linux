@@ -1,5 +1,5 @@
 /* drawprof.h - GPU time per pipeline of every draw and dispatch (XMX_LAYER_DRAWPROF=<csv path>), a developer tool, off
- * by default (docs/dev/debugging.md).
+ * by default (docs/dev/debugging.md), and only in a layer built with the tools (tools.h).
  *
  * Recording runs while the control file <csv path>.on exists (checked at presents); about two seconds after it is
  * removed the totals of that recording go to <csv path>.r<n> (n = 1, 2, ... per recording): one line per pipeline,
@@ -24,6 +24,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "tools.h"
+
 typedef void (*xdp_log_fn)(const char *fmt, ...);
 
 struct xdp_pipe {
@@ -34,17 +36,6 @@ struct xdp_pipe {
    struct xdp_pipe *next;       /* every pipeline seen, kept for the report */
 };
 
-bool xdp_enabled(void);
-/* recording now (a command buffer begun while this is true is timed) */
-bool xdp_active(void);
-/* the number of the current or last recording (1, 2, ...) */
-unsigned xdp_recording(void);
-uint64_t xdp_hash(const uint32_t *code, size_t bytes);   /* also writes the module with XMX_LAYER_DRAWPROF_SPV */
-/* XMX_LAYER_DRAWPROF_TRACE=<hash prefix> (read once): the SPIR-V hash h (not 0) starts with it */
-bool xdp_traced(uint64_t h);
-struct xdp_pipe *xdp_pipe_new(void *dev, uint64_t vs, uint64_t fs, uint64_t oth, uint64_t cs);
-void xdp_add(struct xdp_pipe *p, uint64_t ns);
-void xdp_lost(unsigned n);
 /* calls seen while recording but not timed, by reason (XDP_U_*), for the report. DGC counts every
  * vkCmdExecuteGeneratedCommandsEXT (each is timed as one call of the bound pipeline), DGC_NOPIPE those without one
  * (also in NOPIPE). NOSTAMP and the CMD reasons only with XMX_LAYER_DRAWPROF_CMDS (NOSTAMP: in a render pass instance
@@ -52,9 +43,6 @@ void xdp_lost(unsigned n);
  * resumption; CMD_FAMILY: in a command buffer of a queue family without graphics and compute). */
 enum { XDP_U_NOPIPE, XDP_U_NOTBEGUN, XDP_U_DGC, XDP_U_DGC_NOPIPE, XDP_U_SECONDARY, XDP_U_NOSTAMP,
        XDP_U_CMD_NOTBEGUN, XDP_U_CMD_SECONDARY, XDP_U_CMD_FAMILY, XDP_U_N };
-void xdp_untimed(unsigned reason);
-/* polls the control file and writes the report */
-void xdp_present(xdp_log_fn log);
 
 /* ---- XMX_LAYER_DRAWPROF_CMDS ---- */
 #define XDP_CMD_OTH 0xc0de000000000000ull
@@ -117,6 +105,25 @@ enum {
    XDP_C_N,                     /* types 1 .. XDP_C_N - 1 */
    XDP_C_CMDBUF = 0xff,         /* a whole primary command buffer; bits 8-15 of oth: its queue family */
 };
+/* XMX_LAYER_DRAWPROF_CMDS_TRACE=1 (read once, with XMX_LAYER_DRAWPROF_CMDS): while recording, the layer log gets the
+ * parameters of the fills, updates, copies and blits, at most XDP_TRACE_MAX lines per type and recording (layer.c) */
+#define XDP_TRACE_MAX 300
+
+#if XMX_LAYER_TOOLS
+bool xdp_enabled(void);
+/* recording now (a command buffer begun while this is true is timed) */
+bool xdp_active(void);
+/* the number of the current or last recording (1, 2, ...) */
+unsigned xdp_recording(void);
+uint64_t xdp_hash(const uint32_t *code, size_t bytes);   /* also writes the module with XMX_LAYER_DRAWPROF_SPV */
+/* XMX_LAYER_DRAWPROF_TRACE=<hash prefix> (read once): the SPIR-V hash h (not 0) starts with it */
+bool xdp_traced(uint64_t h);
+struct xdp_pipe *xdp_pipe_new(void *dev, uint64_t vs, uint64_t fs, uint64_t oth, uint64_t cs);
+void xdp_add(struct xdp_pipe *p, uint64_t ns);
+void xdp_lost(unsigned n);
+void xdp_untimed(unsigned reason);
+/* polls the control file and writes the report */
+void xdp_present(xdp_log_fn log);
 /* XMX_LAYER_DRAWPROF_CMDS set (implies xdp_enabled()) */
 bool xdp_cmds(void);
 /* a command buffer harvested without its end time stamp (its pair is also counted by xdp_lost) */
@@ -127,9 +134,30 @@ struct xdp_pipe *xdp_cmdbuf_pipe(unsigned family);
 /* logs the table of the types (once per process) */
 void xdp_cmd_table(xdp_log_fn log);
 const char *xdp_cmd_name(unsigned type);
-/* XMX_LAYER_DRAWPROF_CMDS_TRACE=1 (read once, with XMX_LAYER_DRAWPROF_CMDS): while recording, the layer log gets the
- * parameters of the fills, updates, copies and blits, at most XDP_TRACE_MAX lines per type and recording (layer.c) */
-#define XDP_TRACE_MAX 300
 bool xdp_cmds_trace(void);
 /* true: log a line for a call of this type now (recording, and the type's lines of this recording under the limit) */
 bool xdp_trace_take(unsigned type);
+#else
+/* a layer built without the tools: never on */
+static inline bool xdp_enabled(void) { return false; }
+static inline bool xdp_active(void) { return false; }
+static inline unsigned xdp_recording(void) { return 0; }
+static inline uint64_t xdp_hash(const uint32_t *code, size_t bytes) { return 0; }
+static inline bool xdp_traced(uint64_t h) { return false; }
+static inline struct xdp_pipe *xdp_pipe_new(void *dev, uint64_t vs, uint64_t fs, uint64_t oth, uint64_t cs)
+{
+   return NULL;
+}
+static inline void xdp_add(struct xdp_pipe *p, uint64_t ns) {}
+static inline void xdp_lost(unsigned n) {}
+static inline void xdp_untimed(unsigned reason) {}
+static inline void xdp_present(xdp_log_fn log) {}
+static inline bool xdp_cmds(void) { return false; }
+static inline void xdp_cmdbuf_open(void) {}
+static inline struct xdp_pipe *xdp_cmd_pipe(unsigned type) { return NULL; }
+static inline struct xdp_pipe *xdp_cmdbuf_pipe(unsigned family) { return NULL; }
+static inline void xdp_cmd_table(xdp_log_fn log) {}
+static inline const char *xdp_cmd_name(unsigned type) { return "?"; }
+static inline bool xdp_cmds_trace(void) { return false; }
+static inline bool xdp_trace_take(unsigned type) { return false; }
+#endif

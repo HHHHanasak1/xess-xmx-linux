@@ -1,6 +1,9 @@
 /* prof.c - see prof.h. Every slot keeps two sets of counters: the current interval and the whole run. */
 #define _GNU_SOURCE
 #include "prof.h"
+#if !XMX_LAYER_TOOLS
+#error "prof.c belongs to the layer with the developer tools: build it with -DXMX_LAYER_TOOLS=1"
+#endif
 
 #include <stdatomic.h>
 #include <stdlib.h>

@@ -1,7 +1,10 @@
-/* memstats.c - see memstats.h */
+/* memstats.c - see memstats.h; built into the layer only with XMX_LAYER_TOOLS=1 (layer/build.sh) */
 #define _GNU_SOURCE
 #include "memstats.h"
 #include "map.h"
+#if !XMX_LAYER_TOOLS
+#error "memstats.c belongs to the layer with the developer tools: build it with -DXMX_LAYER_TOOLS=1"
+#endif
 
 #include <stdatomic.h>
 #include <stdio.h>
