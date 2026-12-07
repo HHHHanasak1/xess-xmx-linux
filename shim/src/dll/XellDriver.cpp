@@ -29,8 +29,9 @@
 // in libxell.dll only, installed when the DLL loads), claim support for that latency-reduction interface version, answer
 // the Set* calls with S_OK, stamp a QPC timestamp per RenderSubmitStart, and log every call plus every access XeLL makes
 // to the render-submit timing buffers (guard pages), to work out the undocumented buffer layout. IGDEXT_XELL_TELEMETRY=1
-// additionally answers GetDisplayTelemetry with a zeroed buffer instead of E_NOTIMPL. Without IGDEXT_XELL_PROBE nothing
-// here is active and every function answers "not supported", as before.
+// additionally answers GetDisplayTelemetry with a zeroed buffer instead of E_NOTIMPL. The probe is in a debug build only
+// (IGDEXT_DEBUG: the debug package's igdext64.dll, tools/xell-probe.sh). Without IGDEXT_XELL_PROBE, and in a regular
+// build, nothing here is active and every function answers "not supported", as before.
 #include "Stdafx.h"
 #include "Trace.h"
 #include "LdrNotify.h"
@@ -42,11 +43,15 @@
 
 namespace
 {
-int g_probeVersion = -1;           // -1: not read yet, 0: probe off
-uint32_t g_used = 0, g_slots = 0;
+// what XeLL set up (LatencyReductionExt); without the probe they stay 0
+uint32_t g_used = 0;
 BOOL g_enabled = FALSE, g_timings = FALSE;
 uint8_t* g_cpuBuf = nullptr;
 uint8_t* g_gpuBuf = nullptr;
+
+#ifdef IGDEXT_DEBUG
+int g_probeVersion = -1;           // -1: not read yet, 0: probe off
+uint32_t g_slots = 0;
 size_t g_bufSize = 0;
 volatile LONG g_accessLogged = 0;
 thread_local void* t_rearm = nullptr;   // page this thread must re-guard after its single step (faults can overlap across threads)
@@ -60,6 +65,9 @@ int ProbeVersion()
     }
     return g_probeVersion;
 }
+#else
+constexpr int ProbeVersion() { return 0; }   // a regular build has no probe
+#endif
 
 void ModuleOffset(void* addr, char* out, size_t cap)
 {
@@ -70,6 +78,7 @@ void ModuleOffset(void* addr, char* out, size_t cap)
     snprintf(out, cap, "%s+%#llx", base, (unsigned long long)((uint8_t*)addr - (uint8_t*)m));
 }
 
+#ifdef IGDEXT_DEBUG
 LONG CALLBACK GuardHandler(EXCEPTION_POINTERS* ep)
 {
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
@@ -108,9 +117,11 @@ uint8_t* GuardedBuffer(size_t size)
     DWORD old; VirtualProtect(p, size, PAGE_READWRITE | PAGE_GUARD, &old);
     return p;
 }
+#endif
 }
 
 
+#ifdef IGDEXT_DEBUG
 // ---- hiding wine_get_version from libxell.dll ----------------------------------------------------------------------
 namespace
 {
@@ -196,6 +207,7 @@ void StartXellDriverProbe()
     if (!reg || reg(0, OnDllLoaded, nullptr, &cookie) != 0)
         TraceF("XELLPROBE LdrRegisterDllNotification unavailable: libxell.dll must already be loaded when the shim loads");
 }
+#endif
 
 extern "C" {
 
@@ -214,6 +226,7 @@ HRESULT _INTC_D3D12_GetLatencyReductionStatus(INTCExtensionContext*, INTC_D3D12_
 HRESULT _INTC_D3D12_LatencyReductionExt(INTCExtensionContext*, uint32_t version, BOOL latencyReductionEnabled, BOOL renderSubmitTimingsEnabled, uint32_t timingSlots)
 {
     TraceF("XELLPROBE LatencyReductionExt(version %u, enabled %d, timings %d, slots %u)", version, latencyReductionEnabled, renderSubmitTimingsEnabled, timingSlots);
+#ifdef IGDEXT_DEBUG
     if (ProbeVersion() <= 0) return E_NOTIMPL;
     g_used = version; g_enabled = latencyReductionEnabled; g_timings = renderSubmitTimingsEnabled;
     if (renderSubmitTimingsEnabled && timingSlots && !g_cpuBuf)
@@ -226,6 +239,9 @@ HRESULT _INTC_D3D12_LatencyReductionExt(INTCExtensionContext*, uint32_t version,
         TraceF("XELLPROBE buffers cpu %p gpu %p (%zu bytes each)", g_cpuBuf, g_gpuBuf, g_bufSize);
     }
     return S_OK;
+#else
+    return E_NOTIMPL;
+#endif
 }
 
 HRESULT _INTC_D3D12_LatencyReductionGetRenderSubmitTimingsBuffers(INTCExtensionContext*, void** ppCpu, void** ppGpu)
@@ -275,8 +291,12 @@ HRESULT _INTC_D3D12_SetPresentSequenceNumber(INTCExtensionContext*, UINT Present
 HRESULT _INTC_D3D12_GetDisplayTelemetry(INTCExtensionContext*, void* pTelemetryData, UINT size)
 {
     static LONG n = 0;
+#ifdef IGDEXT_DEBUG
     static int telemetry = -1;
     if (telemetry < 0) { char b[8]; telemetry = GetEnvironmentVariableA("IGDEXT_XELL_TELEMETRY", b, sizeof(b)) > 0 ? atoi(b) : 0; }
+#else
+    const int telemetry = 0;   // IGDEXT_XELL_TELEMETRY: a debug build only
+#endif
     const LONG k = InterlockedIncrement(&n);
     if ((k <= 8 || (k % 600) == 0) && TraceOn())
     {

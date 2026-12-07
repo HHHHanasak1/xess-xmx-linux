@@ -11,7 +11,8 @@
 // The functions of xess.h that take a context go to the D3D12 context; xessGetVersion reports libxess.dll's version.
 //
 // libxess.dll is loaded from the folder of this DLL (the game's folder), else from the DLL search path. XESS_DX11_TRACE=1
-// logs every call to stderr and OutputDebugString.
+// logs every call to stderr and OutputDebugString. The debug package's build (DX11BRIDGE_DEBUG, build.bat) also has
+// XESS_DX11_DUMP; the regular build leaves it out, and its log names every other XESS_DX11_* variable as not read.
 #include <windows.h>
 #include <d3d11_4.h>
 #include <d3d12.h>
@@ -28,13 +29,18 @@
 #include "../ffxfg/inc/xess/xess/xess_d3d12.h"
 #include "../ffxfg/inc/xess/xess/xess_debug.h"
 #include "depth_copy_cs.h"   // g_depthCopyCs, built by build.bat from depth_copy.hlsl
+#ifndef DX11BRIDGE_DEBUG
+#include "../common/unread_env.h"
+#endif
 
 #define EXPORT extern "C"
 
 // ---- log ------------------------------------------------------------------------------------------------------------
 
 static bool g_trace;
+#ifdef DX11BRIDGE_DEBUG
 static unsigned g_dump_at; // XESS_DX11_DUMP
+#endif
 
 static void Log(const char *fmt, ...)
 {
@@ -100,8 +106,14 @@ static void LoadXess()
       const char *e = getenv("XESS_DX11_TRACE");
       return e && *e && strcmp(e, "0");
    }();
+#ifdef DX11BRIDGE_DEBUG
    if (const char *d = getenv("XESS_DX11_DUMP"))
       g_dump_at = (unsigned)atoi(d);
+#else
+   static const char *const read[] = {"XESS_DX11_TRACE"};   // the XESS_DX11_* variables a regular build reads
+   if (g_trace)
+      LogUnreadEnv("XESS_DX11_", read, 1, "libxess_dx11.dll", Log);
+#endif
    char path[MAX_PATH] = {};
    GetModuleFileNameA(g_self, path, MAX_PATH);
    char *slash = strrchr(path, '\\');
@@ -503,7 +515,8 @@ static void Transition(ID3D12GraphicsCommandList *cl, ID3D12Resource *const *res
       cl->ResourceBarrier(k, b);
 }
 
-// XESS_DX11_DUMP=<n>: the output of execute n into xess_dx11_dump.raw next to this DLL (debugging):
+#ifdef DX11BRIDGE_DEBUG
+// XESS_DX11_DUMP=<n> (a debug build only): the output of execute n into xess_dx11_dump.raw next to this DLL:
 // a header "XD11" width height DXGI format row pitch (uint32 each), then the rows
 static void Dump(Ctx *c, Shared *out, UINT w, UINT h)
 {
@@ -544,6 +557,7 @@ static void Dump(Ctx *c, Shared *out, UINT w, UINT h)
    }
    st->Release();
 }
+#endif
 
 static xess_result_t Execute(Ctx *c, const xess_d3d11_execute_params_t *e)
 {
@@ -620,8 +634,10 @@ static xess_result_t Execute(Ctx *c, const xess_d3d11_execute_params_t *e)
    c->c11->CopySubresourceRegion(e->pOutputTexture, 0, b.left, b.top, 0, out->t11, 0, &b);
    if (c->executes++ < 3 || g_trace)
       TRACE("execute %u: %ux%u -> %ux%u, xessD3D12Execute %d", c->executes, iw, ih, ow, oh, (int)r);
+#ifdef DX11BRIDGE_DEBUG
    if (c->executes == g_dump_at)
       Dump(c, out, ow, oh);
+#endif
    return r;
 }
 

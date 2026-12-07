@@ -71,20 +71,26 @@ HRESULT D3D12ExtensionContext::InitExtensions(const void* pDevice, void** ppfnEx
 
     INTCDeviceInfo1& di = pExtensionInfo->IntelDeviceInfo;
     di = {};
-    // the detected GPU (GpuInfo.cpp); overrides: IGDEXT_GMD=<arch>,<release>  IGDEXT_GTGEN=<n>  IGDEXT_EUS=<eus>,<cores>  IGDEXT_GTNAME=<name>
+    // the detected GPU (GpuInfo.cpp); overrides: IGDEXT_GMD=<arch>,<release>, and in a debug build (IGDEXT_DEBUG)
+    // IGDEXT_GTGEN=<n>  IGDEXT_EUS=<eus>,<cores>  IGDEXT_GTNAME=<name>
     const XmxGpu& gpu = XmxDetectGpu();
     const int gmdArch = gpu.gmdArch, gmdRel = gpu.gmdRel, eus = gpu.eus, cores = gpu.cores;
     // GTGeneration: the Windows driver reports Intel's PRODUCT_FAMILY here (libxell.dll checks it against the XeSS-capable
-    // families, XellDriver.cpp); the shim keeps its historical value for XeSS unless the XeLL driver-mode probe is on
+    // families, XellDriver.cpp); the shim keeps its historical value for XeSS unless the XeLL driver-mode probe (a debug
+    // build) is on
     int gtGen = gpu.gtGen;
+    char gtName[64];
+#ifdef IGDEXT_DEBUG
     {
         char b[8];
         if (GetEnvironmentVariableA("IGDEXT_XELL_PROBE", b, sizeof(b)) > 0 && atoi(b) > 0 && gpu.productFamily &&
             GetEnvironmentVariableA("IGDEXT_GTGEN", b, sizeof(b)) == 0)
             gtGen = gpu.productFamily;
     }
-    char gtName[64];
     if (GetEnvironmentVariableA("IGDEXT_GTNAME", gtName, sizeof(gtName)) == 0) strcpy_s(gtName, gpu.family);
+#else
+    strcpy_s(gtName, gpu.family);
+#endif
     { wchar_t wn[64]; size_t n = 0; mbstowcs_s(&n, wn, gtName, _TRUNCATE); wcsncpy_s(di.GTGenerationName, wn, _TRUNCATE); }
     di.GPUMaxFreq = 2500; di.GPUMinFreq = 300; di.GTGeneration = gtGen; di.EUCount = eus; di.PackageTDP = 25; di.MaxFillRate = 32;
     di.GMDID = INTC_GMD_ID(gmdArch, gmdRel); di.XeCoresCount = cores;

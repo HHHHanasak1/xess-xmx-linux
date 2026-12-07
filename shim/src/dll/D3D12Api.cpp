@@ -187,10 +187,13 @@ HRESULT _INTC_D3D12_CreateComputePipelineState(INTCExtensionContext* ctx, const 
         if (d->pD3D12Desc)
             TraceF("  rootSig=%p nodeMask=%u cachedBlobLen=%zu flags=0x%x", d->pD3D12Desc->pRootSignature, d->pD3D12Desc->NodeMask,
                    (size_t)d->pD3D12Desc->CachedPSO.CachedBlobSizeInBytes, (unsigned)d->pD3D12Desc->Flags);
+#ifdef IGDEXT_DEBUG
+        // the kernel dump (C:\igdext_dump): a debug build only
         char name[96];
         snprintf(name, sizeof(name), "cs_%04d_type%d.bin", id, (int)d->ShaderInputType);
         if (d->CS.pShaderBytecode && d->CS.BytecodeLength) DumpBlob(name, d->CS.pShaderBytecode, d->CS.BytecodeLength);
         if (d->CompileOptions) { snprintf(name, sizeof(name), "cs_%04d_options.txt", id); DumpBlob(name, d->CompileOptions, strlen((const char*)d->CompileOptions)); }
+#endif
         if (d->CS.pShaderBytecode && d->CS.BytecodeLength >= 4)
         {
             const unsigned char* p = (const unsigned char*)d->CS.pShaderBytecode;
@@ -278,13 +281,15 @@ static bool CalledFromXeFG()
 // C:\igdext_kernels\anv_canary. If the file is not newer than this process, placeholders would not be replaced - the
 // stock driver is in use (the session check fell back, the variables are missing), the driver is one of an older
 // package that does not read hashes, or vkd3d-proton changed how placeholders reach the driver - and XeSS must use its
-// DP4a path instead of producing noise. IGDEXT_SKIP_SELFTEST=1 skips it.
+// DP4a path instead of producing noise. IGDEXT_SKIP_SELFTEST=1 skips it (a debug build only: IGDEXT_DEBUG).
 static bool SelfTestOk(ID3D12Device* dev)
 {
     static int result = -1;
     if (result >= 0) return result == 1;
+#ifdef IGDEXT_DEBUG
     char b[8];
     if (GetEnvironmentVariableA("IGDEXT_SKIP_SELFTEST", b, sizeof(b)) > 0 && atoi(b)) { result = 1; return true; }
+#endif
     result = 0;
     if (!dev) { TraceF("  self-test: no device"); return false; }
     typedef HRESULT (WINAPI *PFN_Serialize)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
@@ -406,7 +411,10 @@ HRESULT _INTC_D3D12_CheckFeatureSupport(INTCExtensionContext* ctx, INTC_D3D12_FE
     {
         auto* o = (INTC_D3D12_FEATURE_DATA_D3D12_OPTIONS1*)data;
         int xmx = XmxDetectGpu().xmx ? 1 : 0, dl = xmx, em = 0;
+#ifdef IGDEXT_DEBUG
+        // override (a debug build only): IGDEXT_OPTIONS1=<xmx>,<dlboost>,<emul64>
         { char b[32]; if (GetEnvironmentVariableA("IGDEXT_OPTIONS1", b, sizeof(b)) > 0) sscanf(b, "%d,%d,%d", &xmx, &dl, &em); }
+#endif
         o->XMXEnabled = xmx ? TRUE : FALSE; o->DLBoostEnabled = dl ? TRUE : FALSE; o->EmulatedTyped64bitAtomics = em ? TRUE : FALSE;
         TraceF("  OPTIONS1 -> XMXEnabled=%d DLBoostEnabled=%d EmulatedTyped64bitAtomics=%d", xmx, dl, em);
         return S_OK;
@@ -417,16 +425,21 @@ HRESULT _INTC_D3D12_CheckFeatureSupport(INTCExtensionContext* ctx, INTC_D3D12_FE
         // SIMD16Required=1 (Xe2 and later) makes XeSS and XeFG hand out their SIMD16 + LSC-typed kernel variant, the only
         // one those GPUs can compile (the SIMD8 variant uses legacy typed messages); Xe-HPG gets the SIMD8 variant.
         // The same answer goes to every caller; the fallbacks happen at context creation (XmxFallbackActive).
-        // Overrides: IGDEXT_OPTIONS2=<simd16>,<lsc>,<legacy>, IGDEXT_OPTIONS2_FG=... for calls from libxess_fg.dll; an FG
-        // caller takes only the _FG one (the default otherwise), so with either override set the caller must be known.
+        // Overrides (a debug build only): IGDEXT_OPTIONS2=<simd16>,<lsc>,<legacy>, IGDEXT_OPTIONS2_FG=... for calls from
+        // libxess_fg.dll; an FG caller takes only the _FG one (the default otherwise), so with either override set the
+        // caller must be known.
         TraceCallers("OPTIONS2");
+        int simd16 = XmxDetectGpu().simd16 ? 1 : 0, lsc = 1, legacy = 0;
+#ifdef IGDEXT_DEBUG
         char sr[32], fg[32];
         const bool haveSr = GetEnvironmentVariableA("IGDEXT_OPTIONS2", sr, sizeof(sr)) > 0;
         const bool haveFg = GetEnvironmentVariableA("IGDEXT_OPTIONS2_FG", fg, sizeof(fg)) > 0;
         // CalledFromXeFG walks the stack and resolves every frame's module: only when its answer is used
         const bool fgCtx = (haveSr || haveFg || TraceOn()) && CalledFromXeFG();
-        int simd16 = XmxDetectGpu().simd16 ? 1 : 0, lsc = 1, legacy = 0;
         if (fgCtx ? haveFg : haveSr) sscanf(fgCtx ? fg : sr, "%d,%d,%d", &simd16, &lsc, &legacy);
+#else
+        const bool fgCtx = TraceOn() && CalledFromXeFG();   // for the trace line only
+#endif
         o->SIMD16Required = simd16 ? TRUE : FALSE; o->LSCSupported = lsc ? TRUE : FALSE; o->LegacyTranslationRequired = legacy ? TRUE : FALSE;
         TraceF("  OPTIONS2 (%s ctx) -> SIMD16Required=%d LSCSupported=%d LegacyTranslationRequired=%d", fgCtx ? "FG" : "SR", simd16, lsc, legacy);
         return S_OK;

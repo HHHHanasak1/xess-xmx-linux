@@ -8,6 +8,10 @@ project(dxvk-igdext LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# IGDEXT_DEBUG=ON: the igdext64.dll of the debug package, with the developer switches of docs/dev/debugging.md (the XeLL
+# driver-mode probe, the capability overrides, the kernel dump of IGDEXT_TRACE). The regular build leaves them out.
+option(IGDEXT_DEBUG "build in the developer switches (the debug package's igdext64.dll)" OFF)
+
 set(SRC_DIR         "${CMAKE_CURRENT_SOURCE_DIR}/src")
 set(LEGACY_DIR      "${SRC_DIR}/legacy")
 set(DLL_DIR         "${SRC_DIR}/dll")
@@ -53,6 +57,9 @@ target_compile_definitions(igdext PRIVATE
     INTC_IGDEXT_D3D11
     INTC_IGDEXT_D3D12
 )
+if( IGDEXT_DEBUG )
+    target_compile_definitions(igdext PRIVATE IGDEXT_DEBUG)
+endif()
 
 target_link_libraries(igdext PRIVATE dxgi)
 

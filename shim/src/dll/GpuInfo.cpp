@@ -42,12 +42,14 @@ XmxGpu Detect()
         }
         RegCloseKey(k);
     }
-    // explicit overrides (experiments, or a device the table does not know)
+    // explicit overrides: a device the table does not know (IGDEXT_GMD); experiments, in a debug build only (IGDEXT_DEBUG)
     char b[64];
     if (GetEnvironmentVariableA("IGDEXT_GMD", b, sizeof(b)) > 0) sscanf(b, "%d,%d", &g.gmdArch, &g.gmdRel);
+#ifdef IGDEXT_DEBUG
     if (GetEnvironmentVariableA("IGDEXT_GTGEN", b, sizeof(b)) > 0) g.gtGen = atoi(b);
     if (GetEnvironmentVariableA("IGDEXT_FAMILY", b, sizeof(b)) > 0) g.productFamily = atoi(b);
     if (GetEnvironmentVariableA("IGDEXT_EUS", b, sizeof(b)) > 0) sscanf(b, "%d,%d", &g.eus, &g.cores);
+#endif
     TraceF("GPU: PCI 8086:%04x -> %s%s (GMD %d.%d, family %d, XMX %d, SIMD16 %d)", g.deviceId, g.family, g.known ? "" : " (unknown id, assumed)",
            g.gmdArch, g.gmdRel, g.productFamily, (int)g.xmx, (int)g.simd16);
     return g;

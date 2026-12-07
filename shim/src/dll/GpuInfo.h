@@ -9,7 +9,7 @@ struct XmxGpu
     int gtGen;             // GTGeneration as XeSS reads it
     int productFamily;     // Intel PRODUCT_FAMILY (gmmlib igfxfmid.h: IGFX_PTL 1300, IGFX_LUNARLAKE 1275, ...). libxell.dll
                            // accepts driver timings only if INTCDeviceInfo::GTGeneration holds one of these (XellDriver.cpp)
-    int eus, cores;        // execution units / Xe cores (typical SKU of the family; IGDEXT_EUS overrides)
+    int eus, cores;        // execution units / Xe cores (typical SKU of the family; IGDEXT_EUS overrides in a debug build)
     bool xmx;              // matrix engines present
     bool simd16;           // SIMD16-native (Xe2 and later): XeSS must hand out its SIMD16 kernel variant
     bool known;            // device id found in the table

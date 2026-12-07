@@ -8,6 +8,9 @@ void TraceF(const char* fmt, ...);
 void AppendLogLine(const char* path, const char* fmt, va_list ap);
 // trace mode only: logs the modules on the current call stack (outermost last), e.g. to tell XeSS SR from XeSS-FG callers
 void TraceCallers(const char* tag);
-// writes a blob into C:\igdext_dump\<name>; returns true on success
+#ifdef IGDEXT_DEBUG
+// a debug build only (IGDEXT_DEBUG, the debug package's igdext64.dll): with IGDEXT_TRACE, writes a blob into
+// C:\igdext_dump\<name>; returns true on success
 bool DumpBlob(const char* name, const void* data, size_t size);
+#endif
 const char* SafeStr(const void* p, char* buf, size_t cap);

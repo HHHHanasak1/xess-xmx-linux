@@ -90,7 +90,7 @@ To run XeSS on XMX in a D3D11 game:
 
 While the game runs, `XESS=auto` (as `XESS=latest` does) replaces every `libxess_dx11.dll` in the game folder with this package's D3D11-to-D3D12 bridge (`dx11bridge/libxess_dx11.dll`), regardless of the game file's version, and links the XeSS SDK's `libxess.dll` next to it if the folder does not already have one. The bridge creates a companion D3D12 device on the same GPU, copies the frame's inputs across shared textures (converting depth via a small compute shader), runs D3D12 XeSS on XMX through the shim and driver, and copies the upscaled output back to D3D11.
 
-The cross-device texture copies cost a small amount of memory bandwidth per frame; nothing else changes. This also works with **OptiScaler's** XeSS in a D3D11 game (`Dx11Upscaler=xess`), which loads `libxess_dx11.dll` from the game folder. Tested with the XeSS SDK's D3D11 sample on an Arc B390 (`XESS_DX11_TRACE=1` logs each call; `XESS_DX11_DUMP=<n>` writes the output of execute `n` next to the DLL).
+The cross-device texture copies cost a small amount of memory bandwidth per frame; nothing else changes. This also works with **OptiScaler's** XeSS in a D3D11 game (`Dx11Upscaler=xess`), which loads `libxess_dx11.dll` from the game folder. Tested with the XeSS SDK's D3D11 sample on an Arc B390 (`XESS_DX11_TRACE=1` logs each call; with the debug package's `libxess_dx11.dll`, `XESS_DX11_DUMP=<n>` writes the output of execute `n` next to the DLL).
 
 For the internal design of the D3D11 bridge, see [dev/how-it-works.md](dev/how-it-works.md).
 

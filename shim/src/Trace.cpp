@@ -3,6 +3,9 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#ifndef IGDEXT_DEBUG
+#include "../../common/unread_env.h"
+#endif
 
 static std::mutex g_lock;
 
@@ -49,6 +52,7 @@ void TraceCallers(const char* tag)
     TraceF("  callers(%s): %s", tag, out);
 }
 
+#ifdef IGDEXT_DEBUG
 bool DumpBlob(const char* name, const void* data, size_t size)
 {
     if (!TraceOn()) return false;
@@ -60,6 +64,7 @@ bool DumpBlob(const char* name, const void* data, size_t size)
     fclose(f);
     return true;
 }
+#endif
 
 const char* SafeStr(const void* p, char* buf, size_t cap)
 {
@@ -72,18 +77,36 @@ const char* SafeStr(const void* p, char* buf, size_t cap)
     return buf;
 }
 
+#ifndef IGDEXT_DEBUG
+// The IGDEXT_* variables a regular build reads (a new switch goes here too). The developer switches of
+// docs/dev/debugging.md are only in a debug build (IGDEXT_DEBUG, the debug package's igdext64.dll); the trace names any
+// other IGDEXT_* variable that is set, one of those switches or a misspelt name (common/unread_env.h).
+static const char* const kReadSwitches[] = { "IGDEXT_TRACE", "IGDEXT_GMD", "IGDEXT_FORCE_FALLBACK", "IGDEXT_IGNORE_FAILED",
+    "IGDEXT_XELL_LOG", "IGDEXT_XELL_FIXCAP", "IGDEXT_XELL_KEEPCAP", "IGDEXT_XELL_CAP", "IGDEXT_XELL_CHECK", "IGDEXT_XELL_POLLS",
+    "IGDEXT_XEFG_LOG", "IGDEXT_XEFG_ASYNC" };
+#endif
+
 void StartXellHook();
 void StartXefgHook();
+#ifdef IGDEXT_DEBUG
 void StartXellDriverProbe();   // dll/XellDriver.cpp
+#endif
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH)
     {
         char exe[MAX_PATH] = {}; GetModuleFileNameA(nullptr, exe, MAX_PATH);
+#ifdef IGDEXT_DEBUG
+        TraceF("==== igdext64 (debug build) attached to %s", exe);
+#else
         TraceF("==== igdext64 (tracing build) attached to %s", exe);
+        if (TraceOn()) LogUnreadEnv("IGDEXT_", kReadSwitches, sizeof(kReadSwitches) / sizeof(kReadSwitches[0]), "igdext64.dll", TraceF);
+#endif
         StartXellHook();
         StartXefgHook();
+#ifdef IGDEXT_DEBUG
         StartXellDriverProbe();
+#endif
     }
     return TRUE;
 }

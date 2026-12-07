@@ -5,7 +5,9 @@ lib/mesa-<version>/libvulkan_intel.so, the default's name in lib/active, and lib
 icd/xmx-icd.c, which loads one of them),
 lib/bundled/ (tools/build-deps.sh), the Vulkan layer for an unpatched driver (layer/), the scripts,
 tools, patches and docs. Shell and Python scripts get the executable bit. A version ending in -debug is the debug
-archive, whose layer has the developer tools (layer/build.sh with XMX_LAYER_TOOLS=1); any other takes the layer without.
+archive: the debug builds of igdext64.dll, dx11bridge/libxess_dx11.dll and the FSR DLLs, the layer with the developer
+tools (layer/build.sh with XMX_LAYER_TOOLS=1) and tools/xell-probe.sh; any other version takes the release builds
+(docs/dev/building.md, "Packaging a Release Archive").
 Kernels are not included (they are compiled on the user's machine). Refuses to run if a binary is missing."""
 import os, sys, zipfile
 
@@ -18,9 +20,9 @@ files = ["igdext64.dll", "ControlLib.dll", "ffxfg/amd_fidelityfx_framegeneration
          "lib/libvulkan_intel.so", "install.sh", "uninstall.sh", "enable.sh", "disable.sh",
          "xmx-launch.sh", "xmx-stock.sh", "README.md", "LICENSE", "THIRD_PARTY.md"]
 # what a user's install needs; developer tools (gen_placeholders.py, check_placeholders.py, build-deps.sh, split_patch.py,
-# fsr-trace.py) stay in the repository
+# fsr-trace.py) stay in the repository, xell-probe.sh goes into the debug archive only (below)
 tools = ["cm-compile.sh", "cmk_pack.py", "get-igc.sh", "get-xess.sh", "get-ffx.sh", "proton-hook.py", "fsr-fg.sh",
-         "steam-libraries.sh", "session-check.sh", "rebuild-driver.sh", "switch-driver.sh", "xell-probe.sh"]
+         "steam-libraries.sh", "session-check.sh", "rebuild-driver.sh", "switch-driver.sh"]
 files += ["tools/" + t for t in tools]
 for dp, dn, fn in os.walk(os.path.join(root, "patches")):
     dn.sort()
@@ -50,6 +52,21 @@ if os.path.isfile(p) and b"[xess-dx11]" not in open(p, "rb").read():
 p = os.path.join(root, "vkwrap/vulkan-1.dll")
 if os.path.isfile(p) and b"xess-xmx vkwrap" not in open(p, "rb").read():
     sys.exit("vkwrap/vulkan-1.dll is not this project's build (vkwrap/build.bat)")
+# The debug archive (a version ending in -debug, docs/dev/building.md): the debug builds of the DLLs that have one, and
+# the developer tools that need them. A debug build names developer switches that the release build leaves out (the
+# name checked here), so neither archive can get the other's build.
+debug = version.endswith("-debug")
+if debug:
+    files += ["tools/xell-probe.sh"]   # IGDEXT_XELL_PROBE: the debug build of igdext64.dll
+for dll, mark, release_build, debug_build in (
+        ("igdext64.dll", b"IGDEXT_XELL_PROBE", "CI artifact igdext64", "CI artifact igdext64-debug"),
+        ("dx11bridge/libxess_dx11.dll", b"XESS_DX11_DUMP", "CI artifact ffx-xess", "CI artifact libxess_dx11-debug"),
+        ("ffxfg/amd_fidelityfx_framegeneration_dx12.dll", b"FFX_XEFG_TRACE", "CI artifact ffx-xess", "FFXFG_DEBUG=1 ffxfg/build.bat"),
+        ("ffxfg/amd_fidelityfx_upscaler_dx12.dll", b"FFX_XESS_JITTER", "CI artifact ffx-xess", "FFXFG_DEBUG=1 ffxfg/build.bat")):
+    p = os.path.join(root, dll)
+    if os.path.isfile(p) and (mark in open(p, "rb").read()) != debug:
+        sys.exit("%s: the developer switches belong in the debug archive's build only (<version>-debug: %s; any other "
+                 "version: %s)" % (dll, debug_build, release_build))
 files += drivers + ["lib/active"]
 # lib/bundled/: SPIRV-Tools and libdisplay-info for systems that lack them, with licenses (tools/build-deps.sh)
 bundled = ["lib/bundled/" + f for f in ("libSPIRV-Tools.so", "libdisplay-info.so.3", "LICENSE.SPIRV-Tools",
@@ -68,7 +85,7 @@ if os.path.isfile(so):
     d = open(so, "rb").read()
     if not d.startswith(b"\x7fELF") or b"xmx_NegotiateLoaderLayerInterfaceVersion" not in d:
         sys.exit("layer/libVkLayer_xess_xmx.so is not the layer (layer/build.sh)")
-    if (b"drawprof: recording" in d) != version.endswith("-debug"):
+    if (b"drawprof: recording" in d) != debug:
         sys.exit("layer/libVkLayer_xess_xmx.so: the developer tools belong in the debug archive's layer only "
                  "(<version>-debug: CI artifact xmx-layer-debug; any other version: xmx-layer)")
 files += layer
