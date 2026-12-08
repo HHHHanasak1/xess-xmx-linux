@@ -44,6 +44,8 @@
 #include "cmk.h"
 #include "compile.h"
 #include "drawprof.h"
+#include "fill.h"
+#include "fill_spv.h"
 #include "fsr.h"
 #include "gens.h"
 #include "heaplog.h"
@@ -120,6 +122,10 @@ static struct xmap trbufs, trimgs;
  * pipeline layout, and pipeline library, created with allocation callbacks -> its device */
 static struct xmap fsr_pipes, fsr_mods, fsr_codes, fsr_layouts, fsr_libs, fsr_cb_layouts, fsr_cb_libs;
 static mtx_t fsr_mtx;   /* the kept SPIR-V and the references of what is held */
+/* XMX_LAYER_FILL=cs (fill.h): buffer that a fill can be replaced for -> struct xfill_buf; query pool of pipeline
+ * statistics that count compute shader invocations -> its device (fill_statpools: how many there are) */
+static struct xmap fill_bufs, fill_qpools;
+static atomic_uint fill_statpools;
 static once_flag maps_once = ONCE_FLAG_INIT;
 static void
 maps_init(void)
@@ -130,6 +136,7 @@ maps_init(void)
    xmap_init(&trbufs); xmap_init(&trimgs);
    xmap_init(&fsr_pipes); xmap_init(&fsr_mods); xmap_init(&fsr_codes); xmap_init(&fsr_layouts);
    xmap_init(&fsr_libs); xmap_init(&fsr_cb_layouts); xmap_init(&fsr_cb_libs);
+   xmap_init(&fill_bufs); xmap_init(&fill_qpools);
    mtx_init(&fsr_mtx, mtx_plain);
 }
 
@@ -207,6 +214,18 @@ struct xinstance {
    X(CreateGraphicsPipelines, "") X(CmdBeginRendering, "vkCmdBeginRenderingKHR") \
    X(CmdEndRendering, "vkCmdEndRenderingKHR") X(CmdEndRendering2KHR, "vkCmdEndRendering2EXT") \
    X(CmdExecuteCommands, "")
+/* XMX_LAYER_FILL=cs (fill.h; in every build of the layer, off by default): the fills, the buffers, the command pools
+ * (for their queue families), and what decides whether a dispatch may stand in for a fill: conditional rendering and
+ * the pipeline statistics queries. FILL_FNS: members of the tools' tables above; FILL_MORE: the others (X(function,
+ * alias, struct member)); both fetched and hooked under either name while that variable says cs (fill_hook).
+ * vkCreateQueryPool and vkDestroyQueryPool (DEVICE_FNS) are hooked then too. */
+#define FILL_FNS(X) \
+   X(CreateCommandPool, "") X(CreateBuffer, "") X(DestroyBuffer, "") X(CmdFillBuffer, "") \
+   X(CmdBeginConditionalRenderingEXT, "") X(CmdEndConditionalRenderingEXT, "") X(CmdBeginQuery, "") \
+   X(CmdEndQuery, "")
+#define FILL_MORE(X) \
+   X(CmdPushConstants2, "vkCmdPushConstants2KHR") X(CmdBeginConditionalRendering2EXT, "") \
+   X(CmdBeginQueryIndexedEXT, "") X(CmdEndQueryIndexedEXT, "")
 
 /* vkwrap (the vulkan-1.dll of a Vulkan game with XeSS) hands XeSS' vkCmdPushXeSSDescriptorsINTEL over as
  * vkCmdPushDescriptorSetKHR with no layout and this set number: the descriptors of the next dispatches, for the layer */
@@ -275,6 +294,25 @@ struct xdevice {
     * (fragmentShadingRateStrictMultiplyCombiner) */
    bool fsr, fsr_strict;
    PFN_vkCmdSetFragmentShadingRateKHR CmdSetFragmentShadingRateKHR;
+   /* XMX_LAYER_FILL=cs (fill.h) and a device it applies to: the layer's fill pipeline and its layout (16 bytes of
+    * compute push constants, no descriptor set), the smallest fill that is replaced, the most groups one dispatch
+    * may have, and bit f: queue family f has graphics and compute */
+   bool fill;
+   VkPipeline fill_pipe;
+   VkPipelineLayout fill_layout;
+   uint64_t fill_min;
+   uint32_t fill_max_groups;
+   uint32_t fill_families;
+#define X(n, a) PFN_vk##n n;
+   FILL_MORE(X)
+#undef X
+};
+
+/* XMX_LAYER_FILL=cs: a buffer created with the device address usage, not sparse */
+struct xfill_buf {
+   struct xdevice *dev;            /* first: x_DestroyDevice purges by it */
+   VkDeviceSize size;
+   _Atomic(VkDeviceAddress) va;    /* vkGetBufferDeviceAddress, asked at the buffer's first replaced fill (0: not yet) */
 };
 
 /* XMX_LAYER_DRAWPROF_CMDS_TRACE: a buffer's and an image's creation parameters */
@@ -414,6 +452,15 @@ struct xcmd {
    struct xfsr_pipe *fsr_e;
    unsigned fsr_gone;
    uint32_t fsr_n[XFSR_C_N];
+   /* XMX_LAYER_FILL=cs: what a replaced fill has to put back, and what forbids replacing one. cs_app: the compute
+    * pipeline the application bound last in this recording (the driver's, until the layer binds its fill pipeline);
+    * pc_low: the application pushed compute push constants in the bytes the fill pipeline's own take (0 to 15; pc
+    * above has them); fill_cond: conditional rendering is active; fill_statq: active pipeline statistics queries
+    * that count compute shader invocations */
+   VkPipeline cs_app;
+   bool pc_low;
+   bool fill_cond;
+   uint32_t fill_statq;
 };
 
 /* The device of a handle. Called by every hooked command, so the last device found is kept: a game has one. */
@@ -2850,14 +2897,15 @@ cmd_release_pools(struct xcmd *c)
    c->pools_full = 0;
 }
 
-/* XMX_LAYER_DRAWPROF only (the hook is not handed out otherwise): the queue family of the pool's command buffers */
+/* XMX_LAYER_DRAWPROF and XMX_LAYER_FILL=cs only (the hook is not handed out otherwise): the queue family of the
+ * pool's command buffers */
 static VKAPI_ATTR VkResult VKAPI_CALL
 x_CreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo *ci, const VkAllocationCallbacks *alloc,
                     VkCommandPool *out)
 {
    struct xdevice *d = dev_of(device);
    VkResult r = d->CreateCommandPool(device, ci, alloc, out);
-   if (r == VK_SUCCESS && d->dp)
+   if (r == VK_SUCCESS && (d->dp || d->fill))
       xmap_put(&poolfam, HKEY(*out), (void *)(uintptr_t)(ci->queueFamilyIndex + 1));
    return r;
 }
@@ -2886,7 +2934,7 @@ x_AllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo *ai,
       cp->cmds = c;
       c->dev = d;
       c->primary = ai->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-      if (d->dp)
+      if (d->dp || d->fill)
          c->family1 = (uint32_t)(uintptr_t)xmap_get(&poolfam, HKEY(ai->commandPool));
       xmap_put(&cmdbufs, (uint64_t)(uintptr_t)out[i], c);
    }
@@ -2933,6 +2981,11 @@ cmd_reset(struct xcmd *c)
    c->in_run = false;
    c->bound = NULL;
    c->vk_pushed = false;
+   /* XMX_LAYER_FILL=cs: no compute pipeline bound, no compute push constants pushed, nothing active */
+   c->cs_app = VK_NULL_HANDLE;
+   c->pc_low = false;
+   c->fill_cond = false;
+   c->fill_statq = 0;
    memset(c->sets, 0, sizeof(c->sets));
    for (unsigned i = 0; i < c->npools; i++)
       c->dev->ResetDescriptorPool(c->dev->handle, c->pools[i], 0);
@@ -3019,7 +3072,7 @@ x_DestroyCommandPool(VkDevice device, VkCommandPool pool, const VkAllocationCall
    struct xcmdpool *cp = pool ? xmap_take(&cmdpools, HKEY(pool)) : NULL;
    if (cp)
       cmdpool_free(cp);
-   if (pool && d->dp)
+   if (pool && (d->dp || d->fill))
       xmap_take(&poolfam, HKEY(pool));
    d->DestroyCommandPool(device, pool, alloc);
 }
@@ -3052,6 +3105,7 @@ x_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p)
       c->bound = atomic_load_explicit(&replaced_count, memory_order_relaxed) ? kernel_of(p) : NULL;
       if (!c->bound)
          prof_run_end(c);
+      c->cs_app = p;   /* XMX_LAYER_FILL=cs: bound again after a replaced fill (fill_emit) */
    }
    if (d->heaplog)
       xhl_bind(cb, p);
@@ -3084,9 +3138,28 @@ x_CmdPushConstants(VkCommandBuffer cb, VkPipelineLayout layout, VkShaderStageFla
    }
    struct xcmd *c = cmd_of(cb);
    struct xdevice *d = c ? c->dev : dev_of(cb);
-   if (c && (stages & VK_SHADER_STAGE_COMPUTE_BIT) && off < sizeof(c->pc))
+   if (c && (stages & VK_SHADER_STAGE_COMPUTE_BIT) && off < sizeof(c->pc)) {
       memcpy(c->pc + off, data, size <= sizeof(c->pc) - off ? size : sizeof(c->pc) - off);
+      if (off < XFILL_PUSH_BYTES)
+         c->pc_low = true;   /* XMX_LAYER_FILL=cs: pushed again after a replaced fill (fill_emit) */
+   }
    d->CmdPushConstants(cb, layout, stages, off, size, data);
+}
+
+/* XMX_LAYER_FILL=cs only (the hook is not handed out otherwise): the same through vkCmdPushConstants2, so that the
+ * compute push constants the layer keeps are the application's whichever command pushed them */
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdPushConstants2(VkCommandBuffer cb, const VkPushConstantsInfo *pi)
+{
+   struct xcmd *c = cmd_of(cb);
+   struct xdevice *d = c ? c->dev : dev_of(cb);
+   if (c && (pi->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) && pi->offset < sizeof(c->pc)) {
+      memcpy(c->pc + pi->offset, pi->pValues,
+             pi->size <= sizeof(c->pc) - pi->offset ? pi->size : sizeof(c->pc) - pi->offset);
+      if (pi->offset < XFILL_PUSH_BYTES)
+         c->pc_low = true;
+   }
+   d->CmdPushConstants2(cb, pi);
 }
 
 /* XeSS' descriptor push in a Vulkan game (vkwrap, XMX_VK_PUSH_SET): kept for the next dispatches, never passed on.
@@ -3514,8 +3587,9 @@ dpt_line(struct xcmd *c, bool dt, unsigned type, const struct dpt_s *s)
    c->dtr[c->dtrn++] = (struct dpt_pair){ c->dnq - 1, i };
 }
 
+/* (cs: XMX_LAYER_FILL=cs records this fill as a compute dispatch; the line then ends in " by=cs") */
 static void
-dpt_fill(struct xcmd *c, bool dt, VkBuffer b, VkDeviceSize off, VkDeviceSize size, uint32_t v)
+dpt_fill(struct xcmd *c, bool dt, VkBuffer b, VkDeviceSize off, VkDeviceSize size, uint32_t v, bool cs)
 {
    if (!xdp_trace_take(XDP_C_FILL_BUFFER))
       return;
@@ -3525,6 +3599,8 @@ dpt_fill(struct xcmd *c, bool dt, VkBuffer b, VkDeviceSize off, VkDeviceSize siz
       dpt_add(&s, " off=%llu size=whole data=0x%08x", (unsigned long long)off, v);
    else
       dpt_add(&s, " off=%llu size=%llu data=0x%08x", (unsigned long long)off, (unsigned long long)size, v);
+   if (cs)
+      dpt_add(&s, " by=cs");
    dpt_line(c, dt, XDP_C_FILL_BUFFER, &s);
 }
 
@@ -3624,13 +3700,180 @@ dpt_buffer_image(struct xcmd *c, bool dt, unsigned type, bool to_image, VkBuffer
    dpt_line(c, dt, type, &s);
 }
 
-/* ---- XMX_LAYER_DRAWPROF_CMDS_TRACE and XMX_LAYER_MEMSTATS (the hooks are not handed out otherwise): the buffers and
- * images, their creation parameters for the trace lines, their memory requirements for the summaries ---- */
+/* ---- XMX_LAYER_FILL=cs (fill.h): large vkCmdFillBuffer calls as a dispatch of the layer's fill pipeline ---- */
+
+/* A buffer was created. Its fills can be replaced if it has a device address the shader can store through: created
+ * with that usage, and not sparse (a protected buffer cannot come: the mode is off where protected memory is on). */
+static void
+fill_buffer(struct xdevice *d, VkBuffer b, const VkBufferCreateInfo *ci)
+{
+   free(xmap_take(&fill_bufs, HKEY(b)));   /* a stale entry of a reused handle */
+   VkBufferUsageFlags2 usage = ci->usage;
+   for (const VkBaseInStructure *s = ci->pNext; s; s = s->pNext)
+      if (s->sType == VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO)
+         usage = ((const VkBufferUsageFlags2CreateInfo *)(const void *)s)->usage;
+   if (!(usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ||
+       (ci->flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+                     VK_BUFFER_CREATE_SPARSE_ALIASED_BIT | VK_BUFFER_CREATE_PROTECTED_BIT)))
+      return;
+   struct xfill_buf *e = malloc(sizeof(*e));
+   if (!e)
+      return;   /* its fills stay the driver's */
+   e->dev = d;
+   e->size = ci->size;
+   atomic_init(&e->va, 0);
+   xmap_put(&fill_bufs, HKEY(b), e);
+}
+
+/* What becomes of a fill: XFILL_OK, with *pl and the address of its first byte, if the layer records it as a
+ * dispatch; else the reason it stays the driver's. The command buffer's part of the rules:
+ *  - primary command buffers only: a secondary one inherits state the layer does not see;
+ *  - a queue family with graphics and compute (the render engine): on a family without compute a dispatch is not
+ *    allowed, and on a compute-only one the driver's fill is a compute shader already;
+ *  - not while conditional rendering is active: it discards dispatches whose predicate fails, but never a fill;
+ *  - not while a pipeline statistics query counts compute shader invocations: the dispatch would be counted. */
+static enum xfill_reason
+fill_decide(struct xdevice *d, struct xcmd *c, VkBuffer b, VkDeviceSize off, VkDeviceSize size, struct xfill_plan *pl,
+            VkDeviceAddress *addr, VkDeviceSize *bytes)
+{
+   /* (*bytes, for the counters: the bytes of the fill; of one with VK_WHOLE_SIZE only if the buffer is known) */
+   *bytes = size == VK_WHOLE_SIZE ? 0 : size;
+   if (size != VK_WHOLE_SIZE && size < d->fill_min)
+      return XFILL_R_SMALL;
+   struct xfill_buf *e = xmap_get(&fill_bufs, HKEY(b));
+   if (!e)
+      return XFILL_R_BUFFER;
+   if (size == VK_WHOLE_SIZE && off < e->size)
+      *bytes = (e->size - off) & ~(VkDeviceSize)3;
+   const enum xfill_reason r = xfill_plan(e->size, off, size, d->fill_min, d->fill_max_groups, pl);
+   if (r != XFILL_OK)
+      return r;
+   if (!c->primary)
+      return XFILL_R_SECONDARY;
+   if (!c->family1 || c->family1 > 32 || !(d->fill_families >> (c->family1 - 1) & 1))
+      return XFILL_R_FAMILY;
+   if (c->fill_cond)
+      return XFILL_R_CONDITIONAL;
+   if (c->fill_statq)
+      return XFILL_R_STATISTICS;
+   /* the address: the same for the buffer's whole life (it is not sparse), asked once */
+   VkDeviceAddress va = atomic_load_explicit(&e->va, memory_order_relaxed);
+   if (!va) {
+      const VkBufferDeviceAddressInfo ai = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, b };
+      va = d->GetBufferDeviceAddress(d->handle, &ai);
+      atomic_store_explicit(&e->va, va, memory_order_relaxed);
+   }
+   if (!va || ((va + off) & 3))
+      return XFILL_R_ADDRESS;
+   *addr = va + off;
+   return XFILL_OK;
+}
+
+/* the same, counted: true if the fill is to be recorded as a dispatch */
+static bool
+fill_check(struct xdevice *d, struct xcmd *c, VkBuffer b, VkDeviceSize off, VkDeviceSize size, struct xfill_plan *pl,
+           VkDeviceAddress *addr)
+{
+   VkDeviceSize bytes;
+   const enum xfill_reason why = fill_decide(d, c, b, off, size, pl, addr, &bytes);
+   atomic_fetch_add_explicit(&xfill_stats.seen, 1, memory_order_relaxed);
+   atomic_fetch_add_explicit(&xfill_stats.seen_bytes, bytes, memory_order_relaxed);
+   if (why != XFILL_OK) {
+      atomic_fetch_add_explicit(&xfill_stats.left[why], 1, memory_order_relaxed);
+      return false;
+   }
+   atomic_fetch_add_explicit(&xfill_stats.replaced, 1, memory_order_relaxed);
+   atomic_fetch_add_explicit(&xfill_stats.replaced_bytes, bytes, memory_order_relaxed);
+   return true;
+}
+
+/* The fill as a dispatch, all of it straight to the driver (none of these calls is the application's: the profiling
+ * tools do not count them, and what the layer knows of the application's state stays true).
+ *
+ * Barriers. For the application a transfer command wrote the range, and its own barriers say so; the driver has to
+ * hear what really happens, a compute shader writing through the data port:
+ *  - before: every earlier command is complete and its writes are out of the write caches before the dispatch
+ *    starts. The application's barrier in front of a fill cannot do that: its destination is a transfer stage, for
+ *    which ANV waits where its own fill (a draw) would be held back - vkd3d-proton's CLEAR stage stalls at the pixel
+ *    shader dispatch, not the command streamer (Mesa 26.3 genX_cmd_buffer.c, resource_barrier_wait_stage), and does
+ *    not hold a compute dispatch back. A destination in the compute stage does (wait stage "top").
+ *  - after: the dispatch is complete and its data port writes are flushed before any later command. The
+ *    application's next barrier names a transfer write as the source; ANV flushes the data port for that too
+ *    (anv_pipe_flush_bits_for_access_flags), but only this barrier makes it independent of the driver's version and
+ *    covers a fill that no barrier of the application follows. A barrier from a shader write to every command is
+ *    also what makes ANV remember a buffer write that a later copy of query results has to wait for
+ *    (cmd_buffer_accumulate_barrier_bits, queries.buffer_write_bits), as its own fill does for its render target
+ *    write (anv_add_buffer_write_pending_bits).
+ * Both are pending in ANV until the next draw, dispatch or transfer and merge with the application's own barrier
+ * into one RESOURCE_BARRIER (no L3 flush and no stall asked for: the cheap path on Xe2 and later).
+ *
+ * State. The fill pipeline's layout has no descriptor set, so binding it leaves the application's descriptor sets
+ * bound (ANV keeps them per bind point and builds the binding table again when the application's pipeline comes
+ * back: anv_cmd_buffer.c, bind_compute_shader). Its 16 bytes of push constants go to the compute stage only, which
+ * ANV keeps apart from the graphics stages' (anv_CmdPushConstants2). Afterwards the application's compute pipeline
+ * is bound again and its bytes 0 to 15 are pushed again, to the compute stage, as ANV's own internal compute
+ * commands put the state back (anv_cmd_buffer_restore_state). */
+static void
+fill_emit(struct xdevice *d, struct xcmd *c, VkCommandBuffer cb, const struct xfill_plan *pl, VkDeviceAddress addr,
+          uint32_t value)
+{
+   const VkMemoryBarrier before = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+                                    VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_ACCESS_SHADER_WRITE_BIT };
+   d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &before,
+                         0, NULL, 0, NULL);
+   d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d->fill_pipe);
+   const struct xfill_push pc = { addr, pl->words, value };
+   d->CmdPushConstants(cb, d->fill_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, XFILL_PUSH_BYTES, &pc);
+   d->CmdDispatch(cb, pl->groups, 1, 1);
+   const VkMemoryBarrier after = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, 0 };
+   d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after,
+                         0, NULL, 0, NULL);
+   if (c->cs_app != VK_NULL_HANDLE)
+      d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->cs_app);
+   if (c->pc_low)
+      d->CmdPushConstants(cb, d->fill_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, XFILL_PUSH_BYTES, c->pc);
+}
+
+/* a pipeline statistics query that counts compute shader invocations begins (+1) or ends (-1) */
+static inline void
+fill_query(struct xcmd *c, VkQueryPool qp, int delta)
+{
+   if (!c || !atomic_load_explicit(&fill_statpools, memory_order_relaxed) || !xmap_get(&fill_qpools, HKEY(qp)))
+      return;
+   if (delta > 0)
+      c->fill_statq++;
+   else if (c->fill_statq)
+      c->fill_statq--;
+}
+
+/* the counters into the log: every 10 s while they change (at a present), and when a device is destroyed */
+static void
+fill_log_stats(bool now)
+{
+   static atomic_uint_fast64_t next, last;
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+   const uint64_t t = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+   uint_fast64_t due = atomic_load_explicit(&next, memory_order_relaxed);
+   if (!now && (t < due || !atomic_compare_exchange_strong(&next, &due, t + 10000000000ull)))
+      return;
+   char line[900];
+   const uint64_t sum = xfill_stats_line(line, sizeof(line));
+   if (atomic_exchange(&last, sum) != sum || now)
+      xlog("%s", line);
+}
+
+/* ---- XMX_LAYER_DRAWPROF_CMDS_TRACE, XMX_LAYER_MEMSTATS and XMX_LAYER_FILL=cs (the hooks are not handed out
+ * otherwise): the buffers and images, their creation parameters for the trace lines, their memory requirements for
+ * the summaries, and the buffers a fill can be replaced for ---- */
 static VKAPI_ATTR VkResult VKAPI_CALL
 x_CreateBuffer(VkDevice device, const VkBufferCreateInfo *ci, const VkAllocationCallbacks *alloc, VkBuffer *out)
 {
    struct xdevice *d = dev_of(device);
    const VkResult r = d->CreateBuffer(device, ci, alloc, out);
+   if (r == VK_SUCCESS && d->fill)
+      fill_buffer(d, *out, ci);
    struct xtrbuf *e = r == VK_SUCCESS && d->dpt ? malloc(sizeof(*e)) : NULL;
    if (e) {
       e->dev = d;
@@ -3661,6 +3904,8 @@ x_DestroyBuffer(VkDevice device, VkBuffer b, const VkAllocationCallbacks *alloc)
       free(xmap_take(&trbufs, HKEY(b)));
    if (b && d->ms)
       xms_buffer_gone(b);
+   if (b && d->fill)
+      free(xmap_take(&fill_bufs, HKEY(b)));
    d->DestroyBuffer(device, b, alloc);
 }
 
@@ -3834,9 +4079,26 @@ DPC_FN(CmdResolveImage, RESOLVE_IMAGE,
         const VkImageResolve *r),
        (cb, s, sl, t, tl, nr, r))
 DPC_FN(CmdResolveImage2, RESOLVE_IMAGE2, (VkCommandBuffer cb, const VkResolveImageInfo2 *i), (cb, i))
-DPC_FN_T(CmdFillBuffer, FILL_BUFFER,
-         (VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkDeviceSize size, uint32_t v), (cb, b, off, size, v),
-         dpt_fill(c, dt, b, off, size, v))
+/* XMX_LAYER_FILL=cs: a fill the layer records as a dispatch (fill_check, fill_emit) is still timed and traced as the
+ * vkCmdFillBuffer it stands for: the pair is around everything the layer records for it */
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdFillBuffer(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkDeviceSize size, uint32_t v)
+{
+   struct xcmd *c = cmd_of(cb);
+   struct xdevice *d = c ? c->dev : dev_of(cb);
+   struct xfill_plan pl;
+   VkDeviceAddress addr = 0;
+   const bool cs = c && d->fill && fill_check(d, c, b, off, size, &pl, &addr);
+   const bool dt = dpc_before(c, XDP_C_FILL_BUFFER);
+   if (c && d->dpt)
+      dpt_fill(c, dt, b, off, size, v, cs);
+   if (cs)
+      fill_emit(d, c, cb, &pl, addr, v);
+   else
+      d->CmdFillBuffer(cb, b, off, size, v);
+   if (dt)
+      dp_after(c);
+}
 DPC_FN_T(CmdUpdateBuffer, UPDATE_BUFFER,
          (VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkDeviceSize size, const void *p), (cb, b, off, size, p),
          dpt_update(c, dt, b, off, size))
@@ -3846,9 +4108,65 @@ DPC_FN(CmdCopyQueryPoolResults, COPY_QUERY_POOL_RESULTS,
        (cb, qp, first, nq, b, off, stride, f))
 DPC_FN(CmdResetQueryPool, RESET_QUERY_POOL, (VkCommandBuffer cb, VkQueryPool qp, uint32_t first, uint32_t nq),
        (cb, qp, first, nq))
-DPC_FN(CmdBeginQuery, BEGIN_QUERY, (VkCommandBuffer cb, VkQueryPool qp, uint32_t q, VkQueryControlFlags f),
-       (cb, qp, q, f))
-DPC_FN(CmdEndQuery, END_QUERY, (VkCommandBuffer cb, VkQueryPool qp, uint32_t q), (cb, qp, q))
+/* (XMX_LAYER_FILL=cs: the pipeline statistics queries that count compute shader invocations, fill_query) */
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdBeginQuery(VkCommandBuffer cb, VkQueryPool qp, uint32_t q, VkQueryControlFlags f)
+{
+   DP_CMD_T(BEGIN_QUERY, CmdBeginQuery(cb, qp, q, f), (void)0)
+   fill_query(c, qp, 1);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdEndQuery(VkCommandBuffer cb, VkQueryPool qp, uint32_t q)
+{
+   DP_CMD_T(END_QUERY, CmdEndQuery(cb, qp, q), (void)0)
+   fill_query(c, qp, -1);
+}
+
+/* XMX_LAYER_FILL=cs only (the hooks are not handed out otherwise): the same queries begun and ended with an index, and
+ * the pools they come from */
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdBeginQueryIndexedEXT(VkCommandBuffer cb, VkQueryPool qp, uint32_t q, VkQueryControlFlags f, uint32_t index)
+{
+   struct xcmd *c = cmd_of(cb);
+   (c ? c->dev : dev_of(cb))->CmdBeginQueryIndexedEXT(cb, qp, q, f, index);
+   fill_query(c, qp, 1);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdEndQueryIndexedEXT(VkCommandBuffer cb, VkQueryPool qp, uint32_t q, uint32_t index)
+{
+   struct xcmd *c = cmd_of(cb);
+   (c ? c->dev : dev_of(cb))->CmdEndQueryIndexedEXT(cb, qp, q, index);
+   fill_query(c, qp, -1);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+x_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *ci, const VkAllocationCallbacks *alloc,
+                  VkQueryPool *out)
+{
+   struct xdevice *d = dev_of(device);
+   const VkResult r = d->CreateQueryPool(device, ci, alloc, out);
+   if (r == VK_SUCCESS && d->fill) {
+      if (xmap_take(&fill_qpools, HKEY(*out)))   /* a stale entry of a reused handle */
+         atomic_fetch_sub(&fill_statpools, 1);
+      if (ci->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS &&
+          (ci->pipelineStatistics & VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT)) {
+         xmap_put(&fill_qpools, HKEY(*out), d);
+         atomic_fetch_add(&fill_statpools, 1);
+      }
+   }
+   return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_DestroyQueryPool(VkDevice device, VkQueryPool qp, const VkAllocationCallbacks *alloc)
+{
+   struct xdevice *d = dev_of(device);
+   if (qp && d->fill && xmap_take(&fill_qpools, HKEY(qp)))
+      atomic_fetch_sub(&fill_statpools, 1);
+   d->DestroyQueryPool(device, qp, alloc);
+}
 DPC_FN(CmdWriteTimestamp, WRITE_TIMESTAMP,
        (VkCommandBuffer cb, VkPipelineStageFlagBits st, VkQueryPool qp, uint32_t q), (cb, st, qp, q))
 DPC_FN(CmdWriteTimestamp2, WRITE_TIMESTAMP2,
@@ -3873,9 +4191,32 @@ x_CmdExecuteCommands(VkCommandBuffer cb, uint32_t ns, const VkCommandBuffer *s)
    if (c && d->fsr)
       xfsr_on_execute(&c->fsr);
 }
-DPC_FN(CmdBeginConditionalRenderingEXT, BEGIN_CONDITIONAL_RENDERING,
-       (VkCommandBuffer cb, const VkConditionalRenderingBeginInfoEXT *i), (cb, i))
-DPC_FN(CmdEndConditionalRenderingEXT, END_CONDITIONAL_RENDERING, (VkCommandBuffer cb), (cb))
+/* (XMX_LAYER_FILL=cs: while conditional rendering is active no fill is replaced, fill_decide) */
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdBeginConditionalRenderingEXT(VkCommandBuffer cb, const VkConditionalRenderingBeginInfoEXT *i)
+{
+   DP_CMD_T(BEGIN_CONDITIONAL_RENDERING, CmdBeginConditionalRenderingEXT(cb, i), (void)0)
+   if (c)
+      c->fill_cond = true;
+}
+
+/* XMX_LAYER_FILL=cs only (the hook is not handed out otherwise): the same begun with a device address */
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdBeginConditionalRendering2EXT(VkCommandBuffer cb, const VkConditionalRenderingBeginInfo2EXT *i)
+{
+   struct xcmd *c = cmd_of(cb);
+   (c ? c->dev : dev_of(cb))->CmdBeginConditionalRendering2EXT(cb, i);
+   if (c)
+      c->fill_cond = true;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+x_CmdEndConditionalRenderingEXT(VkCommandBuffer cb)
+{
+   DP_CMD_T(END_CONDITIONAL_RENDERING, CmdEndConditionalRenderingEXT(cb), (void)0)
+   if (c)
+      c->fill_cond = false;
+}
 DPC_FN(CmdBuildAccelerationStructuresKHR, BUILD_ACCELERATION_STRUCTURES,
        (VkCommandBuffer cb, uint32_t ni, const VkAccelerationStructureBuildGeometryInfoKHR *i,
         const VkAccelerationStructureBuildRangeInfoKHR *const *r),
@@ -4086,6 +4427,8 @@ x_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pi)
       xms_tick();
    if (d->fsr)
       fsr_log_stats(false);
+   if (d->fill)
+      fill_log_stats(false);
    if (d->pace)
       return xpace_present(d->pace, queue, pi);
    return d->QueuePresentKHR(queue, pi);
@@ -4112,6 +4455,9 @@ pool_collect(void *v, void *u)
  * variants (collected under the map's lock, released outside it), the kept code of its modules, layouts and
  * libraries whose destruction was waiting, and the notes of those made with allocation callbacks */
 struct fsr_purge { struct xdevice *dev; void **v; unsigned n, cap; };
+/* XMX_LAYER_FILL=cs: the device's query pools of fill_qpools (their value is the device) */
+static int fill_pool_of_dev(void *v, void *u) { return v == u; }
+static void fill_pool_gone(void *v, void *u) { (void)v; (void)u; atomic_fetch_sub(&fill_statpools, 1); }
 static int fsr_of_dev(void *v, void *u) { return *(struct xdevice **)v == ((struct fsr_purge *)u)->dev; }
 static int fsr_is_dev(void *v, void *u) { return v == (void *)((struct fsr_purge *)u)->dev; }
 static void fsr_nothing(void *v, void *u) { (void)v; (void)u; }
@@ -4199,6 +4545,14 @@ x_DestroyDevice(VkDevice device, const VkAllocationCallbacks *alloc)
    }
    if (d->fsr)
       fsr_device_gone(d);   /* after the command buffers: their counts are in the last line of the log */
+   if (d->fill) {
+      /* XMX_LAYER_FILL=cs: the last counts, the device's buffers and query pools, the fill pipeline */
+      fill_log_stats(true);
+      xmap_take_if(&fill_bufs, of_dev, free_entry, d);
+      xmap_take_if(&fill_qpools, fill_pool_of_dev, fill_pool_gone, d);
+      d->DestroyPipeline(device, d->fill_pipe, NULL);
+      d->DestroyPipelineLayout(device, d->fill_layout, NULL);
+   }
    xhl_destroy(d->heaplog);
    d->heaplog = NULL;
    free(d->heap_data);
@@ -4269,6 +4623,120 @@ tools_hint(void)
          return;
       }
    }
+}
+
+/* XMX_LAYER_FILL when a device is created: whether the mode applies to it, its functions and the fill pipeline */
+static void
+fill_setup(struct xdevice *d, struct xinstance *in, VkPhysicalDevice phys, const VkDeviceCreateInfo *ci,
+           const VkPhysicalDeviceLimits *limits)
+{
+   if (!xfill_cs()) {
+      if (xfill_env_bad())
+         xlog("fill: XMX_LAYER_FILL=%s is not cs: vkCmdFillBuffer stays the driver's", xfill_env_bad());
+      else
+         xlog("fill: XMX_LAYER_FILL unset (the default): vkCmdFillBuffer stays the driver's; cs: fills of at least "
+              "XMX_LAYER_FILL_MIN bytes (default %u) are recorded as a compute dispatch", XFILL_MIN_DEFAULT);
+      return;
+   }
+#define X(n, a)                                      \
+   d->n = (PFN_vk##n)d->gdpa(d->handle, "vk" #n);    \
+   if (!d->n && *a)                                  \
+      d->n = (PFN_vk##n)d->gdpa(d->handle, a);
+   FILL_FNS(X)
+   FILL_MORE(X)
+#undef X
+   d->CmdPipelineBarrier = (PFN_vkCmdPipelineBarrier)d->gdpa(d->handle, "vkCmdPipelineBarrier");
+   if (!d->GetBufferDeviceAddress)
+      d->GetBufferDeviceAddress = (PFN_vkGetBufferDeviceAddress)d->gdpa(d->handle, "vkGetBufferDeviceAddressKHR");
+   /* what the application enabled: the shader needs buffer device addresses; protected memory would need rules of
+    * its own */
+   bool bda = false, prot = false;
+   for (const VkBaseInStructure *s = ci->pNext; s; s = s->pNext) {
+      if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+         bda |= ((const VkPhysicalDeviceVulkan12Features *)(const void *)s)->bufferDeviceAddress;
+      else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES)
+         bda |= ((const VkPhysicalDeviceBufferDeviceAddressFeatures *)(const void *)s)->bufferDeviceAddress;
+      else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)
+         prot |= ((const VkPhysicalDeviceVulkan11Features *)(const void *)s)->protectedMemory;
+      else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES)
+         prot |= ((const VkPhysicalDeviceProtectedMemoryFeatures *)(const void *)s)->protectedMemory;
+   }
+   VkPhysicalDeviceDriverProperties drv = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+   VkPhysicalDeviceProperties2 q = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv };
+   in->GetPhysicalDeviceProperties2(phys, &q);
+   uint32_t nf = 0;
+   in->GetPhysicalDeviceQueueFamilyProperties(phys, &nf, NULL);
+   VkQueueFamilyProperties qf[32];
+   nf = nf > 32 ? 32 : nf;
+   in->GetPhysicalDeviceQueueFamilyProperties(phys, &nf, qf);
+   for (uint32_t i = 0; i < nf; i++)
+      if ((qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT))
+         d->fill_families |= 1u << i;
+   /* The barriers and the state the layer puts back are what ANV needs, read in Mesa 26.1, 26.3 and main; the 3D
+    * and compute pipelines share the engine without a switch from Xe2 on, the GPUs the gain was measured on.
+    * XMX_LAYER_FILL_ANY_DRIVER=1 (the layer's own test on a software driver) skips these three. */
+   const bool any = xfill_any_driver();
+   const char *why = NULL;
+   VkResult res = VK_SUCCESS;
+   if (!any && drv.driverID != VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA)
+      why = "not Mesa's Intel driver";
+   else if (!any && !anv_layout_for(drv.driverInfo))
+      why = "a driver version the layer does not know";
+   else if (!any && !d->gen)
+      why = "not an Xe2 or Xe3 GPU";
+   else if (!bda)
+      why = "the application does not enable bufferDeviceAddress";
+   else if (prot)
+      why = "protected memory is enabled";
+   else if (has_ext(ci, "VK_EXT_descriptor_heap"))
+      why = "VK_EXT_descriptor_heap is enabled (its push data takes the place of the compute push constants)";
+   else if (has_ext(ci, "VK_EXT_descriptor_buffer"))
+      why = "VK_EXT_descriptor_buffer is enabled (the layer's pipeline would be one of the other descriptor model)";
+   else if (has_ext(ci, "VK_EXT_shader_object"))
+      why = "VK_EXT_shader_object is enabled (compute shaders bound without a pipeline)";
+   else if (!d->CreateCommandPool || !d->CreateBuffer || !d->DestroyBuffer || !d->CmdFillBuffer ||
+            !d->CmdPipelineBarrier || !d->GetBufferDeviceAddress)
+      why = "the driver lacks a function";
+   else if (!d->fill_families)
+      why = "no queue family with graphics and compute";
+   if (!why) {
+      const VkShaderModuleCreateInfo mi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof(xmx_fill_spv),
+                                            xmx_fill_spv };
+      const VkPushConstantRange range = { VK_SHADER_STAGE_COMPUTE_BIT, 0, XFILL_PUSH_BYTES };
+      const VkPipelineLayoutCreateInfo li = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 0, NULL, 1,
+                                              &range };
+      VkShaderModule m = VK_NULL_HANDLE;
+      res = d->CreateShaderModule(d->handle, &mi, NULL, &m);
+      if (res == VK_SUCCESS)
+         res = d->CreatePipelineLayout(d->handle, &li, NULL, &d->fill_layout);
+      if (res == VK_SUCCESS) {
+         const VkComputePipelineCreateInfo pi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+                                                  { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
+                                                    VK_SHADER_STAGE_COMPUTE_BIT, m, "main", NULL },
+                                                  d->fill_layout, VK_NULL_HANDLE, -1 };
+         res = d->CreateComputePipelines(d->handle, VK_NULL_HANDLE, 1, &pi, NULL, &d->fill_pipe);
+      }
+      if (m != VK_NULL_HANDLE)
+         d->DestroyShaderModule(d->handle, m, NULL);
+      if (res != VK_SUCCESS) {
+         why = "the fill pipeline cannot be created";
+         if (d->fill_layout != VK_NULL_HANDLE)
+            d->DestroyPipelineLayout(d->handle, d->fill_layout, NULL);
+         d->fill_layout = VK_NULL_HANDLE;
+         d->fill_pipe = VK_NULL_HANDLE;
+      }
+   }
+   if (why) {
+      xlog("fill: XMX_LAYER_FILL=cs does nothing on this device: %s (%s, result %d)", why, drv.driverInfo, res);
+      return;
+   }
+   d->fill_min = xfill_min();
+   d->fill_max_groups = limits->maxComputeWorkGroupCount[0];
+   d->fill = true;
+   xlog("fill: XMX_LAYER_FILL=cs: vkCmdFillBuffer of at least %llu bytes into a buffer with a device address is "
+        "recorded as a compute dispatch of %u bytes per invocation, at most %u groups (%s%s, queue families 0x%x)",
+        (unsigned long long)d->fill_min, XFILL_CHUNK_WORDS * 4, d->fill_max_groups, drv.driverInfo,
+        any ? ", XMX_LAYER_FILL_ANY_DRIVER" : "", d->fill_families);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -4489,6 +4957,8 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
       xlog("fsr: XMX_LAYER_FSR=app (the default): pipelines stay as the application makes them; fixed: a fixed 1x1 "
            "rate for those with the dynamic fragment shading rate");
    }
+   /* XMX_LAYER_FILL (fill.h): large buffer fills as dispatches of a pipeline of the layer's, created here */
+   fill_setup(d, in, phys, ci_in, &p2.properties.limits);
    const char *sd = getenv("ANV_CM_SPV_DIR"), *pfx = getenv("WINEPREFIX");
    if (sd && *sd)
       snprintf(d->dir, sizeof(d->dir), "%s", sd);
@@ -4667,6 +5137,23 @@ fsr_hook(const char *name)
    return NULL;
 }
 
+/* XMX_LAYER_FILL=cs: its functions, handed out as the tools' are (NULL while the variable does not say cs) */
+static PFN_vkVoidFunction
+fill_hook(const char *name)
+{
+   if (!xfill_cs())
+      return NULL;
+#define X(n, a)                                             \
+   if (!strcmp(name, "vk" #n) || (*a && !strcmp(name, a))) \
+      return (PFN_vkVoidFunction)x_##n;
+   FILL_FNS(X)
+   FILL_MORE(X)
+#undef X
+   HOOK(CreateQueryPool);
+   HOOK(DestroyQueryPool);
+   return NULL;
+}
+
 EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 xmx_GetDeviceProcAddr(VkDevice device, const char *name)
 {
@@ -4677,7 +5164,7 @@ xmx_GetDeviceProcAddr(VkDevice device, const char *name)
    if (pf)
       return pf;
    DEVICE_HOOKS;
-   if ((pf = tool_hook(name)) || (pf = fsr_hook(name))) {
+   if ((pf = tool_hook(name)) || (pf = fsr_hook(name)) || (pf = fill_hook(name))) {
       struct xdevice *d = dev_of(device);
       return d && d->gdpa(device, name) ? pf : NULL;
    }
@@ -4703,6 +5190,8 @@ xmx_GetInstanceProcAddr(VkInstance instance, const char *name)
    PFN_vkVoidFunction pf = tool_hook(name);
    if (!pf)
       pf = fsr_hook(name);
+   if (!pf)
+      pf = fill_hook(name);
    if (pf) {
       struct xinstance *in = instance ? xmap_get(&instances, DKEY(instance)) : NULL;
       return in && in->gipa(instance, name) ? pf : NULL;

@@ -1,0 +1,41 @@
+#version 450
+// The layer's fill shader (XMX_LAYER_FILL=cs, fill.h): stores one 32-bit value into the words [0, words) that start at
+// a buffer device address, in place of a vkCmdFillBuffer. The address, the word count and the value are the only
+// push constants (16 bytes, struct xfill_push); the pipeline layout has no descriptor set, so a dispatch of it leaves
+// the application's descriptor state alone.
+//
+// Invocation g stores the words [g * WORDS, g * WORDS + WORDS), WORDS = 4 * NV: NV 16-byte vectors at one address,
+// which ANV (Mesa 26.3 and main, Xe3) turns into NV store messages of 16 bytes per invocation with the address
+// computed once (store.ugm.d32x4.a64 with an immediate offset; 32 invocations per thread: 512 bytes a message). Only
+// the invocations at the end of the range take the word loop: the one whose chunk the range ends in stores the words
+// that are left, those after it store nothing. No word outside [0, words) is written and each one is written once.
+//
+// vkCmdFillBuffer only asks for an offset and a size that are multiples of 4, so the block is aligned to 4 bytes
+// (buffer_reference_align), not to the 16 of its vectors. Every byte offset stays below 2^32 and so every index below
+// 2^30 (an index counts as a signed number in a SPIR-V access chain, and a compiler may multiply it by the element
+// size in 32 bits): the layer leaves a fill of 4 GiB or more to the driver, and one that needs more groups than the
+// device allows in a dispatch (xfill_plan in fill.c).
+#extension GL_EXT_buffer_reference : require
+#ifndef NV
+#define NV 4
+#endif
+#define WORDS (4u * uint(NV))
+layout(local_size_x = 64) in;
+struct Chunk { uvec4 v[NV]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Chunks { Chunk c[]; };
+layout(push_constant) uniform Push { Words dst; uint words; uint value; } p;
+void main()
+{
+   const uint g = gl_GlobalInvocationID.x;
+   const uint n = p.words;
+   const uint v = p.value;
+   if (g * WORDS + WORDS <= n) {
+      Chunks d = Chunks(p.dst);
+      for (int k = 0; k < NV; k++)
+         d.c[g].v[k] = uvec4(v);
+   } else {
+      for (uint k = g * WORDS; k < n; k++)
+         p.dst.w[k] = v;
+   }
+}

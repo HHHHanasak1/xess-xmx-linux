@@ -1,0 +1,29 @@
+#version 450
+/* filltest: the dispatches before and after a fill that use the filled range as a storage buffer. Word i of the
+ * range is word base + i of the test's buffer, whose pattern is pattern(base + i). Without WRITE it counts the words
+ * that hold the pattern (counter 0) and those that hold the fill value (counter 1); with WRITE it writes the pattern. */
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push { uint n; uint value; uint base; } pc;
+layout(set = 0, binding = 0) buffer D { uint w[]; } data;
+layout(set = 0, binding = 1) buffer C { uint c[4]; } cnt;
+uint pattern(uint i) { return 0xa5000000u | ((i * 2654435761u) >> 8); }
+void main()
+{
+   const uint first = gl_GlobalInvocationID.x * 16u;
+   const uint last = min(first + 16u, pc.n);
+#ifdef WRITE
+   for (uint i = first; i < last; i++)
+      data.w[i] = pattern(pc.base + i);
+#else
+   uint is_pattern = 0u, is_value = 0u;
+   for (uint i = first; i < last; i++) {
+      const uint x = data.w[i];
+      is_pattern += uint(x == pattern(pc.base + i));
+      is_value += uint(x == pc.value);
+   }
+   if (is_pattern != 0u)
+      atomicAdd(cnt.c[0], is_pattern);
+   if (is_value != 0u)
+      atomicAdd(cnt.c[1], is_value);
+#endif
+}

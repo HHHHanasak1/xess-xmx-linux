@@ -1,0 +1,18 @@
+#version 450
+/* filltest: an application's compute shader with state of its own around a fill: push constants (at byte PC of the
+ * block; none without PC), a uniform buffer in set 0 and a storage buffer in set 1. A dispatch adds a number made
+ * from all three to one word of the storage buffer, so two dispatches with the same state leave twice that number. */
+layout(local_size_x = 1) in;
+#ifdef PC
+layout(push_constant) uniform Push { layout(offset = PC) uvec4 k; } pc;
+#endif
+layout(set = 0, binding = 0) uniform U { uvec4 u; } ubo;
+layout(set = 1, binding = 0) buffer O { uint o[64]; } res;
+void main()
+{
+#ifdef PC
+   res.o[pc.k.z & 63u] += ubo.u.x + pc.k.x * 3u + pc.k.y;
+#else
+   res.o[ubo.u.y & 63u] += ubo.u.x;
+#endif
+}

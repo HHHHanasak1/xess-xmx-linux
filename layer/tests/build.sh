@@ -29,6 +29,11 @@ for s in prim.vert plain.vert xfb.geom rate.frag; do
 done
 "${CC[@]}" "${INC[@]}" -o "$O/test_fsr" "$T/test_fsr.c" "$T/../src/fsr.c"
 "$O/test_fsr" "$O"
+# XMX_LAYER_FILL (src/fill.c): what a vkCmdFillBuffer becomes against the command's rules, the fill shader's index
+# arithmetic and its shape in the SPIR-V build.sh makes of src/fill.comp, the switch, the line of counters
+glslangValidator -V --target-env vulkan1.1 -S comp "$T/../src/fill.comp" -o "$O/fill.spv" >/dev/null
+"${CC[@]}" "${INC[@]}" -o "$O/test_fill" "$T/test_fill.c" "$T/../src/fill.c"
+"$O/test_fill" "$O"
 "${CC[@]}" -o "$O/test_cmk" "$T/test_cmk.c" "$T/../src/cmk.c"
 # the offline kernel set (zebins with the cmk_pack.py image of each), if present
 CMK_SET="${CMK_SET:-$HOME/decouple-exp/out/nlpi}"
