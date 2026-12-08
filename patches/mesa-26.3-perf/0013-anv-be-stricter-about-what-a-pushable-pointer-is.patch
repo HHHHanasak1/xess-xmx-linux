@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 20:50:21 +0900
+Subject: [PATCH] anv: be stricter about what a pushable pointer is
+
+anv_nir_is_pushable_pointer() only looked at the first source of
+pack_64_2x32_split and ignored which component of the push constant
+load it was, so a pointer made of the third and fourth dword of a
+load, or of dwords of two different loads, was taken for the pointer at
+the base of the first load. It also truncated the constant offset of
+the load to 32 bits.
+
+Require the two halves to be consecutive components of the same load,
+add the component to the offset of the pointer, and give up on offsets
+that do not fit.
+
+vkd3d-proton loads each root descriptor address with its own vec2 load,
+so nothing changes for it.
+---
+ .../vulkan/anv_nir_push_constants_analysis.c     | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/vulkan/anv_nir_push_constants_analysis.c b/src/intel/vulkan/anv_nir_push_constants_analysis.c
+index e2fefb80858..261506faf0a 100644
+--- a/src/intel/vulkan/anv_nir_push_constants_analysis.c
++++ b/src/intel/vulkan/anv_nir_push_constants_analysis.c
+@@ -191,6 +191,10 @@ anv_nir_is_pushable_pointer(nir_intrinsic_instr *intrin,
+       for (unsigned i = 0; i < 2; ++i) {
+          nir_scalar add_src = { alu->src[i].src.ssa, alu->src[i].swizzle[val.comp] };
+          if (nir_scalar_is_const(add_src)) {
++            /* A negative or huge offset is not something to push. */
++            if (nir_scalar_as_uint(add_src) > UINT32_MAX)
++               return false;
++
+             *out_load_offset = nir_scalar_as_uint(add_src);
+          } else if (val.def == intrin->src[0].ssa) {
+             /* This is the non constant part of the iadd, if the other source
+@@ -214,6 +218,14 @@ anv_nir_is_pushable_pointer(nir_intrinsic_instr *intrin,
+          return false;
+ 
+       val = (nir_scalar){ pack_alu->src[0].src.ssa, pack_alu->src[0].swizzle[0] };
++
++      /* The upper half has to be the dword that follows the lower one in the
++       * push constant data.
++       */
++      const nir_scalar hi =
++         { pack_alu->src[1].src.ssa, pack_alu->src[1].swizzle[0] };
++      if (hi.def != val.def || hi.comp != val.comp + 1)
++         return false;
+    }
+ 
+    if (!nir_scalar_is_intrinsic(val))
+@@ -226,8 +238,10 @@ anv_nir_is_pushable_pointer(nir_intrinsic_instr *intrin,
+    if (!nir_src_is_const(push_intrin->src[0]))
+       return false;
+ 
++   /* The pointer does not have to be the first component of the load. */
+    *out_push_offset = nir_intrinsic_base(push_intrin) +
+-                      nir_src_as_uint(push_intrin->src[0]);
++                      nir_src_as_uint(push_intrin->src[0]) +
++                      val.comp * (push_intrin->def.bit_size / 8);
+     return true;
+ }
+ 
+-- 
+2.53.0
+

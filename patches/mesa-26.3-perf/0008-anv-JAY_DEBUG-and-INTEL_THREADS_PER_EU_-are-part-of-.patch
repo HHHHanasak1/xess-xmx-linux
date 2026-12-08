@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 22:42:03 +0900
+Subject: [PATCH] anv: JAY_DEBUG and INTEL_THREADS_PER_EU_* are part of the
+ shader cache key
+
+Test driver only, not for upstream.
+
+JAY_DEBUG (nosched, noacc, noopt, and in this series novrtretry,
+vrtalways, vrtnogeom) and INTEL_THREADS_PER_EU_SET / _MIN / _SRCHASH change
+the code a shader is compiled to, but unpatched Mesa keeps them out of the
+shader cache key: a run with one of them set gets the binaries of an
+earlier run from the disk cache or the application's pipeline cache
+unless it is given a cache folder of its own.
+
+Hash the text of JAY_DEBUG and the three INTEL_THREADS_PER_EU values into
+the shader binary UUID, from which the pipeline cache UUID and the disk
+cache id derive. Nothing is added while they are not set, so a run without
+them keeps its key.
+
+With this every switch of the test driver that changes generated code is
+in the key: INTEL_SHADER_TUNE (its text), the INTEL_* experiment knobs,
+JAY_DEBUG, the stock tier knobs and the driconf options.
+---
+ src/intel/vulkan/anv_shader_compile.c | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index ac293455a29..c9c09e14d1f 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -20,6 +20,8 @@
+ #include "compiler/intel_nir.h"
+ #include "compiler/jay/jay.h"
+ 
++#include "util/os_misc.h"
++
+ #include "git_sha1.h"
+ 
+ typedef void (*game_wa_callback)(nir_shader *nir);
+@@ -318,6 +320,31 @@ anv_shader_init_uuid(struct anv_physical_device *device)
+    if (shader_tune != 0)
+       _mesa_blake3_update(&ctx, &shader_tune, sizeof(shader_tune));
+ 
++   /* Debug knobs that change the generated code and that unpatched Mesa
++    * leaves out of the key, so that a binary compiled under another setting
++    * is never reused: JAY_DEBUG, as text (every flag of it, the VRT retry
++    * flags included), and INTEL_THREADS_PER_EU_SET / _MIN / _SRCHASH. Nothing
++    * is added while they are not set.
++    */
++   const char *jay_debug_text = os_get_option("JAY_DEBUG");
++   if (jay_debug_text != NULL && jay_debug_text[0] != '\0') {
++      static const char label[] = "JAY_DEBUG";
++      _mesa_blake3_update(&ctx, label, sizeof(label));
++      _mesa_blake3_update(&ctx, jay_debug_text, strlen(jay_debug_text) + 1);
++   }
++
++   if (intel_threads_per_eu_set != (uint32_t)-1 ||
++       intel_threads_per_eu_min != (uint32_t)-1) {
++      static const char label[] = "INTEL_THREADS_PER_EU";
++      const uint64_t threads_per_eu[3] = {
++         intel_threads_per_eu_set,
++         intel_threads_per_eu_min,
++         intel_threads_per_eu_srchash,
++      };
++      _mesa_blake3_update(&ctx, label, sizeof(label));
++      _mesa_blake3_update(&ctx, threads_per_eu, sizeof(threads_per_eu));
++   }
++
+    uint8_t blake3[BLAKE3_KEY_LEN];
+    _mesa_blake3_final(&ctx, blake3);
+    memcpy(device->shader_binary_uuid, blake3, sizeof(device->shader_binary_uuid));
+-- 
+2.53.0
+

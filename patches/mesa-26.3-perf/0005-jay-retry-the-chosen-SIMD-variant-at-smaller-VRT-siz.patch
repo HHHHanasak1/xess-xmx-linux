@@ -1,0 +1,477 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 23:58:10 +0900
+Subject: [PATCH] jay: retry the chosen SIMD variant at smaller VRT sizes
+ behind INTEL_SHADER_TUNE vrtretry
+
+Downstream experiment for the xess-xmx-linux test driver, not for upstream
+(Mesa asks for changes to src/intel/compiler/jay to be written by humans).
+
+On Xe3 the register file size a shader asks for sets the number of threads
+per EU: 10 up to 96 GRFs, 8 at 128, 6 at 160, 5 at 192, 4 at 256.
+jay_partition_grf() takes the size from an estimate that adds the payload
+blocks to a register demand that already contains the payload, and rounds
+up. Shaders just above a boundary lose threads for registers they never
+use: vertex shaders with many attributes sit at 160 GRFs, and fragment
+shaders move from 96 to 128 GRFs as soon as constant buffers are promoted
+to push constants.
+
+Once the SIMD widths are chosen and a single variant is left, compile that
+variant again with the next smaller register file, as long as the register
+demand fits without the spiller (a probe never spills, it fails in
+jay_partition_grf() instead). Keep the result with the higher estimated
+throughput, threads / cycles, the figure of merit of the SIMD width
+heuristic in Mesa main (beddded6a1b). A probe is the code path of the
+existing INTEL_THREADS_PER_EU_MIN debug option with a per-shader limit.
+
+Shaders at or below 96 GRFs, shaders that spill and shaders with two SIMD
+variants are left alone, so the dispatched SIMD widths never change. The
+cost is compile time: shaders above 96 GRFs are compiled two to five times.
+
+Patch 4 of the codegen-bundle series. There the retry was always on; here
+it is off unless asked for, so that the driver generates the code of
+unpatched Mesa by default:
+
+ - INTEL_SHADER_TUNE=<hash|all>:vrtretry turns it on for a shader.
+   vrtalways (take the smallest size that fits whatever the cycle estimate
+   says) and vrtnogeom (leave the geometry stages alone) imply it.
+ - JAY_DEBUG=vrtalways and JAY_DEBUG=vrtnogeom, the flags of the original
+   patch, do the same for every shader.
+ - JAY_DEBUG=novrtretry turns it off whatever else is set.
+
+The retry is also off while INTEL_THREADS_PER_EU_SET or _MIN is set and for
+a shader with grf= or threads= in INTEL_SHADER_TUNE, so those knobs keep
+their meaning.
+
+One fix against the delivered patch: a shader that only ever has one SIMD
+variant gets its constant data appended by jay_to_binary(), which asserts
+that it does so once per prog_data. A probe of such a shader hit that
+assertion in a debug build (seen for fragment shaders with constant data
+that INTEL_JAY_NO_SIMD32_MRT=1 leaves with one variant; release builds
+wrote the two fields again and were correct). The fields are now cleared
+before each probe; the result of the retry is unchanged.
+---
+ src/intel/compiler/jay/jay_from_nir.c  | 225 ++++++++++++++++++++++++-
+ src/intel/compiler/jay/jay_ir.h        |   9 +
+ src/intel/compiler/jay/jay_partition.c |  25 +++
+ src/intel/compiler/jay/jay_private.h   |   3 +
+ src/intel/dev/intel_debug.c            |   6 +
+ src/intel/dev/intel_debug.h            |   8 +
+ 6 files changed, 273 insertions(+), 3 deletions(-)
+
+diff --git a/src/intel/compiler/jay/jay_from_nir.c b/src/intel/compiler/jay/jay_from_nir.c
+index b3c2971270a..7caa36b3ebb 100644
+--- a/src/intel/compiler/jay/jay_from_nir.c
++++ b/src/intel/compiler/jay/jay_from_nir.c
+@@ -45,6 +45,9 @@ static const struct debug_named_value jay_debug_options[] = {
+    { "noacc",       JAY_DBG_NOACC,       "Disable accumulator substitution"      },
+    { "nosched",     JAY_DBG_NOSCHED,     "Disable scheduling"                    },
+    { "strict",      JAY_DBG_STRICT,      "Strictly conform to bspec/fulsim"      },
++   { "novrtretry",  JAY_DBG_NOVRTRETRY,  "Never retry at lower VRT sizes"        },
++   { "vrtalways",   JAY_DBG_VRTALWAYS,   "Retry, take any lower VRT size that fits" },
++   { "vrtnogeom",   JAY_DBG_VRTNOGEOM,   "Retry at lower VRT sizes, FS and CS only" },
+    DEBUG_NAMED_VALUE_END
+ };
+ 
+@@ -4873,7 +4876,8 @@ jay_compile_simd(const struct intel_device_info *devinfo,
+                  const struct jay_compile_params *params,
+                  unsigned simd_width,
+                  bool bail_if_inefficient,
+-                 struct jay_fs_perprim_data *fs_perprim)
++                 struct jay_fs_perprim_data *fs_perprim,
++                 unsigned vrt_size_limit)
+ {
+    nir_shader *nir = params->nir;
+    union brw_any_prog_data *prog_data = params->prog_data;
+@@ -4903,6 +4907,7 @@ jay_compile_simd(const struct intel_device_info *devinfo,
+    s->archiver = params->archiver;
+    s->helpers_tracked = track_helpers;
+    s->use_efficient_64bit = params->key->base.use_efficient_64bit;
++   s->vrt_size_limit = vrt_size_limit;
+ 
+    nir_foreach_function_impl(impl, nir) {
+       jay_from_nir_function(devinfo, nir, s, impl, fs_perprim);
+@@ -4960,6 +4965,16 @@ jay_compile_simd(const struct intel_device_info *devinfo,
+    JAY_PASS(s, jay_lower_pre_ra);
+    JAY_PASS(s, jay_partition_grf);
+ 
++   /* A VRT probe that does not fit without spilling is thrown away. */
++   if (s->vrt_limit_failed) {
++      if (debug) {
++         fprintf(stdout, "Jay SIMD%u shader does not fit %u GRFs.\n",
++                 simd_width, vrt_size_limit);
++      }
++      ralloc_free(s);
++      return NULL;
++   }
++
+    /* If this compilation has triggered spilling or poor thread occupancy,
+     * and we have other SIMD options available, bail early and let the
+     * caller try again with a smaller SIMD option.
+@@ -5102,6 +5117,131 @@ jay_compile_simd(const struct intel_device_info *devinfo,
+    return bin;
+ }
+ 
++/* The VRT register file sizes are 32, 64, 96, 128, 160, 192 and 256 GRFs, see
++ * intel_vrt_register_file_size().
++ */
++static unsigned
++jay_lower_vrt_size(unsigned vrt_size)
++{
++   return vrt_size > 192 ? 192 : vrt_size - 32;
++}
++
++static nir_shader *
++jay_clone_nir_for_variant(void *mem_ctx,
++                          const nir_shader *orig_nir,
++                          bool merged,
++                          unsigned largest,
++                          unsigned smallest)
++{
++   nir_shader *nir = nir_shader_clone(mem_ctx, orig_nir);
++
++   if (merged) {
++      nir->constant_data_size = 0;
++
++      if (nir->info.api_subgroup_size_draw_uniform) {
++         nir->info.max_subgroup_size = largest;
++         nir->info.min_subgroup_size = smallest;
++      }
++   }
++
++   return nir;
++}
++
++/*
++ * On Xe3 the size of the register file a shader asks for decides how many
++ * threads an EU can run (VRT: 10 threads up to 96 GRFs, 8 at 128, 6 at 160, 5
++ * at 192, 4 at 256). jay_partition_grf() picks the size from a conservative
++ * estimate: the register demand before the last scheduling passes, plus the
++ * payload blocks, rounded up to the next size. Shaders that end up just above
++ * a boundary pay with threads for registers they do not need.
++ *
++ * After the SIMD width is chosen, compile it again with the next smaller
++ * register file as long as the register demand fits without the spiller, and
++ * keep the variant with the best estimated throughput. The figure of merit is
++ * threads / cycles, the one the SIMD width heuristic of Mesa main uses.
++ *
++ * Off unless asked for, see jay_compile(). "always" takes the smallest size
++ * that fits regardless of the cycle estimate, "nogeom" leaves the geometry
++ * stages alone.
++ */
++static struct jay_shader_bin *
++jay_retry_lower_vrt(const struct intel_device_info *devinfo,
++                    const struct jay_compile_params *params,
++                    const nir_shader *orig_nir,
++                    bool merged,
++                    unsigned largest,
++                    unsigned smallest,
++                    unsigned simd,
++                    struct jay_fs_perprim_data *fs_perprim,
++                    bool always,
++                    bool nogeom,
++                    struct jay_shader_bin *bin)
++{
++   union brw_any_prog_data *prog_data = params->prog_data;
++   const unsigned full_occupancy = 96;
++
++   if (bin->stats[0].vrt_size <= full_occupancy ||
++       bin->stats[0].spills ||
++       bin->stats[0].fills)
++      return bin;
++
++   if (nogeom &&
++       orig_nir->info.stage != MESA_SHADER_FRAGMENT &&
++       !mesa_shader_stage_is_compute(orig_nir->info.stage))
++      return bin;
++
++   /* Every compile writes prog_data. Remember the state that belongs to the
++    * variant we keep.
++    */
++   union brw_any_prog_data *kept =
++      ralloc_memdup(params->mem_ctx, prog_data, sizeof(*prog_data));
++
++   for (unsigned limit = jay_lower_vrt_size(bin->stats[0].vrt_size);
++        limit >= full_occupancy; limit = jay_lower_vrt_size(limit)) {
++      struct jay_compile_params probe_params = *params;
++      probe_params.nir = jay_clone_nir_for_variant(params->mem_ctx, orig_nir,
++                                                   merged, largest, smallest);
++
++      /* A shader with a single SIMD variant gets its constant data appended
++       * by jay_to_binary(), which expects to do that once per prog_data. The
++       * values of the variant we keep are in "kept".
++       */
++      prog_data->base.const_data_size = 0;
++      prog_data->base.const_data_offset = 0;
++
++      struct jay_shader_bin *probe =
++         jay_compile_simd(devinfo, &probe_params, simd, false, fs_perprim,
++                          limit);
++      ralloc_free(probe_params.nir);
++
++      /* If it does not fit here, it will not fit anything smaller either. */
++      if (!probe) {
++         memcpy(prog_data, kept, sizeof(*prog_data));
++         break;
++      }
++
++      const struct genisa_stats *cur = &bin->stats[0];
++      const struct genisa_stats *low = &probe->stats[0];
++      assert(low->spills == 0 && low->fills == 0);
++
++      const bool better =
++         (uint64_t) low->vrt_threads * cur->cycles >
++         (uint64_t) cur->vrt_threads * low->cycles;
++
++      if (low->vrt_size < cur->vrt_size && (better || always)) {
++         ralloc_free(bin);
++         bin = probe;
++         memcpy(kept, prog_data, sizeof(*prog_data));
++      } else {
++         ralloc_free(probe);
++         memcpy(prog_data, kept, sizeof(*prog_data));
++      }
++   }
++
++   ralloc_free(kept);
++   return bin;
++}
++
+ struct jay_shader_bin *
+ jay_compile(const struct intel_device_info *devinfo,
+             const struct jay_compile_params *params)
+@@ -5118,8 +5258,54 @@ jay_compile(const struct intel_device_info *devinfo,
+ 
+    unsigned modes = jay_select_simd(devinfo, nir);
+ 
++   /* The retry at smaller VRT register files (jay_retry_lower_vrt()) is off
++    * unless asked for, so that the default is the code of unpatched Mesa:
++    *
++    *  - INTEL_SHADER_TUNE=<hash|all>:vrtretry turns it on for a shader;
++    *    vrtalways and vrtnogeom there imply it and select the variants of
++    *    jay_retry_lower_vrt().
++    *  - JAY_DEBUG=vrtalways or vrtnogeom do the same for every shader.
++    *  - JAY_DEBUG=novrtretry turns it off whatever else is set.
++    *
++    * It also leaves the register file alone when INTEL_THREADS_PER_EU_SET or
++    * _MIN, or grf= / threads= of INTEL_SHADER_TUNE, ask for a size, so that
++    * those knobs keep doing what they say.
++    */
++   const unsigned jay_dbg = debug_get_option_jay_debug();
++   const struct intel_shader_tune *tune =
++      intel_shader_tune_lookup(prog_data->base.source_hash);
++   const uint32_t tune_flags = tune != NULL ? tune->flags : 0;
++   const bool vrt_always = (tune_flags & INTEL_SHADER_TUNE_VRT_ALWAYS) ||
++                           (jay_dbg & JAY_DBG_VRTALWAYS);
++   const bool vrt_nogeom = (tune_flags & INTEL_SHADER_TUNE_VRT_NOGEOM) ||
++                           (jay_dbg & JAY_DBG_VRTNOGEOM);
++   const bool vrt_retry =
++      devinfo->ver >= 30 &&
++      ((tune_flags & INTEL_SHADER_TUNE_VRT_RETRY) || vrt_always ||
++       vrt_nogeom) &&
++      !(jay_dbg & JAY_DBG_NOVRTRETRY) &&
++      !(tune != NULL && tune->grf != 0) &&
++      intel_threads_per_eu_set == (uint32_t) -1 &&
++      intel_threads_per_eu_min == (uint32_t) -1;
++
+    if (util_bitcount(modes) == 1) {
+-      return jay_compile_simd(devinfo, params, modes, false, &fs_perprim);
++      /* Compiling consumes the NIR, keep a copy for the VRT retries. */
++      nir_shader *copy = vrt_retry ? nir_shader_clone(mem_ctx, nir) : NULL;
++
++      struct jay_shader_bin *bin =
++         jay_compile_simd(devinfo, params, modes, false, &fs_perprim, 0);
++
++      if (copy) {
++         if (bin) {
++            bin = jay_retry_lower_vrt(devinfo, params, copy, false, modes,
++                                      modes, modes, &fs_perprim, vrt_always,
++                                      vrt_nogeom, bin);
++         }
++
++         ralloc_free(copy);
++      }
++
++      return bin;
+    }
+ 
+    nir_shader *orig_nir = nir;
+@@ -5156,7 +5342,7 @@ jay_compile(const struct intel_device_info *devinfo,
+       clone_params.nir = nir;
+ 
+       jv->bin = jay_compile_simd(devinfo, &clone_params,
+-                                 simd, simd != smallest, &fs_perprim);
++                                 simd, simd != smallest, &fs_perprim, 0);
+       jv->relocs = prog_data->base.relocs;
+       jv->num_relocs = prog_data->base.num_relocs;
+ 
+@@ -5198,6 +5384,39 @@ jay_compile(const struct intel_device_info *devinfo,
+       }
+    }
+ 
++   /* If a single variant is left, see whether it also fits a smaller VRT
++    * register file. With two variants both would have to shrink, leave those
++    * alone.
++    */
++   if (vrt_retry) {
++      struct jay_simd_variant *only = NULL;
++      unsigned only_simd = 0, nr_variants = 0;
++
++      for (unsigned simd = smallest; simd <= largest; simd <<= 1) {
++         struct jay_simd_variant *jv = &variants[simd_to_index(simd)];
++
++         if (jv->bin) {
++            only = jv;
++            only_simd = simd;
++            nr_variants++;
++         }
++      }
++
++      if (nr_variants == 1) {
++         struct jay_shader_bin *bin =
++            jay_retry_lower_vrt(devinfo, params, orig_nir, true, largest,
++                                smallest, only_simd, &fs_perprim, vrt_always,
++                                vrt_nogeom, only->bin);
++
++         /* prog_data now belongs to the compile that made this binary. */
++         if (bin != only->bin) {
++            only->bin = bin;
++            only->relocs = prog_data->base.relocs;
++            only->num_relocs = prog_data->base.num_relocs;
++         }
++      }
++   }
++
+    /* Merge into a single binary */
+    unsigned total_bin_size = 0;
+    unsigned total_num_relocs = 0;
+diff --git a/src/intel/compiler/jay/jay_ir.h b/src/intel/compiler/jay/jay_ir.h
+index 6d077962b6b..6da72fc0a11 100644
+--- a/src/intel/compiler/jay/jay_ir.h
++++ b/src/intel/compiler/jay/jay_ir.h
+@@ -847,6 +847,15 @@ typedef struct jay_shader {
+ 
+    /** Current compilation phase (for printing & validation) */
+    bool post_ra, post_acc;
++
++   /**
++    * Xe3 VRT probe. If nonzero, jay_partition_grf() has to fit the shader
++    * into a register file of at most this many GRFs without spilling to
++    * memory. If it cannot, it sets vrt_limit_failed and the shader must be
++    * thrown away.
++    */
++   unsigned vrt_size_limit;
++   bool vrt_limit_failed;
+ } jay_shader;
+ 
+ static inline jay_shader *
+diff --git a/src/intel/compiler/jay/jay_partition.c b/src/intel/compiler/jay/jay_partition.c
+index 8b593ef3af3..50416f09b92 100644
+--- a/src/intel/compiler/jay/jay_partition.c
++++ b/src/intel/compiler/jay/jay_partition.c
+@@ -412,6 +412,22 @@ jay_partition_grf(jay_shader *shader)
+                                       shader->prog_data->base.source_hash,
+                                       uniform_grfs + estimate_nonunif_grf);
+ 
++      /* VRT probe: the caller wants to know whether the shader also fits a
++       * smaller register file. A probe never spills: it fails as soon as the
++       * register demand does not fit (the second iteration of this loop), or
++       * when the uniform registers plus the per-instruction minimum of every
++       * stride do not fit.
++       */
++      if (shader->vrt_size_limit && hw_grfs > shader->vrt_size_limit) {
++         hw_grfs = shader->vrt_size_limit;
++
++         if (spilling ||
++             align(uniform_grfs, grf_per_gpr) + min_grf_for_gprs > hw_grfs) {
++            shader->vrt_limit_failed = true;
++            return;
++         }
++      }
++
+       /* We want to determine a good GPR/UGPR split by the demand calculation.
+        * At minimum we need to not spill UGPRs, but if GPR pressure is low we
+        * want to take extra UGPRs to reduce shuffling.
+@@ -482,6 +498,12 @@ jay_partition_grf(jay_shader *shader)
+       picked_grf[i] = min_grf[i];
+       total += picked_grf[i];
+    }
++
++   if (shader->vrt_size_limit && total > nonuniform_grfs) {
++      shader->vrt_limit_failed = true;
++      return;
++   }
++
+    assert(total <= nonuniform_grfs);
+ 
+    /* Proportionally assign remaining space */
+@@ -551,6 +573,9 @@ jay_partition_grf(jay_shader *shader)
+          jay_calculate_register_demands(f);
+       }
+ 
++      /* A VRT probe that needed the spiller has failed above. */
++      assert(!shader->vrt_size_limit || !spilled);
++
+       if (f->demand[GPR] > limit) {
+          fprintf(stderr, "limit %u but demand %u\n", limit, f->demand[GPR]);
+          fflush(stdout);
+diff --git a/src/intel/compiler/jay/jay_private.h b/src/intel/compiler/jay/jay_private.h
+index 4478b5bb49b..cdf5a8dc6a3 100644
+--- a/src/intel/compiler/jay/jay_private.h
++++ b/src/intel/compiler/jay/jay_private.h
+@@ -20,6 +20,9 @@ extern "C" {
+ #define JAY_DBG_NOACC       BITFIELD_BIT(4)
+ #define JAY_DBG_NOSCHED     BITFIELD_BIT(5)
+ #define JAY_DBG_STRICT      BITFIELD_BIT(6)
++#define JAY_DBG_NOVRTRETRY  BITFIELD_BIT(7)
++#define JAY_DBG_VRTALWAYS   BITFIELD_BIT(8)
++#define JAY_DBG_VRTNOGEOM   BITFIELD_BIT(9)
+ extern int jay_debug;
+ 
+ 
+diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
+index 09941114e29..92f5084184f 100644
+--- a/src/intel/dev/intel_debug.c
++++ b/src/intel/dev/intel_debug.c
+@@ -257,6 +257,12 @@ parse_shader_tune(const char *str)
+             t.flags |= INTEL_SHADER_TUNE_ANDNOT |
+                        INTEL_SHADER_TUNE_SHRADD |
+                        INTEL_SHADER_TUNE_ORADD;
++         } else if (strcmp(tok, "vrtretry") == 0) {
++            t.flags |= INTEL_SHADER_TUNE_VRT_RETRY;
++         } else if (strcmp(tok, "vrtalways") == 0) {
++            t.flags |= INTEL_SHADER_TUNE_VRT_ALWAYS;
++         } else if (strcmp(tok, "vrtnogeom") == 0) {
++            t.flags |= INTEL_SHADER_TUNE_VRT_NOGEOM;
+          } else {
+             ok = false;
+          }
+diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
+index 1e082c91edd..510dff1bf9d 100644
+--- a/src/intel/dev/intel_debug.h
++++ b/src/intel/dev/intel_debug.h
+@@ -172,6 +172,11 @@ extern uint64_t intel_threads_per_eu_srchash;
+  *    shradd       nir_opt_uub: (a + #c) >> #s -> (a >> #s) + #(c >> s)
+  *    oradd        nir_opt_uub: a | #c -> a + #c for disjoint bits, index math
+  *    idx          andnot, shradd and oradd together
++ *    vrtretry     jay: compile the chosen SIMD variant again for the next
++ *                 smaller VRT register file when it fits without spilling,
++ *                 keep it if threads / cycles is better
++ *    vrtalways    vrtretry, keeping the smallest size that fits
++ *    vrtnogeom    vrtretry, fragment and compute shaders only
+  */
+ #define INTEL_SHADER_TUNE_HOIST      (1u << 0)
+ #define INTEL_SHADER_TUNE_NO_PACK    (1u << 1)
+@@ -179,6 +184,9 @@ extern uint64_t intel_threads_per_eu_srchash;
+ #define INTEL_SHADER_TUNE_ANDNOT     (1u << 3)
+ #define INTEL_SHADER_TUNE_SHRADD     (1u << 4)
+ #define INTEL_SHADER_TUNE_ORADD      (1u << 5)
++#define INTEL_SHADER_TUNE_VRT_RETRY  (1u << 6)
++#define INTEL_SHADER_TUNE_VRT_ALWAYS (1u << 7)
++#define INTEL_SHADER_TUNE_VRT_NOGEOM (1u << 8)
+ 
+ struct intel_shader_tune {
+    uint64_t source_hash;
+-- 
+2.53.0
+

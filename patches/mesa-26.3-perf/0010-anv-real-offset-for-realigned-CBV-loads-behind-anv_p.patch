@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 22:43:34 +0900
+Subject: [PATCH] anv: real offset for realigned CBV loads behind
+ anv_push_pointer_exact_alignment
+
+anv_nir_realign_cbv set align_mul = 256 on the alignment cast of every
+load through a vkd3d-proton root CBV pointer and left align_offset at 0.
+That cast belongs to the element being loaded, not to the start of the
+buffer, so every load claimed to be 256B aligned, wherever it is in the
+buffer. The later passes believed it: nir_opt_load_store_vectorize and
+brw_nir_should_vectorize_mem widen a load up to the next multiple of the
+claimed alignment, which could take it past the real 256B boundary of
+the buffer.
+
+Put the 256B guarantee where it belongs, on the cast of the 64-bit
+address read from the push constants, and drop the weaker alignment of
+the cast in front of the load, so nir_get_explicit_deref_align() derives
+(256, offset of the element mod 256) for a constant index and the array
+stride for a dynamic index.
+
+Loads stay pushable (align_mul >= 32 is all anv_nir_is_pushable_pointer
+looks at).
+
+Patch 1 of the constants series. There it was unconditional, which changes
+the code of shaders compiled with anv_promote_cbv_to_push_buffers (the
+default of Mesa 26.3.1 for vkd3d). In the test driver it is the driconf
+option anv_push_pointer_exact_alignment, off by default and part of the
+shader cache key, so that promotion alone still generates the code of
+unpatched Mesa. A later patch of this series turns it on together with the
+other anv_push_pointer_* options, which were developed on top of it.
+---
+ src/intel/vulkan/anv_drirc_gen.py      |  3 ++
+ src/intel/vulkan/anv_nir.h             |  2 +-
+ src/intel/vulkan/anv_nir_realign_cbv.c | 50 +++++++++++++++++++++++---
+ src/intel/vulkan/anv_shader_compile.c  | 16 ++++++++-
+ 4 files changed, 65 insertions(+), 6 deletions(-)
+
+diff --git a/src/intel/vulkan/anv_drirc_gen.py b/src/intel/vulkan/anv_drirc_gen.py
+index 89aca780eaa..b168f8644c2 100644
+--- a/src/intel/vulkan/anv_drirc_gen.py
++++ b/src/intel/vulkan/anv_drirc_gen.py
+@@ -199,6 +199,9 @@ def declare_options(android_version):
+         B("anv_promote_cbv_to_push_buffers", False,
+           "Promote CBV 64bit pointers in push constant data to push buffers",
+           c_name="promote_cbv_push_buffer"),
++        B("anv_push_pointer_exact_alignment", False,
++          "Give the loads through realigned push constant pointers (root CBVs) their real offset inside the 256B alignment instead of 256B/0 for every load",
++          c_name="push_pointer_exact_alignment"),
+         B("anv_state_cache_perf_fix", False,
+           "Whether COMMON_SLICE_CHICKEN3 bit13 should be programmed to enable BTP+BTI RCC keying",
+           c_name="state_cache_perf_fix"),
+diff --git a/src/intel/vulkan/anv_nir.h b/src/intel/vulkan/anv_nir.h
+index 573e64523b6..db318a98370 100644
+--- a/src/intel/vulkan/anv_nir.h
++++ b/src/intel/vulkan/anv_nir.h
+@@ -129,7 +129,7 @@ struct anv_nir_push_layout_info {
+ 
+ bool anv_nir_shrink_push_constant_ranges(nir_shader *nir);
+ 
+-bool anv_nir_realign_cbv(nir_shader *shader);
++bool anv_nir_realign_cbv(nir_shader *shader, bool exact_alignment);
+ 
+ bool anv_nir_compute_push_layout(nir_shader *nir,
+                                  const struct anv_physical_device *pdevice,
+diff --git a/src/intel/vulkan/anv_nir_realign_cbv.c b/src/intel/vulkan/anv_nir_realign_cbv.c
+index 85a437bfbd9..734a12ac7f3 100644
+--- a/src/intel/vulkan/anv_nir_realign_cbv.c
++++ b/src/intel/vulkan/anv_nir_realign_cbv.c
+@@ -65,15 +65,57 @@ realign_cbv(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
+    if (push_intrin->intrinsic != nir_intrinsic_load_push_constant)
+       return false;
+ 
+-   /* Realign to the CBV requirement */
+-   deref = nir_src_as_deref(intrin->src[0]);
++   const bool exact_alignment = *(const bool *)data;
++   if (!exact_alignment) {
++      /* Realign to the CBV requirement, the way unpatched Mesa does it: 256B
++       * with offset 0 on the cast in front of every load.
++       */
++      deref = nir_src_as_deref(intrin->src[0]);
++      deref->cast.align_mul = 256;
++
++      return true;
++   }
++
++   /* Realign to the CBV requirement. The address in the push constant data is
++    * the start of the constant buffer, so this is what the 256B guarantee
++    * applies to: put it on the root cast.
++    */
+    deref->cast.align_mul = 256;
++   deref->cast.align_offset = 0;
++
++   /* The load itself goes through an alignment cast created for the Aligned
++    * memory operand of OpLoad (16B with vkd3d-proton) and
++    * nir_get_explicit_deref_align() stops at the first cast that carries an
++    * alignment. Drop that one when the alignment derived from the root is at
++    * least as good: 256B with the real offset of the element for a constant
++    * index (not 256B/0, an element in the middle of the buffer is not 256B
++    * aligned), the array stride for a dynamic index.
++    */
++   nir_deref_instr *leaf = nir_src_as_deref(intrin->src[0]);
++   if (leaf != deref &&
++       leaf->deref_type == nir_deref_type_cast &&
++       leaf->cast.align_mul > 0) {
++      nir_deref_instr *leaf_parent = nir_deref_instr_parent(leaf);
++      uint32_t align_mul, align_offset;
++      if (leaf_parent != NULL &&
++          nir_get_explicit_deref_align(leaf_parent, true,
++                                       &align_mul, &align_offset) &&
++          align_mul >= leaf->cast.align_mul) {
++         leaf->cast.align_mul = 0;
++         leaf->cast.align_offset = 0;
++      }
++   }
+ 
+    return true;
+ }
+ 
++/* exact_alignment: put the 256B guarantee on the pointer and give every load
++ * its real offset inside it (anv_push_pointer_exact_alignment), instead of
++ * claiming 256B / offset 0 for each load.
++ */
+ bool
+-anv_nir_realign_cbv(nir_shader *shader)
++anv_nir_realign_cbv(nir_shader *shader, bool exact_alignment)
+ {
+-   return nir_shader_intrinsics_pass(shader, realign_cbv, nir_metadata_all, NULL);
++   return nir_shader_intrinsics_pass(shader, realign_cbv, nir_metadata_all,
++                                     &exact_alignment);
+ }
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index 3478f41b244..24ad6023039 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -264,6 +264,16 @@ anv_report_test_switches(void)
+       fprintf(stderr, "\n");
+ }
+ 
++/* Whether anv_nir_realign_cbv() gives the loads through a root CBV pointer
++ * their real alignment (256B on the pointer, the offset of each element)
++ * instead of the 256B / offset 0 that unpatched Mesa claims for every load.
++ */
++static bool
++anv_push_pointer_exact_alignment(const struct anv_physical_device *pdevice)
++{
++   return pdevice->drirc.perf.push_pointer_exact_alignment;
++}
++
+ void
+ anv_shader_init_uuid(struct anv_physical_device *device)
+ {
+@@ -333,6 +343,9 @@ anv_shader_init_uuid(struct anv_physical_device *device)
+    const bool cbv_push_buffer = device->drirc.perf.promote_cbv_push_buffer;
+    _mesa_blake3_update(&ctx, &cbv_push_buffer, sizeof(cbv_push_buffer));
+ 
++   const bool push_exact_alignment = anv_push_pointer_exact_alignment(device);
++   _mesa_blake3_update(&ctx, &push_exact_alignment, sizeof(push_exact_alignment));
++
+    const uint8_t code_motion = device->drirc.perf.code_motion;
+    _mesa_blake3_update(&ctx, &code_motion, sizeof(code_motion));
+ 
+@@ -1642,7 +1655,8 @@ anv_shader_lower_nir(struct anv_device *device,
+        nir->info.stage <= MESA_SHADER_FRAGMENT) {
+       /* Cleanup for the analysis, we don't want any ALU */
+       cleanup_nir(nir);
+-      NIR_PASS(_, nir, anv_nir_realign_cbv);
++      NIR_PASS(_, nir, anv_nir_realign_cbv,
++               anv_push_pointer_exact_alignment(pdevice));
+    }
+ 
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+-- 
+2.53.0
+

@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 21:17:55 +0900
+Subject: [PATCH] anv: turn the push pointer options on for vkd3d
+
+anv_push_pointer_keep_threads, anv_push_pointer_optimal_ranges,
+anv_push_pointer_block_loads and anv_push_pointer_hoist_loads refine
+what anv_promote_cbv_to_push_buffers does with the root CBVs of
+vkd3d-proton, set them where that one is set.
+
+Not for DXVK: it has no pointers in its push constants, and
+anv_push_pointer_optimal_ranges also changes which UBO ranges are
+pushed, which was only looked at with vkd3d-proton shaders.
+---
+ src/intel/vulkan/00-anv-defaults.conf | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/intel/vulkan/00-anv-defaults.conf b/src/intel/vulkan/00-anv-defaults.conf
+index fc7e76bd392..192299d0cce 100644
+--- a/src/intel/vulkan/00-anv-defaults.conf
++++ b/src/intel/vulkan/00-anv-defaults.conf
+@@ -89,6 +89,15 @@
+             <option name="anv_promote_cbv_to_push_buffers" value="true" />
+             <option name="anv_fake_image_compression_control_xe2_plus" value="false" />
+         </engine>
++        <!-- What goes with anv_promote_cbv_to_push_buffers for the root CBVs
++             of vkd3d-proton. DXVK has no such pointers and the way its UBO
++             ranges are chosen stays as it was. -->
++        <engine engine_name_match="vkd3d">
++            <option name="anv_push_pointer_keep_threads" value="true" />
++            <option name="anv_push_pointer_optimal_ranges" value="true" />
++            <option name="anv_push_pointer_block_loads" value="true" />
++            <option name="anv_push_pointer_hoist_loads" value="true" />
++        </engine>
+         <!-- Needed to avoid XeSS code paths. -->
+         <application name="Marvel's Spider-Man Remastered" executable="Spider-Man.exe">
+             <option name="force_vk_vendor" value="-1" />
+-- 
+2.53.0
+

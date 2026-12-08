@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 20:54:17 +0900
+Subject: [PATCH] jay: experiment knob for SIMD32 fragment variants with
+ several render targets
+
+INTEL_JAY_NO_SIMD32_MRT=1: no SIMD32 variant for fragment shaders that write
+more than one colour output. Intel IGC never compiles a SIMD32 pixel shader
+for multiple render targets. Default: stock. Part of the shader binary UUID.
+Experiment only, not for upstream.
+---
+ src/intel/compiler/jay/jay_nir.c      | 8 ++++++++
+ src/intel/dev/intel_debug.c           | 8 ++++++++
+ src/intel/dev/intel_debug.h           | 2 ++
+ src/intel/vulkan/anv_shader_compile.c | 4 ++++
+ 4 files changed, 22 insertions(+)
+
+diff --git a/src/intel/compiler/jay/jay_nir.c b/src/intel/compiler/jay/jay_nir.c
+index 1fe6655b1ea..cd148604966 100644
+--- a/src/intel/compiler/jay/jay_nir.c
++++ b/src/intel/compiler/jay/jay_nir.c
+@@ -1105,6 +1105,14 @@ jay_select_simd(const struct intel_device_info *devinfo, nir_shader *nir)
+       undesirable_modes |= 32;
+    }
+ 
++   /* Experiment: no SIMD32 variant for multiple render targets (IGC). */
++   if (intel_jay_no_simd32_mrt &&
++       nir->info.stage == MESA_SHADER_FRAGMENT &&
++       util_bitcount64(nir->info.outputs_written &
++                       BITFIELD64_RANGE(FRAG_RESULT_DATA0, 8)) > 1) {
++      undesirable_modes |= 32;
++   }
++
+    /* If the entire workgroup fits in a SIMD, use that one. */
+    if (mesa_shader_stage_uses_workgroup(nir->info.stage) &&
+        !nir->info.workgroup_size_variable) {
+diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
+index a8c7347f00f..570d184b69c 100644
+--- a/src/intel/dev/intel_debug.c
++++ b/src/intel/dev/intel_debug.c
+@@ -194,6 +194,7 @@ uint32_t intel_debug_bkp_after_dispatch_count = 0;
+ uint32_t intel_threads_per_eu_min = -1;
+ uint32_t intel_threads_per_eu_set = -1;
+ uint64_t intel_threads_per_eu_srchash = -1;
++bool intel_jay_no_simd32_mrt = false;
+ bool intel_force_probe_jay = false;
+ 
+ #define INTEL_SHADER_TUNE_MAX 32
+@@ -384,6 +385,13 @@ process_intel_debug_variable_once(void)
+    }
+ 
+    parse_shader_tune(os_get_option("INTEL_SHADER_TUNE"));
++
++   /* INTEL_JAY_NO_SIMD32_MRT=1: Jay compiles no SIMD32 variant for fragment
++    * shaders that write more than one colour output. IGC has this rule
++    * ("don't compile SIMD32 for MRT as we may trash the render cache").
++    */
++   intel_jay_no_simd32_mrt =
++      debug_get_bool_option("INTEL_JAY_NO_SIMD32_MRT", false);
+ }
+ 
+ static const struct debug_named_value use_jay_options[] = {
+diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
+index fb76dc14062..98053a1b914 100644
+--- a/src/intel/dev/intel_debug.h
++++ b/src/intel/dev/intel_debug.h
+@@ -150,6 +150,8 @@ extern uint64_t intel_shader_dump_filter;
+ extern uint32_t intel_threads_per_eu_min;
+ extern uint32_t intel_threads_per_eu_set;
+ extern uint64_t intel_threads_per_eu_srchash;
++/* INTEL_JAY_NO_SIMD32_MRT, see process_intel_debug_variable_once(). */
++extern bool intel_jay_no_simd32_mrt;
+ 
+ /* INTEL_SHADER_TUNE: per-shader overrides for A/B tests, keyed by the 64-bit
+  * source hash (the statistic "Source hash"; for a vkd3d-proton shader the
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index 0483f1e50fa..ac293455a29 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -300,6 +300,10 @@ anv_shader_init_uuid(struct anv_physical_device *device)
+    const bool slm_robust = device->drirc.debug.slm_robust_vectorization;
+    _mesa_blake3_update(&ctx, &slm_robust, sizeof(slm_robust));
+ 
++   /* INTEL_JAY_NO_SIMD32_MRT changes the generated code. */
++   const bool jay_no_simd32_mrt = intel_jay_no_simd32_mrt;
++   _mesa_blake3_update(&ctx, &jay_no_simd32_mrt, sizeof(jay_no_simd32_mrt));
++
+    const bool r11g11b10_wa = device->drirc.debug.r11g11b10_atomic_swap_wa;
+    _mesa_blake3_update(&ctx, &r11g11b10_wa, sizeof(r11g11b10_wa));
+ 
+-- 
+2.53.0
+

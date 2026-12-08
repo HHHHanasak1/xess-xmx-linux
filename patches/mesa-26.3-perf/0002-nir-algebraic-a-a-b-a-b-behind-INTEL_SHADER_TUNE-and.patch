@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 22:30:25 +0900
+Subject: [PATCH] nir/algebraic: a - (a & b) -> a & ~b behind INTEL_SHADER_TUNE
+ andnot
+
+Downstream experiment for the xess-xmx-linux test driver, not for upstream.
+
+The bits of a & b are a subset of the bits of a, so the subtraction clears
+exactly those bits and never borrows: a - (a & b) == a & ~b for every a and
+b. Shaders round an index down with x - (x & 31); as a mask the result has
+a known number of zero low bits, which the range analysis of nir_opt_uub
+and the offset folding need to see the shared-memory addresses of the
+FFT-like compute shaders as one base plus a constant.
+
+Rule of the codegen-bundle series (its patch 1). There it was always on;
+here it is off unless the shader has INTEL_SHADER_TUNE=<hash|all>:andnot,
+so that the driver generates the code of unpatched Mesa by default. The
+switch travels with the shader as shader_info::tune_sub_and_to_andnot,
+which brw_preprocess_nir() sets before the first optimization; nothing
+else sets it. The text of INTEL_SHADER_TUNE is part of the shader cache
+key.
+---
+ src/compiler/nir/nir_opt_algebraic.py |  4 ++++
+ src/compiler/shader_info.h            |  6 ++++++
+ src/intel/compiler/brw/brw_nir.c      | 17 +++++++++++++++++
+ src/intel/dev/intel_debug.c           |  2 ++
+ src/intel/dev/intel_debug.h           | 13 +++++++++++++
+ 5 files changed, 42 insertions(+)
+
+diff --git a/src/compiler/nir/nir_opt_algebraic.py b/src/compiler/nir/nir_opt_algebraic.py
+index a466f6e0850..aa0b930fe59 100644
+--- a/src/compiler/nir/nir_opt_algebraic.py
++++ b/src/compiler/nir/nir_opt_algebraic.py
+@@ -1723,6 +1723,10 @@ optimizations.extend([
+    (('iand', a, 0), 0),
+    (('iand', a, -1), a),
+    (('iand', a, ('inot', a)), 0),
++   # a - (a & b): the bits of a & b are a subset of the bits of a, no borrows.
++   # Only for shaders that ask for it (INTEL_SHADER_TUNE=<hash>:andnot).
++   (('iadd', a, ('ineg', ('iand', a, b))), ('iand', a, ('inot', b)),
++    'info->tune_sub_and_to_andnot'),
+    (('ior', a, a), a),
+    (('ior', a, 0), a),
+    (('ior', a, -1), -1),
+diff --git a/src/compiler/shader_info.h b/src/compiler/shader_info.h
+index b788afceefe..4a130ed48f2 100644
+--- a/src/compiler/shader_info.h
++++ b/src/compiler/shader_info.h
+@@ -389,6 +389,12 @@ typedef struct shader_info {
+     */
+    enum shader_info_hash_type hash_type:2;
+ 
++   /* Downstream experiment (xess-xmx test driver): nir_opt_algebraic turns
++    * a - (a & b) into a & ~b for this shader. Never set by default; the
++    * Intel compiler sets it from INTEL_SHADER_TUNE=<hash>:andnot.
++    */
++   bool tune_sub_and_to_andnot:1;
++
+    union {
+       struct {
+          /* Which inputs are doubles */
+diff --git a/src/intel/compiler/brw/brw_nir.c b/src/intel/compiler/brw/brw_nir.c
+index a22194afd4b..d71fdd13d7b 100644
+--- a/src/intel/compiler/brw/brw_nir.c
++++ b/src/intel/compiler/brw/brw_nir.c
+@@ -2240,6 +2240,16 @@ brw_nir_lower_phis_to_scalar_cb(const nir_instr *instr, const void *_)
+ #define LOOP_OPT BRW_NIR_LOOP_PASS
+ #define LOOP_OPT_NOT_IDEMPOTENT BRW_NIR_LOOP_PASS_NOT_IDEMPOTENT
+ 
++/* The INTEL_SHADER_TUNE flags of a shader (0 without an entry). The source
++ * hash is the first 64 bits of the source BLAKE3, as in ANV and prog_data.
++ */
++static uint32_t
++brw_nir_tune_flags(const nir_shader *nir)
++{
++   return intel_shader_tune_flags(
++      ((const uint64_t *)nir->info.source_blake3)[0]);
++}
++
+ static enum intel_code_motion
+ brw_nir_code_motion(const brw_pass_tracker *pt)
+ {
+@@ -2635,6 +2645,13 @@ brw_preprocess_nir(const struct brw_compiler *compiler, nir_shader *nir,
+ 
+    nir_validate_ssa_dominance(nir, "before brw_preprocess_nir");
+ 
++   /* INTEL_SHADER_TUNE switches for passes outside of the Intel compiler
++    * travel with the shader: set them before the first optimization. Off
++    * without an entry for this shader.
++    */
++   nir->info.tune_sub_and_to_andnot =
++      (brw_nir_tune_flags(nir) & INTEL_SHADER_TUNE_ANDNOT) != 0;
++
+    /* Geometry stages run at a fixed SIMD width, and raytracing shaders
+     * currently run at that same narrower width (see brw_compile_bs.cpp).
+     */
+diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
+index 8b691383a18..92f85085716 100644
+--- a/src/intel/dev/intel_debug.c
++++ b/src/intel/dev/intel_debug.c
+@@ -247,6 +247,8 @@ parse_shader_tune(const char *str)
+             t.flags |= INTEL_SHADER_TUNE_NO_PACK;
+          } else if (strcmp(tok, "verbose") == 0) {
+             t.flags |= INTEL_SHADER_TUNE_VERBOSE;
++         } else if (strcmp(tok, "andnot") == 0) {
++            t.flags |= INTEL_SHADER_TUNE_ANDNOT;
+          } else {
+             ok = false;
+          }
+diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
+index 4326ef6d8d7..f6110efd196 100644
+--- a/src/intel/dev/intel_debug.h
++++ b/src/intel/dev/intel_debug.h
+@@ -165,10 +165,15 @@ extern uint64_t intel_threads_per_eu_srchash;
+  *    hoist        run brw_nir_opt_hoist_consumers on this shader
+  *    nopack       keep the int8 quantise/pack sequences as they are
+  *    verbose      report on stderr what the passes above did
++ *
++ * Switches of the test driver, all off unless named (the code is the one of
++ * unpatched Mesa without them):
++ *    andnot       nir_opt_algebraic: a - (a & b) -> a & ~b
+  */
+ #define INTEL_SHADER_TUNE_HOIST      (1u << 0)
+ #define INTEL_SHADER_TUNE_NO_PACK    (1u << 1)
+ #define INTEL_SHADER_TUNE_VERBOSE    (1u << 2)
++#define INTEL_SHADER_TUNE_ANDNOT     (1u << 3)
+ 
+ struct intel_shader_tune {
+    uint64_t source_hash;
+@@ -182,6 +187,14 @@ struct intel_shader_tune {
+ extern const struct intel_shader_tune *
+ intel_shader_tune_lookup(uint64_t source_hash);
+ 
++/** The INTEL_SHADER_TUNE_* flags for a shader, 0 without an entry. */
++static inline uint32_t
++intel_shader_tune_flags(uint64_t source_hash)
++{
++   const struct intel_shader_tune *tune = intel_shader_tune_lookup(source_hash);
++   return tune != NULL ? tune->flags : 0;
++}
++
+ /** A hash of the whole variable for cache keys, 0 when it is not set. */
+ extern uint64_t intel_shader_tune_key(void);
+ 
+-- 
+2.53.0
+

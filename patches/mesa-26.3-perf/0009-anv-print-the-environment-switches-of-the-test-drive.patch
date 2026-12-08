@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 23:30:17 +0900
+Subject: [PATCH] anv: print the environment switches of the test driver once
+
+Test driver only, not for upstream.
+
+A game gets its environment through Steam, the launcher scripts and the
+container, and a switch that did not arrive gives an A/B that silently
+measures nothing. Print one line on stderr when the physical device is
+set up, with every switch of the test driver that is set in the
+environment of the process:
+
+  anv test switches: INTEL_SHADER_TUNE=all:idx INTEL_JAY_VRT_MODE=3
+
+Nothing is printed while none is set. The driconf options report
+themselves already ("ATTENTION: default value of option ... overridden by
+environment").
+---
+ src/intel/vulkan/anv_shader_compile.c | 42 +++++++++++++++++++++++++++
+ 1 file changed, 42 insertions(+)
+
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index c9c09e14d1f..3478f41b244 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -224,6 +224,46 @@ set_layouts_get_layout_type(struct anv_descriptor_set_layout * const *set_layout
+    return ANV_SHADER_BINDING_MODE_UNKNOWN;
+ }
+ 
++/* One line on stderr with the environment switches of the test driver that
++ * this process was started with, so that a run can be checked for having
++ * received them (a game gets its environment through several launchers).
++ * Nothing is printed while none is set. The driconf options report
++ * themselves ("ATTENTION: default value of option ... overridden by
++ * environment").
++ */
++static void
++anv_report_test_switches(void)
++{
++   static const char *const names[] = {
++      "INTEL_SHADER_TUNE",
++      "JAY_DEBUG",
++      "INTEL_JAY_VRT_MODE",
++      "INTEL_JAY_VRT_SLACK",
++      "INTEL_JAY_NO_SIMD32_MRT",
++      "INTEL_PUSH_MAX_REGS",
++      "INTEL_COARSE_Z_FP32",
++      "INTEL_CONST_LSC_CACHE",
++      "INTEL_CONST_LOAD_LATENCY",
++      "INTEL_THREADS_PER_EU_SET",
++      "INTEL_THREADS_PER_EU_MIN",
++      "INTEL_THREADS_PER_EU_SRCHASH",
++   };
++   bool any = false;
++
++   for (unsigned i = 0; i < ARRAY_SIZE(names); i++) {
++      const char *value = os_get_option(names[i]);
++      if (value == NULL || value[0] == '\0')
++         continue;
++
++      fprintf(stderr, "%s%s=%s", any ? " " : "anv test switches: ",
++              names[i], value);
++      any = true;
++   }
++
++   if (any)
++      fprintf(stderr, "\n");
++}
++
+ void
+ anv_shader_init_uuid(struct anv_physical_device *device)
+ {
+@@ -348,6 +388,8 @@ anv_shader_init_uuid(struct anv_physical_device *device)
+    uint8_t blake3[BLAKE3_KEY_LEN];
+    _mesa_blake3_final(&ctx, blake3);
+    memcpy(device->shader_binary_uuid, blake3, sizeof(device->shader_binary_uuid));
++
++   anv_report_test_switches();
+ }
+ 
+ static const struct nir_shader_compiler_options *
+-- 
+2.53.0
+

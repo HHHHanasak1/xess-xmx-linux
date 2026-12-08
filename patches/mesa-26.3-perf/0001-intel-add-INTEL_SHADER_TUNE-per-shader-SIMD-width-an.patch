@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 20:19:27 +0900
+Subject: [PATCH] intel: add INTEL_SHADER_TUNE, per-shader SIMD width and VRT
+ size overrides
+
+A/B tests of one shader need a knob that leaves every other shader alone.
+INTEL_SIMD_DEBUG is global, INTEL_THREADS_PER_EU_SET takes one hash and is
+not part of the cache key.
+
+  INTEL_SHADER_TUNE=<hash>:<opt>[:<opt>...][,<hash>:<opt>...]
+
+<hash> is the 64-bit source hash in hexadecimal, or "all" (also "*") for
+every shader; an entry with a hash wins over the "all" entry. simd=16|32 pins
+the dispatch width of a compute, task or mesh shader inside the range the
+application allows. grf=N or threads=T sets the VRT register file size Jay
+partitions for; Jay spills until the shader fits. hoist, nopack and verbose
+are flags for passes added by later patches.
+
+The text of the variable is hashed into the shader binary UUID, so the
+pipeline cache UUID and the disk cache id change with it and no binary
+compiled under another setting is reused. Every override that fires prints
+one line to stderr.
+
+Downstream test knob, not for upstream.
+---
+ src/intel/compiler/brw/brw_compiler.h |  8 +++
+ src/intel/dev/intel_debug.c           | 95 +++++++++++++++++++++++++++
+ src/intel/dev/intel_debug.h           | 34 ++++++++++
+ src/intel/vulkan/anv_shader_compile.c | 27 ++++++++
+ 4 files changed, 164 insertions(+)
+
+diff --git a/src/intel/compiler/brw/brw_compiler.h b/src/intel/compiler/brw/brw_compiler.h
+index 6d499ae6843..2ca4ee44996 100644
+--- a/src/intel/compiler/brw/brw_compiler.h
++++ b/src/intel/compiler/brw/brw_compiler.h
+@@ -1512,6 +1512,14 @@ intel_vrt_register_file_size(const struct intel_device_info *devinfo,
+       }
+    }
+ 
++   /* Jay only: it spills until the shader fits the size returned here. */
++   const struct intel_shader_tune *tune = intel_shader_tune_lookup(source_hash);
++   if (unlikely(tune != NULL && tune->grf != 0)) {
++      fprintf(stderr, "INTEL_SHADER_TUNE: grf=%u (wanted %u) for "
++              "src_hash=0x%" PRIx64 "\n", tune->grf, vrt_size, source_hash);
++      vrt_size = tune->grf;
++   }
++
+    return vrt_size;
+ }
+ 
+diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
+index 69468b3196e..8b691383a18 100644
+--- a/src/intel/dev/intel_debug.c
++++ b/src/intel/dev/intel_debug.c
+@@ -196,6 +196,99 @@ uint32_t intel_threads_per_eu_set = -1;
+ uint64_t intel_threads_per_eu_srchash = -1;
+ bool intel_force_probe_jay = false;
+ 
++#define INTEL_SHADER_TUNE_MAX 32
++static struct intel_shader_tune shader_tunes[INTEL_SHADER_TUNE_MAX];
++static unsigned num_shader_tunes = 0;
++static uint64_t shader_tune_key = 0;
++
++static void
++parse_shader_tune(const char *str)
++{
++   if (str == NULL || str[0] == '\0')
++      return;
++
++   /* FNV-1a over the text: any change of the variable changes the cache key */
++   uint64_t key = 0xcbf29ce484222325ull;
++   for (const char *c = str; *c; c++)
++      key = (key ^ (uint8_t)*c) * 0x100000001b3ull;
++   shader_tune_key = key ? key : 1;
++
++   char *copy = strdup(str);
++   char *next_entry = NULL;
++   for (char *entry = strtok_r(copy, ",;", &next_entry); entry != NULL;
++        entry = strtok_r(NULL, ",;", &next_entry)) {
++      struct intel_shader_tune t = { 0 };
++      char *next_opt = NULL;
++      char *tok = strtok_r(entry, ":", &next_opt);
++      bool ok = tok != NULL;
++
++      if (ok && (strcmp(tok, "*") == 0 || strcmp(tok, "all") == 0)) {
++         t.any_hash = true;
++      } else if (ok) {
++         char *end = NULL;
++         t.source_hash = strtoull(tok, &end, 16);
++         ok = end != tok && *end == '\0';
++      }
++
++      while (ok && (tok = strtok_r(NULL, ":", &next_opt)) != NULL) {
++         unsigned v = 0;
++         if (sscanf(tok, "simd=%u", &v) == 1) {
++            ok = v == 16 || v == 32;
++            t.simd = v;
++         } else if (sscanf(tok, "grf=%u", &v) == 1) {
++            ok = v >= 32 && v <= 256 && v % 32 == 0 && v != 224;
++            t.grf = v;
++         } else if (sscanf(tok, "threads=%u", &v) == 1) {
++            ok = v >= 4 && v <= 10;
++            t.grf = ok ? ROUND_DOWN_TO(1024 / v, 32) : 0;
++         } else if (strcmp(tok, "hoist") == 0) {
++            t.flags |= INTEL_SHADER_TUNE_HOIST;
++         } else if (strcmp(tok, "nopack") == 0) {
++            t.flags |= INTEL_SHADER_TUNE_NO_PACK;
++         } else if (strcmp(tok, "verbose") == 0) {
++            t.flags |= INTEL_SHADER_TUNE_VERBOSE;
++         } else {
++            ok = false;
++         }
++      }
++
++      if (!ok) {
++         fprintf(stderr, "INTEL_SHADER_TUNE: entry ignored (bad hash or "
++                 "option near \"%s\")\n", tok ? tok : "");
++      } else if (num_shader_tunes == INTEL_SHADER_TUNE_MAX) {
++         fprintf(stderr, "INTEL_SHADER_TUNE: more than %u entries, rest "
++                 "ignored\n", INTEL_SHADER_TUNE_MAX);
++         break;
++      } else {
++         shader_tunes[num_shader_tunes++] = t;
++      }
++   }
++   free(copy);
++}
++
++const struct intel_shader_tune *
++intel_shader_tune_lookup(uint64_t source_hash)
++{
++   const struct intel_shader_tune *any = NULL;
++
++   for (unsigned i = 0; i < num_shader_tunes; i++) {
++      if (shader_tunes[i].any_hash) {
++         if (any == NULL)
++            any = &shader_tunes[i];
++      } else if (shader_tunes[i].source_hash == source_hash) {
++         return &shader_tunes[i];
++      }
++   }
++
++   return any;
++}
++
++uint64_t
++intel_shader_tune_key(void)
++{
++   return shader_tune_key;
++}
++
+ static void
+ process_intel_debug_variable_once(void)
+ {
+@@ -271,6 +364,8 @@ process_intel_debug_variable_once(void)
+                  "range [4, 10]. Ignoring\n", intel_threads_per_eu_min);
+          intel_threads_per_eu_min = -1;
+    }
++
++   parse_shader_tune(os_get_option("INTEL_SHADER_TUNE"));
+ }
+ 
+ static const struct debug_named_value use_jay_options[] = {
+diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
+index 2636091a8f8..4326ef6d8d7 100644
+--- a/src/intel/dev/intel_debug.h
++++ b/src/intel/dev/intel_debug.h
+@@ -151,6 +151,40 @@ extern uint32_t intel_threads_per_eu_min;
+ extern uint32_t intel_threads_per_eu_set;
+ extern uint64_t intel_threads_per_eu_srchash;
+ 
++/* INTEL_SHADER_TUNE: per-shader overrides for A/B tests, keyed by the 64-bit
++ * source hash (the statistic "Source hash"; for a vkd3d-proton shader the
++ * hexadecimal number in its name "<hash>.dxil").
++ *
++ *    INTEL_SHADER_TUNE=<hash>:<opt>[:<opt>...][,<hash>:<opt>...]
++ *
++ * <hash> is hexadecimal (0x optional), or "all" (also "*") for every shader;
++ * an entry with a hash wins over the "all" entry. Options:
++ *    simd=16|32   dispatch width of a compute, task or mesh shader
++ *    grf=N        VRT register file size (32, 64, 96, 128, 160, 192, 256)
++ *    threads=T    the same, given as threads per EU (4..10)
++ *    hoist        run brw_nir_opt_hoist_consumers on this shader
++ *    nopack       keep the int8 quantise/pack sequences as they are
++ *    verbose      report on stderr what the passes above did
++ */
++#define INTEL_SHADER_TUNE_HOIST      (1u << 0)
++#define INTEL_SHADER_TUNE_NO_PACK    (1u << 1)
++#define INTEL_SHADER_TUNE_VERBOSE    (1u << 2)
++
++struct intel_shader_tune {
++   uint64_t source_hash;
++   bool any_hash;
++   uint8_t simd;    /**< 0 = not overridden */
++   uint16_t grf;    /**< 0 = not overridden */
++   uint32_t flags;  /**< INTEL_SHADER_TUNE_* */
++};
++
++/** The overrides for a shader, or NULL. */
++extern const struct intel_shader_tune *
++intel_shader_tune_lookup(uint64_t source_hash);
++
++/** A hash of the whole variable for cache keys, 0 when it is not set. */
++extern uint64_t intel_shader_tune_key(void);
++
+ #define INTEL_SIMD(type, size)        (!!(intel_simd & (DEBUG_ ## type ## _SIMD ## size)))
+ 
+ /* VS, TCS, TES and GS stages are dispatched in one size */
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index 5f240e54a1e..0483f1e50fa 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -309,6 +309,11 @@ anv_shader_init_uuid(struct anv_physical_device *device)
+    const bool emulate_divergent_barriers = device->drirc.debug.emulate_divergent_barriers;
+    _mesa_blake3_update(&ctx, &emulate_divergent_barriers, sizeof(emulate_divergent_barriers));
+ 
++   /* INTEL_SHADER_TUNE changes generated code per shader. */
++   const uint64_t shader_tune = intel_shader_tune_key();
++   if (shader_tune != 0)
++      _mesa_blake3_update(&ctx, &shader_tune, sizeof(shader_tune));
++
+    uint8_t blake3[BLAKE3_KEY_LEN];
+    _mesa_blake3_final(&ctx, blake3);
+    memcpy(device->shader_binary_uuid, blake3, sizeof(device->shader_binary_uuid));
+@@ -954,6 +959,28 @@ anv_fixup_subgroup_size(struct anv_device *device,
+       info->min_subgroup_size = BRW_SUBGROUP_SIZE;
+    }
+ 
++   /* INTEL_SHADER_TUNE=<hash>:simd=N, only inside the range the application
++    * left open.
++    */
++   const struct intel_shader_tune *tune =
++      intel_shader_tune_lookup(shader_data->source_hash);
++   if (tune != NULL && tune->simd != 0) {
++      const bool allowed =
++         device->info->ver >= 20 &&
++         tune->simd >= info->min_subgroup_size &&
++         tune->simd <= info->max_subgroup_size;
++
++      fprintf(stderr, "INTEL_SHADER_TUNE: simd=%u %s for src_hash=0x%" PRIx64
++              " (range %u..%u)\n", tune->simd,
++              allowed ? "set" : "NOT applied", shader_data->source_hash,
++              info->min_subgroup_size, info->max_subgroup_size);
++
++      if (allowed) {
++         info->max_subgroup_size = tune->simd;
++         info->min_subgroup_size = tune->simd;
++      }
++   }
++
+    unsigned local_size = info->workgroup_size[0] *
+                          info->workgroup_size[1] *
+                          info->workgroup_size[2];
+-- 
+2.53.0
+

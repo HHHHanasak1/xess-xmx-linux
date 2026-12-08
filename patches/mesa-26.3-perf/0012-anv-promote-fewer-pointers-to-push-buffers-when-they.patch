@@ -1,0 +1,652 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 20:34:34 +0900
+Subject: [PATCH] anv: promote fewer pointers to push buffers when they cost EU
+ threads
+
+The ranges promoted from push constant pointers (root CBVs of
+vkd3d-proton with anv_promote_cbv_to_push_buffers) are delivered in the
+thread payload. Those registers belong to the uniform part of jay's
+register file and stay there for the whole shader, so the register file
+has to be that much larger. On Xe3 its size decides how many threads an
+EU runs (10 up to 96 registers, 8 with 128, 6 with 160, ...), and many
+shaders of a D3D12 game sit a few registers below such a limit: in the
+frame this was developed on, 20% of the GPU time is in shaders that lose
+two threads to the promotion, by 1 to 8 registers. Measured on Panther
+Lake, the two lost threads cost about as much as 40 to 50 removed SENDs
+gain, so the largest fragment shader got 12% slower with promotion.
+
+With anv_push_pointer_keep_threads, a shader
+that ends up with a register file leaving EU threads unused, and that
+would fit the next smaller one with fewer promoted pointer ranges, is
+lowered and compiled again with exactly that much less promotion. jay
+reports the registers needed before rounding, so one extra compile is
+normally enough (at most three are tried). The attempt with the lowest
+cost in SENDs, counting the lost threads at the measured rate, is kept.
+
+For that, anv_shader_lower_nir() keeps a copy of the NIR, prog_data and
+bind map from before anv_nir_compute_push_layout(), the part of the
+lowering that depends on the push layout moves to
+anv_shader_lower_push_layout(), which takes a limit for the pointer
+ranges, and the back-end call moves to anv_shader_compile_stage().
+
+Nothing changes without the option.
+---
+ src/intel/vulkan/anv_drirc_gen.py             |   3 +
+ src/intel/vulkan/anv_nir.h                    |   6 +
+ .../vulkan/anv_nir_compute_push_layout.c      |  20 +
+ src/intel/vulkan/anv_shader.h                 |   9 +
+ src/intel/vulkan/anv_shader_compile.c         | 468 ++++++++++++++----
+ 5 files changed, 403 insertions(+), 103 deletions(-)
+
+diff --git a/src/intel/vulkan/anv_drirc_gen.py b/src/intel/vulkan/anv_drirc_gen.py
+index b168f8644c2..9213ec7e7d0 100644
+--- a/src/intel/vulkan/anv_drirc_gen.py
++++ b/src/intel/vulkan/anv_drirc_gen.py
+@@ -202,6 +202,9 @@ def declare_options(android_version):
+         B("anv_push_pointer_exact_alignment", False,
+           "Give the loads through realigned push constant pointers (root CBVs) their real offset inside the 256B alignment instead of 256B/0 for every load",
+           c_name="push_pointer_exact_alignment"),
++        B("anv_push_pointer_keep_threads", False,
++          "Promote fewer push constant pointers to push buffers when the registers they take cost the shader EU threads (Xe3+)",
++          c_name="push_pointer_keep_threads"),
+         B("anv_state_cache_perf_fix", False,
+           "Whether COMMON_SLICE_CHICKEN3 bit13 should be programmed to enable BTP+BTI RCC keying",
+           c_name="state_cache_perf_fix"),
+diff --git a/src/intel/vulkan/anv_nir.h b/src/intel/vulkan/anv_nir.h
+index db318a98370..539888c9704 100644
+--- a/src/intel/vulkan/anv_nir.h
++++ b/src/intel/vulkan/anv_nir.h
+@@ -125,6 +125,12 @@ struct anv_nir_push_layout_info {
+    bool mesh_dynamic;
+    bool use_fs_color_offset;
+    bool use_fs_color_map;
++
++   /* Upper bound, in units of 32B, on what the ranges promoted from push
++    * constant pointers (ANV_DESCRIPTOR_SET_PUSH_POINTER) may take in the
++    * thread payload. UINT32_MAX for no other limit than the hardware one.
++    */
++   uint32_t max_pointer_push_length;
+ };
+ 
+ bool anv_nir_shrink_push_constant_ranges(nir_shader *nir);
+diff --git a/src/intel/vulkan/anv_nir_compute_push_layout.c b/src/intel/vulkan/anv_nir_compute_push_layout.c
+index 82db32fd2dc..3b629037826 100644
+--- a/src/intel/vulkan/anv_nir_compute_push_layout.c
++++ b/src/intel/vulkan/anv_nir_compute_push_layout.c
+@@ -718,6 +718,13 @@ anv_nir_compute_push_layout(nir_shader *nir,
+    const unsigned max_push_size =
+       32 * (needs_padding_per_primitive ? 63 : 64);
+ 
++   /* What the promoted pointers may still take, in units of 32B. The ranges
++    * are whole registers, keep it that way when one has to be cut.
++    */
++   const unsigned grf_units = devinfo->grf_size / 32;
++   unsigned pointer_push_left =
++      ROUND_DOWN_TO(MIN2(push_info->max_pointer_push_length, 64), grf_units);
++
+    for (unsigned i = 0; i < 4; i++) {
+       struct anv_push_range *candidate_range = &analysis_ranges[i];
+       if (n_push_ranges >= max_push_buffers)
+@@ -729,6 +736,19 @@ anv_nir_compute_push_layout(nir_shader *nir,
+       if (candidate_range->length == 0)
+          break;
+ 
++      if (candidate_range->set == ANV_DESCRIPTOR_SET_PUSH_POINTER) {
++         candidate_range->length =
++            MIN2(candidate_range->length, pointer_push_left);
++
++         /* Out of pointer budget, the other kinds of ranges are not
++          * concerned.
++          */
++         if (candidate_range->length == 0)
++            continue;
++
++         pointer_push_left -= candidate_range->length;
++      }
++
+       if (candidate_range->set == ANV_DESCRIPTOR_SET_DESCRIPTORS) {
+          assert(candidate_range->index < MAX_SETS);
+          map->pushed_sets |= BITFIELD_BIT(candidate_range->index);
+diff --git a/src/intel/vulkan/anv_shader.h b/src/intel/vulkan/anv_shader.h
+index 7c8b4517c02..d8e00f63047 100644
+--- a/src/intel/vulkan/anv_shader.h
++++ b/src/intel/vulkan/anv_shader.h
+@@ -122,6 +122,15 @@ struct anv_shader_data {
+    const unsigned *code;
+ 
+    debug_archiver *archiver;
++
++   /* Copies taken right before anv_nir_compute_push_layout(), to lower and
++    * compile the shader again with fewer constants promoted to push buffers
++    * (anv_shader_keep_threads()). push_retry_nir is NULL when that is not
++    * going to happen.
++    */
++   nir_shader *push_retry_nir;
++   union brw_any_prog_data push_retry_prog_data;
++   struct anv_pipeline_bind_map push_retry_bind_map;
+ };
+ 
+ VkResult anv_shader_create(struct anv_device *device,
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index 24ad6023039..05d2a13a240 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -346,6 +346,9 @@ anv_shader_init_uuid(struct anv_physical_device *device)
+    const bool push_exact_alignment = anv_push_pointer_exact_alignment(device);
+    _mesa_blake3_update(&ctx, &push_exact_alignment, sizeof(push_exact_alignment));
+ 
++   const bool push_keep_threads = device->drirc.perf.push_pointer_keep_threads;
++   _mesa_blake3_update(&ctx, &push_keep_threads, sizeof(push_keep_threads));
++
+    const uint8_t code_motion = device->drirc.perf.code_motion;
+    _mesa_blake3_update(&ctx, &code_motion, sizeof(code_motion));
+ 
+@@ -1490,6 +1493,30 @@ cleanup_nir(nir_shader *nir)
+    } while (progress);
+ }
+ 
++static void
++anv_shader_lower_push_layout(struct anv_device *device,
++                             struct anv_shader_data *shader_data,
++                             nir_shader *nir,
++                             uint32_t max_pointer_push_length);
++
++/* Whether the shader may be compiled again with fewer constants promoted to
++ * push buffers when the promotion costs it EU threads, see
++ * anv_shader_keep_threads().
++ */
++static bool
++anv_shader_can_limit_push(const struct anv_physical_device *pdevice,
++                          nir_shader *nir)
++{
++   /* Only platforms with a variable register file (VRT) trade registers for
++    * threads, only the stages below promote pointers (see gather_push_data())
++    * and only jay reports the register demand.
++    */
++   return pdevice->drirc.perf.push_pointer_keep_threads &&
++          pdevice->info.ver >= 30 &&
++          nir->info.stage <= MESA_SHADER_FRAGMENT &&
++          intel_use_jay(&pdevice->info, nir);
++}
++
+ static void
+ anv_shader_lower_nir(struct anv_device *device,
+                      void *mem_ctx,
+@@ -1804,6 +1831,35 @@ anv_shader_lower_nir(struct anv_device *device,
+ 
+    NIR_PASS(_, nir, anv_nir_shrink_push_constant_ranges);
+ 
++   /* Keep what is needed to lower and compile again with fewer constants
++    * promoted to push buffers, see anv_shader_keep_threads().
++    */
++   if (anv_shader_can_limit_push(pdevice, nir)) {
++      shader_data->push_retry_nir = nir_shader_clone(mem_ctx, nir);
++      shader_data->push_retry_prog_data = shader_data->prog_data;
++      shader_data->push_retry_bind_map = shader_data->bind_map;
++   }
++
++   anv_shader_lower_push_layout(device, shader_data, nir, UINT32_MAX);
++}
++
++/* The last part of anv_shader_lower_nir(): everything that depends on what
++ * is delivered as push constants.
++ *
++ * max_pointer_push_length bounds, in units of 32B, what the ranges promoted
++ * from push constant pointers may take (UINT32_MAX for no limit).
++ */
++static void
++anv_shader_lower_push_layout(struct anv_device *device,
++                             struct anv_shader_data *shader_data,
++                             nir_shader *nir,
++                             uint32_t max_pointer_push_length)
++{
++   const struct anv_physical_device *pdevice = device->physical;
++   struct anv_descriptor_set_layout * const *set_layouts =
++      (struct anv_descriptor_set_layout * const *) shader_data->info->set_layouts;
++   const uint32_t set_layout_count = shader_data->info->set_layout_count;
++
+    NIR_PASS(_, nir, anv_nir_compute_push_layout,
+                pdevice, shader_data->key.base.robust_flags,
+                &(struct anv_nir_push_layout_info) {
+@@ -1822,6 +1878,7 @@ anv_shader_lower_nir(struct anv_device *device,
+                                            shader_data->bind_map.surface_count > 0 &&
+                                            shader_data->bind_map.surface_to_descriptor[0].set == ANV_DESCRIPTOR_SET_COLOR_ATTACHMENTS &&
+                                            shader_data->fs_color_map == NULL,
++                  .max_pointer_push_length = max_pointer_push_length,
+                },
+                &shader_data->key.base,
+                &shader_data->prog_data.base,
+@@ -2321,6 +2378,300 @@ anv_shader_compile_jay(const struct intel_device_info *devinfo, void *mem_ctx,
+    return main_bin;
+ }
+ 
++/* Run the back-end compiler on one lowered shader. The results are left in
++ * shader_data (code, statistics, prog_data, bind_map).
++ */
++static bool
++anv_shader_compile_stage(struct anv_device *device,
++                         void *mem_ctx,
++                         struct anv_shader_data *shader_data,
++                         struct anv_shader_data *prev_shader_data,
++                         const char **error_str)
++{
++   const struct brw_compiler *compiler = device->physical->compiler;
++   const struct intel_device_info *devinfo = compiler->devinfo;
++   nir_shader *nir = shader_data->info->nir;
++
++   shader_data->num_stats = 1;
++
++   struct brw_compile_params params = {
++      .mem_ctx = mem_ctx,
++      .nir = nir,
++      .key = &shader_data->key.base,
++      .prog_data = &shader_data->prog_data.base,
++      .stats = shader_data->stats,
++      .log_data = device,
++      .archiver = shader_data->archiver,
++   };
++
++   switch (shader_data->info->stage) {
++   case MESA_SHADER_VERTEX:
++   case MESA_SHADER_GEOMETRY:
++   case MESA_SHADER_TASK:
++   case MESA_SHADER_COMPUTE:
++      /* Nothing to do. */
++      break;
++   case MESA_SHADER_TESS_CTRL:
++      shader_data->key.tcs.outputs_written = nir->info.outputs_written;
++      shader_data->key.tcs.patch_outputs_written =
++         nir->info.patch_outputs_written;
++      break;
++   case MESA_SHADER_TESS_EVAL:
++      populate_compile_params_tes(&params, shader_data,
++                                  prev_shader_data);
++      break;
++   case MESA_SHADER_MESH:
++      populate_compile_params_mesh(&params, shader_data,
++                                   prev_shader_data);
++      break;
++   case MESA_SHADER_FRAGMENT:
++      populate_compile_params_fs(&params, shader_data, prev_shader_data);
++      break;
++   case MESA_SHADER_RAYGEN:
++   case MESA_SHADER_ANY_HIT:
++   case MESA_SHADER_CLOSEST_HIT:
++   case MESA_SHADER_MISS:
++   case MESA_SHADER_INTERSECTION:
++   case MESA_SHADER_CALLABLE:
++      populate_compile_params_bs(&params, devinfo, mem_ctx,
++                                 shader_data);
++      break;
++   default:
++      UNREACHABLE("Invalid graphics shader stage");
++   }
++
++   shader_data->prog_data.base.source_hash = shader_data->source_hash;
++
++   if (intel_use_jay(devinfo, nir)) {
++      struct jay_shader_bin *bin =
++         anv_shader_compile_jay(devinfo, mem_ctx, nir, &params, shader_data);
++
++      shader_data->code = bin->kernel;
++      for (unsigned i = 0; i < 3; i++)
++         shader_data->stats[i] = bin->stats[i];
++
++      if (mesa_shader_stage_uses_workgroup(nir->info.stage)) {
++         struct brw_cs_prog_data *prog_data =
++            (struct brw_cs_prog_data *)params.prog_data;
++         prog_data->local_size[0] = nir->info.workgroup_size[0];
++         prog_data->local_size[1] = nir->info.workgroup_size[1];
++         prog_data->local_size[2] = nir->info.workgroup_size[2];
++      }
++   } else {
++      const bool has_resume_shaders =
++         mesa_shader_stage_is_rt(nir->info.stage) &&
++         params.bs.num_resume_shaders > 0;
++
++      set_debug_archive_filename(shader_data, has_resume_shaders, -1);
++
++      shader_data->code = brw_compile(compiler, &params);
++   }
++
++   /* The compiler should not alter this. */
++   assert(shader_data->prog_data.base.source_hash == shader_data->source_hash);
++
++   if (shader_data->info->stage == MESA_SHADER_FRAGMENT) {
++      shader_data->num_stats =
++         (uint32_t)!!shader_data->prog_data.fs.dispatch_multi +
++         (uint32_t)shader_data->prog_data.fs.dispatch_8 +
++         (uint32_t)shader_data->prog_data.fs.dispatch_16 +
++         (uint32_t)shader_data->prog_data.fs.dispatch_32;
++      assert(shader_data->num_stats <= ARRAY_SIZE(shader_data->stats));
++
++      /* Update the push constant padding range now that we know the amount
++       * of per-primitive data delivered in the payload.
++       */
++      for (unsigned i = 0; i < ARRAY_SIZE(shader_data->bind_map.push_ranges); i++) {
++         if (shader_data->bind_map.push_ranges[i].set ==
++             ANV_DESCRIPTOR_SET_PER_PRIM_PADDING) {
++            shader_data->bind_map.push_ranges[i].length = MAX2(
++               shader_data->prog_data.fs.num_per_primitive_inputs / 2,
++               shader_data->bind_map.push_ranges[i].length);
++            break;
++         }
++      }
++   }
++
++   *error_str = params.error_str;
++
++   return shader_data->code != NULL;
++}
++
++/* What a compile attempt leaves in anv_shader_data. */
++struct anv_shader_attempt {
++   nir_shader *nir;
++   union brw_any_prog_data prog_data;
++   struct anv_pipeline_bind_map bind_map;
++   struct anv_push_descriptor_info push_desc_info;
++   const unsigned *code;
++   uint32_t num_stats;
++   struct genisa_stats stats[3];
++};
++
++static void
++anv_shader_attempt_save(struct anv_shader_attempt *attempt,
++                        const struct anv_shader_data *shader_data)
++{
++   attempt->nir = shader_data->info->nir;
++   attempt->prog_data = shader_data->prog_data;
++   attempt->bind_map = shader_data->bind_map;
++   attempt->push_desc_info = shader_data->push_desc_info;
++   attempt->code = shader_data->code;
++   attempt->num_stats = shader_data->num_stats;
++   typed_memcpy(attempt->stats, shader_data->stats,
++                ARRAY_SIZE(attempt->stats));
++}
++
++static void
++anv_shader_attempt_restore(struct anv_shader_data *shader_data,
++                           const struct anv_shader_attempt *attempt)
++{
++   shader_data->info->nir = attempt->nir;
++   shader_data->prog_data = attempt->prog_data;
++   shader_data->bind_map = attempt->bind_map;
++   shader_data->push_desc_info = attempt->push_desc_info;
++   shader_data->code = attempt->code;
++   shader_data->num_stats = attempt->num_stats;
++   typed_memcpy(shader_data->stats, attempt->stats,
++                ARRAY_SIZE(attempt->stats));
++}
++
++/* Statistics of the executable with the largest register file: with several
++ * SIMD variants this is the one that sets the VRT size of the shader.
++ */
++static const struct genisa_stats *
++anv_shader_vrt_stats(const struct anv_shader_data *shader_data)
++{
++   const struct genisa_stats *stats = &shader_data->stats[0];
++   for (uint32_t i = 1; i < shader_data->num_stats; i++) {
++      if (shader_data->stats[i].vrt_size > stats->vrt_size)
++         stats = &shader_data->stats[i];
++   }
++   return stats;
++}
++
++/* Size of the ranges promoted from push constant pointers, in units of 32B */
++static unsigned
++anv_shader_pointer_push_length(const struct anv_shader_data *shader_data)
++{
++   unsigned length = 0;
++   for (unsigned i = 0; i < ARRAY_SIZE(shader_data->bind_map.push_ranges); i++) {
++      const struct anv_push_range *range = &shader_data->bind_map.push_ranges[i];
++      if (range->set == ANV_DESCRIPTOR_SET_PUSH_POINTER)
++         length += range->length;
++   }
++   return length;
++}
++
++/* Rough cost of a compile attempt in SENDs, to weigh loads against threads.
++ *
++ * A promoted constant saves a load in every thread but takes a register for
++ * the whole shader, and on Xe3 the register file size sets the number of
++ * threads an EU runs (10 up to 96 registers, 8 with 128, 6 with 160, 5 with
++ * 192, 4 with 256). Measured on Panther Lake with fragment shaders that issue
++ * around a hundred SENDs, going from 10 to 8 threads cost about as much time
++ * as 40 to 50 fewer SENDs gained. Scale that with the inverse of the thread
++ * count: 0 for 10 threads, 45 for 8, 120 for 6, 180 for 5, 270 for 4.
++ */
++static unsigned
++anv_shader_attempt_cost(const struct anv_shader_data *shader_data)
++{
++   const struct genisa_stats *stats = anv_shader_vrt_stats(shader_data);
++
++   return stats->sends + 1800 / MAX2(stats->vrt_threads, 1) - 180;
++}
++
++/* Promoting constants to push buffers (see anv_nir_compute_push_layout())
++ * takes payload registers. When the registers this adds push the shader into
++ * a larger register file, it runs on fewer threads per EU, which costs more
++ * than the removed loads save unless there were many of them.
++ *
++ * So when a shader got a register file that leaves EU threads unused, and
++ * giving up some of the promoted pointer ranges would be enough to fit the
++ * next smaller one, lower and compile it again with just that much less
++ * promotion. The compiler reports the registers the shader needs before the
++ * rounding, so one more compile is normally enough. The cheapest attempt
++ * wins, see anv_shader_attempt_cost().
++ */
++static bool
++anv_shader_keep_threads(struct anv_device *device,
++                        void *mem_ctx,
++                        struct anv_shader_data *shader_data,
++                        struct anv_shader_data *prev_shader_data,
++                        const struct shader_info *linked_info,
++                        const char **error_str)
++{
++   const struct intel_device_info *devinfo = device->info;
++   const unsigned grf_units = devinfo->grf_size / 32;
++   const unsigned max_threads = intel_max_vrt_threads(devinfo, 32);
++
++   struct anv_shader_attempt *best = ralloc(mem_ctx, struct anv_shader_attempt);
++   anv_shader_attempt_save(best, shader_data);
++   unsigned best_cost = anv_shader_attempt_cost(shader_data);
++
++   for (unsigned tries = 0; tries < 3; tries++) {
++      const struct genisa_stats *stats = anv_shader_vrt_stats(shader_data);
++      const unsigned pointer_length =
++         anv_shader_pointer_push_length(shader_data);
++
++      /* All the threads already, or nothing to give up. */
++      if (stats->vrt_threads >= max_threads || pointer_length == 0)
++         break;
++
++      /* VRT sizes are multiples of 32 registers up to 192, then 256. */
++      const unsigned smaller_vrt_size =
++         stats->vrt_size > 192 ? 192 : stats->vrt_size - 32;
++      if (stats->max_live_registers <= smaller_vrt_size)
++         break;
++
++      /* The pushed registers come on top of everything else (the payload
++       * section of the register file cannot be used for anything else that
++       * matters), so this is how much has to go. If that is more than the
++       * promoted pointers take, they are not what keeps the shader from the
++       * smaller register file.
++       */
++      const unsigned over_length =
++         (stats->max_live_registers - smaller_vrt_size) * grf_units;
++      if (over_length > pointer_length)
++         break;
++
++      nir_shader *nir = nir_shader_clone(mem_ctx, shader_data->push_retry_nir);
++      nir->info.inputs_read = linked_info->inputs_read;
++      nir->info.outputs_written = linked_info->outputs_written;
++      nir->info.patch_inputs_read = linked_info->patch_inputs_read;
++      nir->info.patch_outputs_written = linked_info->patch_outputs_written;
++
++      shader_data->info->nir = nir;
++      shader_data->prog_data = shader_data->push_retry_prog_data;
++      shader_data->bind_map = shader_data->push_retry_bind_map;
++
++      anv_shader_lower_push_layout(device, shader_data, nir,
++                                   pointer_length - over_length);
++      anv_nir_apply_shader_workarounds(nir);
++
++      if (!anv_shader_compile_stage(device, mem_ctx, shader_data,
++                                    prev_shader_data, error_str)) {
++         /* The first attempt is still good. */
++         break;
++      }
++
++      const unsigned cost = anv_shader_attempt_cost(shader_data);
++      if (cost < best_cost) {
++         anv_shader_attempt_save(best, shader_data);
++         best_cost = cost;
++      }
++
++      /* Nothing was given up, another round would not either. */
++      if (anv_shader_pointer_push_length(shader_data) >= pointer_length)
++         break;
++   }
++
++   anv_shader_attempt_restore(shader_data, best);
++   *error_str = NULL;
++
++   return true;
++}
++
+ static VkResult
+ anv_shader_compile(struct vk_device *vk_device,
+                    uint32_t shader_count,
+@@ -2535,114 +2886,25 @@ anv_shader_compile(struct vk_device *vk_device,
+       struct anv_shader_data *shader_data = &shaders_data[s];
+       struct anv_shader_data *prev_shader_data =
+          s > 0 ? &shaders_data[s - 1] : NULL;
++      const char *error_str = NULL;
+ 
+-      const struct brw_compiler *compiler = device->physical->compiler;
+-      const struct intel_device_info *devinfo = compiler->devinfo;
+-      nir_shader *nir = shader_data->info->nir;
+-
+-      shader_data->num_stats = 1;
+-
+-      struct brw_compile_params params = {
+-         .mem_ctx = mem_ctx,
+-         .nir = nir,
+-         .key = &shader_data->key.base,
+-         .prog_data = &shader_data->prog_data.base,
+-         .stats = shader_data->stats,
+-         .log_data = device,
+-         .archiver = shader_data->archiver,
+-      };
+-
+-      switch (shader_data->info->stage) {
+-      case MESA_SHADER_VERTEX:
+-      case MESA_SHADER_GEOMETRY:
+-      case MESA_SHADER_TASK:
+-      case MESA_SHADER_COMPUTE:
+-         /* Nothing to do. */
+-         break;
+-      case MESA_SHADER_TESS_CTRL:
+-         shader_data->key.tcs.outputs_written = nir->info.outputs_written;
+-         shader_data->key.tcs.patch_outputs_written =
+-            nir->info.patch_outputs_written;
+-         break;
+-      case MESA_SHADER_TESS_EVAL:
+-         populate_compile_params_tes(&params, shader_data,
+-                                     prev_shader_data);
+-         break;
+-      case MESA_SHADER_MESH:
+-         populate_compile_params_mesh(&params, shader_data,
+-                                      prev_shader_data);
+-         break;
+-      case MESA_SHADER_FRAGMENT:
+-         populate_compile_params_fs(&params, shader_data, prev_shader_data);
+-         break;
+-      case MESA_SHADER_RAYGEN:
+-      case MESA_SHADER_ANY_HIT:
+-      case MESA_SHADER_CLOSEST_HIT:
+-      case MESA_SHADER_MISS:
+-      case MESA_SHADER_INTERSECTION:
+-      case MESA_SHADER_CALLABLE:
+-         populate_compile_params_bs(&params, devinfo, mem_ctx,
+-                                    shader_data);
+-         break;
+-      default:
+-         UNREACHABLE("Invalid graphics shader stage");
+-      }
+-
+-      shader_data->prog_data.base.source_hash = shader_data->source_hash;
+-
+-      if (intel_use_jay(devinfo, nir)) {
+-         struct jay_shader_bin *bin =
+-            anv_shader_compile_jay(devinfo, mem_ctx, nir, &params, shader_data);
+-
+-         shader_data->code = bin->kernel;
+-         for (unsigned i = 0; i < 3; i++)
+-            shader_data->stats[i] = bin->stats[i];
+-
+-         if (mesa_shader_stage_uses_workgroup(nir->info.stage)) {
+-            struct brw_cs_prog_data *prog_data =
+-               (struct brw_cs_prog_data *)params.prog_data;
+-            prog_data->local_size[0] = nir->info.workgroup_size[0];
+-            prog_data->local_size[1] = nir->info.workgroup_size[1];
+-            prog_data->local_size[2] = nir->info.workgroup_size[2];
+-         }
+-      } else {
+-         const bool has_resume_shaders =
+-            mesa_shader_stage_is_rt(nir->info.stage) &&
+-            params.bs.num_resume_shaders > 0;
+-
+-         set_debug_archive_filename(shader_data, has_resume_shaders, -1);
+-
+-         shader_data->code = brw_compile(compiler, &params);
+-      }
+-
+-      /* The compiler should not alter this. */
+-      assert(shader_data->prog_data.base.source_hash == shader_data->source_hash);
++      /* What the stage reads and writes as the linking left it, before the
++       * compiler works on the NIR.
++       */
++      const struct shader_info linked_info = shader_data->info->nir->info;
+ 
+-      if (shader_data->info->stage == MESA_SHADER_FRAGMENT) {
+-         shader_data->num_stats =
+-            (uint32_t)!!shader_data->prog_data.fs.dispatch_multi +
+-            (uint32_t)shader_data->prog_data.fs.dispatch_8 +
+-            (uint32_t)shader_data->prog_data.fs.dispatch_16 +
+-            (uint32_t)shader_data->prog_data.fs.dispatch_32;
+-         assert(shader_data->num_stats <= ARRAY_SIZE(shader_data->stats));
++      bool compiled = anv_shader_compile_stage(device, mem_ctx, shader_data,
++                                               prev_shader_data, &error_str);
+ 
+-         /* Update the push constant padding range now that we know the amount
+-          * of per-primitive data delivered in the payload.
+-          */
+-         for (unsigned i = 0; i < ARRAY_SIZE(shader_data->bind_map.push_ranges); i++) {
+-            if (shader_data->bind_map.push_ranges[i].set ==
+-                ANV_DESCRIPTOR_SET_PER_PRIM_PADDING) {
+-               shader_data->bind_map.push_ranges[i].length = MAX2(
+-                  shader_data->prog_data.fs.num_per_primitive_inputs / 2,
+-                  shader_data->bind_map.push_ranges[i].length);
+-               break;
+-            }
+-         }
++      if (compiled && shader_data->push_retry_nir != NULL) {
++         compiled = anv_shader_keep_threads(device, mem_ctx, shader_data,
++                                            prev_shader_data, &linked_info,
++                                            &error_str);
+       }
+ 
+-      if (shader_data->code == NULL) {
+-         if (params.error_str)
+-            result = vk_errorf(device, VK_ERROR_UNKNOWN, "%s", params.error_str);
++      if (!compiled) {
++         if (error_str)
++            result = vk_errorf(device, VK_ERROR_UNKNOWN, "%s", error_str);
+          else
+             result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+          goto end;
+-- 
+2.53.0
+

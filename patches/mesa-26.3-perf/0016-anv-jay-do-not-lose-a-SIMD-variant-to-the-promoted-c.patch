@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 21:08:41 +0900
+Subject: [PATCH] anv, jay: do not lose a SIMD variant to the promoted
+ constants either
+
+jay compiles a fragment shader for several SIMD widths and drops a wider
+variant when its register file is larger than what runs all the EU
+threads and larger than that of the narrower one. The registers taken by
+the promoted constants (and by the ones loaded ahead of their use) do
+that to shaders whose SIMD32 variant fits just below the limit: with
+anv_promote_cbv_to_push_buffers, 78 of the 284 fragment shaders with a
+SIMD32 variant in the frame this was developed on lose it.
+
+jay now reports the statistics of the variants it discarded for their
+register file after those of the ones it kept, and
+anv_shader_keep_threads() treats a discarded wider variant like lost
+threads: if giving up as many registers of promotion as the variant
+missed the limit by is possible, or else not moving the loads, it
+compiles again. An attempt that keeps a wider variant wins over one
+that does not.
+---
+ src/intel/compiler/jay/jay_from_nir.c |  17 ++++
+ src/intel/vulkan/anv_shader_compile.c | 111 ++++++++++++++++++++------
+ 2 files changed, 105 insertions(+), 23 deletions(-)
+
+diff --git a/src/intel/compiler/jay/jay_from_nir.c b/src/intel/compiler/jay/jay_from_nir.c
+index 1bc3a3f4386..6ee7e073fe9 100644
+--- a/src/intel/compiler/jay/jay_from_nir.c
++++ b/src/intel/compiler/jay/jay_from_nir.c
+@@ -5367,6 +5367,14 @@ jay_compile(const struct intel_device_info *devinfo,
+       }
+    }
+ 
++   /* Statistics of the variants that are discarded below because of their
++    * register file size. They are reported after those of the variants that
++    * are kept (see the end of the function), for a caller that can change
++    * what the shader needs and compile again.
++    */
++   struct genisa_stats discarded_stats[ARRAY_SIZE(variants)];
++   unsigned num_discarded = 0;
++
+    /* Discard variants with poor VRT occupancy */
+    if (devinfo->ver >= 30) {
+       bool selected = false;
+@@ -5378,6 +5386,9 @@ jay_compile(const struct intel_device_info *devinfo,
+          if ((variants[i].bin->stats[0].vrt_size > best_vrt_size &&
+               variants[i].bin->stats[0].vrt_size > vrt_threshold) ||
+              (orig_nir->info.stage != MESA_SHADER_FRAGMENT && selected)) {
++            if (!selected)
++               discarded_stats[num_discarded++] = variants[i].bin->stats[0];
++
+             ralloc_free(variants[i].bin);
+             variants[i].bin = NULL;
+          } else {
+@@ -5510,5 +5521,11 @@ jay_compile(const struct intel_device_info *devinfo,
+       prog_data->base.const_data_size = orig_nir->constant_data_size;
+    }
+ 
++   /* The wider variants that did not make it, widest first. Their dispatch
++    * width tells them apart from the entries that were never filled.
++    */
++   for (unsigned i = 0; i < num_discarded && s < ARRAY_SIZE(bin->stats); i++)
++      bin->stats[s++] = discarded_stats[i];
++
+    return bin;
+ }
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index 920465f5a62..ae5c60d6a8e 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -2586,6 +2586,16 @@ anv_shader_vrt_stats(const struct anv_shader_data *shader_data)
+    return stats;
+ }
+ 
++/* Widest SIMD variant the shader ended up with */
++static unsigned
++anv_shader_widest_simd(const struct anv_shader_data *shader_data)
++{
++   unsigned width = 0;
++   for (uint32_t i = 0; i < shader_data->num_stats; i++)
++      width = MAX2(width, shader_data->stats[i].dispatch_width);
++   return width;
++}
++
+ /* Size of the ranges promoted from push constant pointers, in units of 32B */
+ static unsigned
+ anv_shader_pointer_push_length(const struct anv_shader_data *shader_data)
+@@ -2617,27 +2627,44 @@ anv_shader_attempt_cost(const struct anv_shader_data *shader_data)
+    return stats->sends + 1800 / MAX2(stats->vrt_threads, 1) - 180;
+ }
+ 
++/* An attempt that keeps a wider SIMD variant is better whatever the rest:
++ * what the constants are doing must not take that away. Then the cost.
++ */
++static bool
++anv_shader_attempt_is_better(const struct anv_shader_data *shader_data,
++                             unsigned best_simd, unsigned best_cost)
++{
++   const unsigned simd = anv_shader_widest_simd(shader_data);
++
++   return simd > best_simd ||
++          (simd == best_simd &&
++           anv_shader_attempt_cost(shader_data) < best_cost);
++}
++
+ /* Promoting constants to push buffers (see anv_nir_compute_push_layout())
+  * takes payload registers, and loading the ones that are left ahead of their
+  * use (see anv_nir_opt_pointer_block_loads()) keeps them in registers for
+- * longer. When this pushes the shader into a larger register file, it runs
+- * on fewer threads per EU, which costs more than the removed loads save
+- * unless there were many of them.
++ * longer. When this pushes the shader, or one of its SIMD variants, into a
++ * larger register file, it runs on fewer threads per EU or the compiler
++ * drops the variant. Both cost more than the removed loads save, unless
++ * there were many of them.
+  *
+- * So when a shader got a register file that leaves EU threads unused, lower
+- * and compile it again with less of that:
++ * So when a shader got a register file that leaves EU threads unused, or
++ * lost a SIMD variant to its register file, lower and compile it again with
++ * less of that:
+  *
+  *    - with exactly as much less promotion as it takes to fit the next
+  *      smaller register file, if the promoted ranges are large enough for
+  *      that. The pushed registers come on top of everything else (the
+  *      payload section of the register file cannot be reused for what the
+- *      shader is short of) and the compiler reports the registers it needs
+- *      before the rounding, so one more compile is normally enough.
++ *      shader is short of) and the compiler reports the registers each
++ *      variant needs before the rounding, so one more compile is normally
++ *      enough.
+  *
+  *    - otherwise without moving the loads.
+  *
+- * At most three more compiles are tried, the cheapest attempt wins (see
+- * anv_shader_attempt_cost()).
++ * At most three more compiles are tried and the best attempt wins (see
++ * anv_shader_attempt_is_better()).
+  */
+ static bool
+ anv_shader_keep_threads(struct anv_device *device,
+@@ -2651,8 +2678,15 @@ anv_shader_keep_threads(struct anv_device *device,
+    const unsigned grf_units = devinfo->grf_size / 32;
+    const unsigned max_threads = intel_max_vrt_threads(devinfo, 32);
+ 
++   /* Largest register file that still runs all the threads. */
++   unsigned full_vrt_size = 32;
++   while (full_vrt_size < 256 &&
++          intel_max_vrt_threads(devinfo, full_vrt_size + 32) >= max_threads)
++      full_vrt_size += 32;
++
+    struct anv_shader_attempt *best = ralloc(mem_ctx, struct anv_shader_attempt);
+    anv_shader_attempt_save(best, shader_data);
++   unsigned best_simd = anv_shader_widest_simd(shader_data);
+    unsigned best_cost = anv_shader_attempt_cost(shader_data);
+ 
+    uint32_t max_pointer_push_length = UINT32_MAX;
+@@ -2663,21 +2697,52 @@ anv_shader_keep_threads(struct anv_device *device,
+       const struct genisa_stats *stats = anv_shader_vrt_stats(shader_data);
+       const unsigned pointer_length =
+          anv_shader_pointer_push_length(shader_data);
++      const unsigned widest_simd = anv_shader_widest_simd(shader_data);
+ 
+-      /* All the threads already. */
+-      if (stats->vrt_threads >= max_threads)
+-         break;
++      /* By how many registers the shader misses the next smaller register
++       * file (VRT sizes are multiples of 32 registers up to 192, then 256),
++       * if it does not run all the threads.
++       */
++      unsigned over = 0;
++      if (stats->vrt_threads < max_threads) {
++         const unsigned smaller_vrt_size =
++            stats->vrt_size > 192 ? 192 : stats->vrt_size - 32;
++         if (stats->max_live_registers > smaller_vrt_size)
++            over = stats->max_live_registers - smaller_vrt_size;
++      }
++
++      /* By how many registers a wider SIMD variant missed the register file
++       * it would have been kept with. The statistics of the variants the
++       * compiler discarded for their register file come after the ones it
++       * kept.
++       */
++      unsigned variant_over = 0;
++      for (unsigned i = shader_data->num_stats;
++           i < ARRAY_SIZE(shader_data->stats); i++) {
++         const struct genisa_stats *discarded = &shader_data->stats[i];
++         if (discarded->dispatch_width <= widest_simd ||
++             discarded->max_live_registers <= full_vrt_size)
++            continue;
+ 
+-      /* VRT sizes are multiples of 32 registers up to 192, then 256. */
+-      const unsigned smaller_vrt_size =
+-         stats->vrt_size > 192 ? 192 : stats->vrt_size - 32;
+-      if (stats->max_live_registers <= smaller_vrt_size)
++         const unsigned missed =
++            discarded->max_live_registers - full_vrt_size;
++         variant_over = variant_over ? MIN2(variant_over, missed) : missed;
++      }
++
++      if (over == 0 && variant_over == 0)
+          break;
+ 
+-      const unsigned over_length =
+-         (stats->max_live_registers - smaller_vrt_size) * grf_units;
+-      if (pointer_length > 0 && over_length <= pointer_length) {
+-         max_pointer_push_length = pointer_length - over_length;
++      /* Give up as much promotion as the largest of the two that the
++       * promoted ranges can pay for.
++       */
++      unsigned give_up = 0;
++      if (over * grf_units <= pointer_length)
++         give_up = over * grf_units;
++      if (variant_over * grf_units <= pointer_length)
++         give_up = MAX2(give_up, variant_over * grf_units);
++
++      if (give_up > 0) {
++         max_pointer_push_length = pointer_length - give_up;
+       } else if (speculate_pointer_loads) {
+          speculate_pointer_loads = false;
+       } else {
+@@ -2717,10 +2782,10 @@ anv_shader_keep_threads(struct anv_device *device,
+          break;
+       }
+ 
+-      const unsigned cost = anv_shader_attempt_cost(shader_data);
+-      if (cost < best_cost) {
++      if (anv_shader_attempt_is_better(shader_data, best_simd, best_cost)) {
+          anv_shader_attempt_save(best, shader_data);
+-         best_cost = cost;
++         best_simd = anv_shader_widest_simd(shader_data);
++         best_cost = anv_shader_attempt_cost(shader_data);
+       }
+    }
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 22:32:25 +0900
+Subject: [PATCH] nir/opt_uub: ior with a disjoint constant to iadd behind
+ INTEL_SHADER_TUNE oradd
+
+Downstream experiment for the xess-xmx-linux test driver, not for upstream.
+
+ior(a, #c) -> iadd(a, #c) when every set bit of c is a known zero bit of
+a (nir_def_num_lsb_zero): no carries, the value is the same. Only done when
+all users are additions or left shifts by a constant, the places from
+which the constant can move on to the offset of a load or store; every
+other user keeps its ior, which keeps the change away from bit packing
+code.
+
+Shared-memory indices of the form ((x << 2) | k) << 2 and (x << 3 | k) + y
+become one base plus a constant, so the load/store vectorizer can merge
+neighbouring accesses (compute shader bb52017bff22c692: 75 -> 54 sends).
+Without the restriction on the users the rule touches 582 executables of
+the Wuthering Waves corpus instead of 33, for the same result.
+
+Rule of the codegen-bundle series (its patch 3). There it was always on;
+here it is nir_opt_uub_options::ior_to_iadd, which brw sets for shaders
+with INTEL_SHADER_TUNE=<hash|all>:oradd. Without it the pass is the one of
+unpatched Mesa.
+
+"idx" is short for the three index math rules: andnot, shradd, oradd.
+---
+ src/compiler/nir/nir.h           |  5 +++
+ src/compiler/nir/nir_opt_uub.c   | 62 ++++++++++++++++++++++++++++++++
+ src/intel/compiler/brw/brw_nir.c |  1 +
+ src/intel/dev/intel_debug.c      |  6 ++++
+ src/intel/dev/intel_debug.h      |  3 ++
+ 5 files changed, 77 insertions(+)
+
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+index dc63d16e52b..ce7baf4700a 100644
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -7298,8 +7298,13 @@ typedef struct {
+     *
+     * shr_add_const: ushr(iadd(a, #c), #s) -> iadd(ushr(a, #s), #(c >> s))
+     * when the low s bits of c are zero and a + c cannot wrap.
++    *
++    * ior_to_iadd: ior(a, #c) -> iadd(a, #c) when every set bit of c is a
++    * known zero bit of a and all users are additions or constant left
++    * shifts (index math).
+     */
+    bool shr_add_const;
++   bool ior_to_iadd;
+ } nir_opt_uub_options;
+ 
+ bool nir_opt_uub(nir_shader *shader, const nir_opt_uub_options *options);
+diff --git a/src/compiler/nir/nir_opt_uub.c b/src/compiler/nir/nir_opt_uub.c
+index 1b65d750df2..43b869af80b 100644
+--- a/src/compiler/nir/nir_opt_uub.c
++++ b/src/compiler/nir/nir_opt_uub.c
+@@ -670,6 +670,64 @@ src_is_const(nir_src *src, void *data)
+    return nir_src_is_const(*src);
+ }
+ 
++/* True if the only users of def are additions and left shifts by a constant,
++ * the two places from which a constant term can move on: reassociation, and
++ * (a + #b) << #c -> (a << c) + (b << c).
++ */
++static bool
++only_used_by_iadd_or_ishl(nir_def *def)
++{
++   nir_foreach_use_including_if(use, def) {
++      if (nir_src_is_if(use))
++         return false;
++
++      nir_instr *use_instr = nir_src_use_instr(use);
++      if (use_instr->type != nir_instr_type_alu)
++         return false;
++
++      nir_alu_instr *use_alu = nir_instr_as_alu(use_instr);
++      if (use_alu->op == nir_op_iadd)
++         continue;
++
++      if (use_alu->op == nir_op_ishl && use_alu->src[0].src.ssa == def &&
++          nir_src_is_const(use_alu->src[1].src))
++         continue;
++
++      return false;
++   }
++
++   return true;
++}
++
++/* ior(a, #c) -> iadd(a, #c) if every bit of c is known to be zero in a: there
++ * are no carries, so both give the same value. An index like (x << 3 | k) + y
++ * or ((x << 2) | k) << 2 then shows its constant to the reassociation rules
++ * and to nir_opt_offsets. Other users keep the ior.
++ *
++ * Only with nir_opt_uub_options::ior_to_iadd.
++ */
++static bool
++opt_uub_ior_to_iadd(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
++{
++   if (!state->options->ior_to_iadd)
++      return false;
++
++   nir_scalar src, c;
++   if (!get_src_and_const(alu, &src, &c, NULL))
++      return false;
++
++   uint64_t cv = nir_scalar_as_uint(c);
++   if (cv == 0 || num_lsb_zero(state, src) < util_last_bit64(cv))
++      return false;
++
++   if (!only_used_by_iadd_or_ishl(&alu->def))
++      return false;
++
++   b->cursor = nir_before_instr(&alu->instr);
++   nir_def_replace(&alu->def, nir_iadd_imm(b, nir_mov_scalar(b, src), cv));
++   return true;
++}
++
+ static bool
+ opt_uub(nir_builder *b, nir_alu_instr *alu, void *data)
+ {
+@@ -699,6 +757,10 @@ opt_uub(nir_builder *b, nir_alu_instr *alu, void *data)
+          return opt_uub_iand(b, alu, state);
+       FALLTHROUGH;
+    case nir_op_ior:
++      if (alu->op == nir_op_ior && alu->def.bit_size <= 32 &&
++          opt_uub_ior_to_iadd(b, alu, state))
++         return true;
++      FALLTHROUGH;
+    case nir_op_ixor:
+       return alu->def.bit_size == 64 && opt_uub_alu_u2u64_recursive(b, alu, state);
+    case nir_op_ult:
+diff --git a/src/intel/compiler/brw/brw_nir.c b/src/intel/compiler/brw/brw_nir.c
+index 81727426930..8c3edc0cec8 100644
+--- a/src/intel/compiler/brw/brw_nir.c
++++ b/src/intel/compiler/brw/brw_nir.c
+@@ -2302,6 +2302,7 @@ brw_nir_optimize(brw_pass_tracker *pt, bool run_code_motion)
+ 
+    OPT(nir_opt_uub, &(nir_opt_uub_options){
+       .shr_add_const = (tune & INTEL_SHADER_TUNE_SHRADD) != 0,
++      .ior_to_iadd = (tune & INTEL_SHADER_TUNE_ORADD) != 0,
+    });
+    OPT(nir_opt_fp_math_ctrl);
+ 
+diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
+index d88438ec71a..09941114e29 100644
+--- a/src/intel/dev/intel_debug.c
++++ b/src/intel/dev/intel_debug.c
+@@ -251,6 +251,12 @@ parse_shader_tune(const char *str)
+             t.flags |= INTEL_SHADER_TUNE_ANDNOT;
+          } else if (strcmp(tok, "shradd") == 0) {
+             t.flags |= INTEL_SHADER_TUNE_SHRADD;
++         } else if (strcmp(tok, "oradd") == 0) {
++            t.flags |= INTEL_SHADER_TUNE_ORADD;
++         } else if (strcmp(tok, "idx") == 0) {
++            t.flags |= INTEL_SHADER_TUNE_ANDNOT |
++                       INTEL_SHADER_TUNE_SHRADD |
++                       INTEL_SHADER_TUNE_ORADD;
+          } else {
+             ok = false;
+          }
+diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
+index 33ccf05a4a0..1e082c91edd 100644
+--- a/src/intel/dev/intel_debug.h
++++ b/src/intel/dev/intel_debug.h
+@@ -170,12 +170,15 @@ extern uint64_t intel_threads_per_eu_srchash;
+  * unpatched Mesa without them):
+  *    andnot       nir_opt_algebraic: a - (a & b) -> a & ~b
+  *    shradd       nir_opt_uub: (a + #c) >> #s -> (a >> #s) + #(c >> s)
++ *    oradd        nir_opt_uub: a | #c -> a + #c for disjoint bits, index math
++ *    idx          andnot, shradd and oradd together
+  */
+ #define INTEL_SHADER_TUNE_HOIST      (1u << 0)
+ #define INTEL_SHADER_TUNE_NO_PACK    (1u << 1)
+ #define INTEL_SHADER_TUNE_VERBOSE    (1u << 2)
+ #define INTEL_SHADER_TUNE_ANDNOT     (1u << 3)
+ #define INTEL_SHADER_TUNE_SHRADD     (1u << 4)
++#define INTEL_SHADER_TUNE_ORADD      (1u << 5)
+ 
+ struct intel_shader_tune {
+    uint64_t source_hash;
+-- 
+2.53.0
+

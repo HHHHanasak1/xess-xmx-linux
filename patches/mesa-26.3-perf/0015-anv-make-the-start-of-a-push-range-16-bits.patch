@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 20:56:45 +0900
+Subject: [PATCH] anv: make the start of a push range 16 bits
+
+anv_push_range::start is in units of 32B and was 8 bits, so a range
+could not start past 8160 bytes into its buffer. A D3D12 constant
+buffer can be 64KiB and the constants of some shaders sit well past
+that (the view uniform buffer of Unreal Engine 4 reaches 6KB).
+
+Nothing produces such ranges yet. The structure is hashed and written
+to the pipeline cache as is, so the padding is explicit.
+---
+ src/intel/vulkan/anv_private.h | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+index 1945ef12ace..4c8b989fc95 100644
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -1069,19 +1069,27 @@ struct anv_push_range {
+    /** Index in the descriptor set */
+    uint32_t index;
+ 
++   /** Start offset in units of 32B
++    *
++    * 16 bits to reach anywhere in the 64KiB a constant buffer can have.
++    */
++   uint16_t start;
++
+    /** Descriptor set index */
+    uint8_t set;
+ 
+    /** Dynamic offset index (for dynamic UBOs), relative to set. */
+    uint8_t dynamic_offset_index;
+ 
+-   /** Start offset in units of 32B */
+-   uint8_t start;
+-
+    /** Range in units of 32B */
+    uint8_t length;
++
++   /** The structure is hashed and serialized, no implicit padding. */
++   uint8_t pad[3];
+ };
+ 
++static_assert(sizeof(struct anv_push_range) == 12, "no implicit padding");
++
+ enum anv_pipeline_bind_mask {
+    ANV_PIPELINE_BIND_MASK_SET0            = BITFIELD_BIT(0),
+    ANV_PIPELINE_BIND_MASK_SET1            = BITFIELD_BIT(1),
+-- 
+2.53.0
+

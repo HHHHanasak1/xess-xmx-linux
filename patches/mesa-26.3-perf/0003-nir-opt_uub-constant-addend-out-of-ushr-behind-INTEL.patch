@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 22:31:25 +0900
+Subject: [PATCH] nir/opt_uub: constant addend out of ushr behind
+ INTEL_SHADER_TUNE shradd
+
+Downstream experiment for the xess-xmx-linux test driver, not for upstream.
+
+ushr(iadd(a, #c), #s) -> iadd(ushr(a, #s), #(c >> s)) when the low s bits
+of c are zero and the unsigned upper bound of a shows that a + c cannot
+wrap. With c = k << s and no wrap, floor((a + c) / 2^s) is
+floor(a / 2^s) + k, so the value is unchanged.
+
+Compute shaders that pad a shared-memory index against bank conflicts use
+x + ((x + 32 * k) >> 5) for many k. Each k used to be a separate per-lane
+address register; now they share x + (x >> 5) and the constant goes into
+the offset of the load or store (nir_opt_offsets). Seven executables of the
+Wuthering Waves corpus change, none grows.
+
+Rule of the codegen-bundle series (its patch 2). There it was always on;
+here it is nir_opt_uub_options::shr_add_const, which brw sets for shaders
+with INTEL_SHADER_TUNE=<hash|all>:shradd. Without it the pass is the one
+of unpatched Mesa.
+---
+ src/compiler/nir/nir.h           |  8 ++++++++
+ src/compiler/nir/nir_opt_uub.c   | 29 +++++++++++++++++++++++++++++
+ src/intel/compiler/brw/brw_nir.c |  9 ++++++++-
+ src/intel/dev/intel_debug.c      |  2 ++
+ src/intel/dev/intel_debug.h      |  2 ++
+ 5 files changed, 49 insertions(+), 1 deletion(-)
+
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+index 5a908de99a0..dc63d16e52b 100644
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -7292,6 +7292,14 @@ typedef struct {
+     * analyze imuls have run.
+     */
+    bool opt_imul;
++
++   /* Downstream experiments (xess-xmx test driver). All off by default,
++    * which gives the pass of unpatched Mesa.
++    *
++    * shr_add_const: ushr(iadd(a, #c), #s) -> iadd(ushr(a, #s), #(c >> s))
++    * when the low s bits of c are zero and a + c cannot wrap.
++    */
++   bool shr_add_const;
+ } nir_opt_uub_options;
+ 
+ bool nir_opt_uub(nir_shader *shader, const nir_opt_uub_options *options);
+diff --git a/src/compiler/nir/nir_opt_uub.c b/src/compiler/nir/nir_opt_uub.c
+index 6161fa037bc..1b65d750df2 100644
+--- a/src/compiler/nir/nir_opt_uub.c
++++ b/src/compiler/nir/nir_opt_uub.c
+@@ -399,6 +399,35 @@ opt_uub_shr(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
+       return true;
+    }
+ 
++   /* ushr(iadd(a, #c), #s) -> iadd(ushr(a, #s), #(c >> s)) if the low s bits
++    * of c are zero and a + c cannot wrap: (a + c) >> s is then exactly
++    * (a >> s) + (c >> s). Padded indices like x + ((x + 32 * k) >> 5) become
++    * one shared value plus a constant that nir_opt_offsets can fold into the
++    * offset of the load or store.
++    */
++   if (state->options->shr_add_const &&
++       alu->op == nir_op_ushr && op == nir_op_iadd && cshift > 0) {
++      for (unsigned i = 0; i < 2; i++) {
++         if (!nir_scalar_is_const(iadd_src[i]) ||
++             nir_scalar_is_const(iadd_src[!i]))
++            continue;
++
++         uint64_t c = nir_scalar_as_uint(iadd_src[i]);
++         if (c == 0 || (c & BITFIELD64_MASK(cshift)))
++            continue;
++
++         if ((uint64_t)uub(state, iadd_src[!i]) + c >
++             u_uintN_max(alu->def.bit_size))
++            continue;
++
++         b->cursor = nir_before_instr(&alu->instr);
++         nir_def *shifted =
++            nir_ushr_imm(b, nir_mov_scalar(b, iadd_src[!i]), cshift);
++         nir_def_replace(&alu->def, nir_iadd_imm(b, shifted, c >> cshift));
++         return true;
++      }
++   }
++
+    return false;
+ }
+ 
+diff --git a/src/intel/compiler/brw/brw_nir.c b/src/intel/compiler/brw/brw_nir.c
+index d71fdd13d7b..81727426930 100644
+--- a/src/intel/compiler/brw/brw_nir.c
++++ b/src/intel/compiler/brw/brw_nir.c
+@@ -2295,7 +2295,14 @@ brw_nir_optimize(brw_pass_tracker *pt, bool run_code_motion)
+ 
+    pass_tracker_new_loop(pt);
+ 
+-   OPT(nir_opt_uub, &(nir_opt_uub_options){});
++   /* The rules of nir_opt_uub that INTEL_SHADER_TUNE turns on for this
++    * shader. None without an entry: that is the pass of unpatched Mesa.
++    */
++   const uint32_t tune = brw_nir_tune_flags(nir);
++
++   OPT(nir_opt_uub, &(nir_opt_uub_options){
++      .shr_add_const = (tune & INTEL_SHADER_TUNE_SHRADD) != 0,
++   });
+    OPT(nir_opt_fp_math_ctrl);
+ 
+    do {
+diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
+index 92f85085716..d88438ec71a 100644
+--- a/src/intel/dev/intel_debug.c
++++ b/src/intel/dev/intel_debug.c
+@@ -249,6 +249,8 @@ parse_shader_tune(const char *str)
+             t.flags |= INTEL_SHADER_TUNE_VERBOSE;
+          } else if (strcmp(tok, "andnot") == 0) {
+             t.flags |= INTEL_SHADER_TUNE_ANDNOT;
++         } else if (strcmp(tok, "shradd") == 0) {
++            t.flags |= INTEL_SHADER_TUNE_SHRADD;
+          } else {
+             ok = false;
+          }
+diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
+index f6110efd196..33ccf05a4a0 100644
+--- a/src/intel/dev/intel_debug.h
++++ b/src/intel/dev/intel_debug.h
+@@ -169,11 +169,13 @@ extern uint64_t intel_threads_per_eu_srchash;
+  * Switches of the test driver, all off unless named (the code is the one of
+  * unpatched Mesa without them):
+  *    andnot       nir_opt_algebraic: a - (a & b) -> a & ~b
++ *    shradd       nir_opt_uub: (a + #c) >> #s -> (a >> #s) + #(c >> s)
+  */
+ #define INTEL_SHADER_TUNE_HOIST      (1u << 0)
+ #define INTEL_SHADER_TUNE_NO_PACK    (1u << 1)
+ #define INTEL_SHADER_TUNE_VERBOSE    (1u << 2)
+ #define INTEL_SHADER_TUNE_ANDNOT     (1u << 3)
++#define INTEL_SHADER_TUNE_SHRADD     (1u << 4)
+ 
+ struct intel_shader_tune {
+    uint64_t source_hash;
+-- 
+2.53.0
+

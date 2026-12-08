@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 22:45:28 +0900
+Subject: [PATCH] anv: the anv_push_pointer_* options turn on the exact CBV
+ alignment
+
+Test driver only.
+
+anv_push_pointer_keep_threads, anv_push_pointer_optimal_ranges and
+anv_push_pointer_block_loads were developed and measured on top of the
+alignment fix for realigned CBV loads, and the block loads need it to know
+where a 64B block starts. In the constants series the fix was
+unconditional; here it is the option anv_push_pointer_exact_alignment, so
+that promotion alone generates the code of unpatched Mesa.
+
+Let each of the three options switch the fix on, so that the
+configurations of that series (keep_threads; + block_loads; + hoist_loads;
++ optimal_ranges) give the code they were measured with, without a fifth
+option to remember. anv_push_pointer_hoist_loads does nothing without
+anv_push_pointer_block_loads, so it does not need to be in the list.
+
+The effective value is what goes into the shader cache key.
+---
+ src/intel/vulkan/anv_drirc_gen.py     |  2 +-
+ src/intel/vulkan/anv_shader_compile.c | 11 ++++++++++-
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/vulkan/anv_drirc_gen.py b/src/intel/vulkan/anv_drirc_gen.py
+index ce5e861cfc0..2766524fa42 100644
+--- a/src/intel/vulkan/anv_drirc_gen.py
++++ b/src/intel/vulkan/anv_drirc_gen.py
+@@ -200,7 +200,7 @@ def declare_options(android_version):
+           "Promote CBV 64bit pointers in push constant data to push buffers",
+           c_name="promote_cbv_push_buffer"),
+         B("anv_push_pointer_exact_alignment", False,
+-          "Give the loads through realigned push constant pointers (root CBVs) their real offset inside the 256B alignment instead of 256B/0 for every load",
++          "Give the loads through realigned push constant pointers (root CBVs) their real offset inside the 256B alignment instead of 256B/0 for every load (implied by anv_push_pointer_keep_threads, _optimal_ranges and _block_loads)",
+           c_name="push_pointer_exact_alignment"),
+         B("anv_push_pointer_keep_threads", False,
+           "Promote fewer push constant pointers to push buffers when the registers they take cost the shader EU threads (Xe3+)",
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index 2a3b60a9c23..c1535635302 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -267,11 +267,20 @@ anv_report_test_switches(void)
+ /* Whether anv_nir_realign_cbv() gives the loads through a root CBV pointer
+  * their real alignment (256B on the pointer, the offset of each element)
+  * instead of the 256B / offset 0 that unpatched Mesa claims for every load.
++ *
++ * On with its own option, and with each of the options that change what is
++ * done with those pointers: they were developed and measured on top of the
++ * exact alignment, and the block loads need it to tell where a 64B block
++ * starts. Promotion alone (anv_promote_cbv_to_push_buffers) keeps the
++ * alignment of unpatched Mesa.
+  */
+ static bool
+ anv_push_pointer_exact_alignment(const struct anv_physical_device *pdevice)
+ {
+-   return pdevice->drirc.perf.push_pointer_exact_alignment;
++   return pdevice->drirc.perf.push_pointer_exact_alignment ||
++          pdevice->drirc.perf.push_pointer_keep_threads ||
++          pdevice->drirc.perf.push_pointer_optimal_ranges ||
++          pdevice->drirc.perf.push_pointer_block_loads;
+ }
+ 
+ void
+-- 
+2.53.0
+
