@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <sys/utsname.h>
 #include <threads.h>
 #include <unistd.h>
 
@@ -56,6 +57,10 @@
 #include "placeholder.h"
 #include "prof.h"
 #include "prologue.h"
+#include "submit.h"
+#define XSUB_CMDS_DECL   /* XSUB_NCMDS: the watchers themselves are included further down */
+#include "submit_cmds.inc"
+#undef XSUB_CMDS_DECL
 #include "template_heap_spv.h"
 #include "template_spv.h"
 
@@ -149,6 +154,10 @@ struct xinstance {
    PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2;
    PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties;
    PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
+   /* XMX_LAYER_SUBMIT_BARRIER=drop (submit.h): the application's Vulkan engine name ("": none given), and whether
+    * the mode's functions are handed out for this instance (the switch says drop and the engine is vkd3d) */
+   char engine[32];
+   bool sub;
 };
 
 #define DEVICE_FNS(X) \
@@ -306,6 +315,22 @@ struct xdevice {
 #define X(n, a) PFN_vk##n n;
    FILL_MORE(X)
 #undef X
+   /* XMX_LAYER_SUBMIT_BARRIER=drop (submit.h). sub: the mode applies to this device. sub_families: bit f, queue
+    * family f has graphics or compute. sub_marked: the command buffers that hold nothing but the full barrier
+    * (0: a free slot; entries are below sub_hi; sub_nmarked: how many there are). sub_blind: the application has a
+    * command buffer command the layer's build does not know, so no further command buffer is taken for one.
+    * sub_QueueSubmit...: what the layer hands out for the three submission commands without this mode
+    * (XMX_LAYER_PACE's wrappers, else the next layer's functions), sub_next: the same for every command of
+    * xsub_cmds (submit_cmds.inc). Both are set for every device of an instance with xinstance.sub, also where the
+    * mode does not apply: the layer's functions can reach an application through vkGetInstanceProcAddr. */
+   bool sub;
+   uint32_t sub_families;
+   _Atomic(uintptr_t) sub_marked[XSUB_SLOTS];
+   atomic_uint sub_hi, sub_nmarked;
+   atomic_bool sub_blind;
+   PFN_vkQueueSubmit sub_QueueSubmit;
+   PFN_vkQueueSubmit2 sub_QueueSubmit2, sub_QueueSubmit2KHR;
+   PFN_vkVoidFunction sub_next[XSUB_NCMDS];
 };
 
 /* XMX_LAYER_FILL=cs: a buffer created with the device address usage, not sparse */
@@ -461,6 +486,8 @@ struct xcmd {
    bool pc_low;
    bool fill_cond;
    uint32_t fill_statq;
+   /* XMX_LAYER_SUBMIT_BARRIER=drop: XSUB_C_* (submit.h), and its slot in the device's sub_marked while MARKED */
+   uint8_t sub_state, sub_slot;
 };
 
 /* The device of a handle. Called by every hooked command, so the last device found is kept: a game has one. */
@@ -2897,15 +2924,145 @@ cmd_release_pools(struct xcmd *c)
    c->pools_full = 0;
 }
 
-/* XMX_LAYER_DRAWPROF and XMX_LAYER_FILL=cs only (the hook is not handed out otherwise): the queue family of the
- * pool's command buffers */
+/* ---- XMX_LAYER_SUBMIT_BARRIER=drop (submit.h): which command buffers hold nothing but the full barrier ----
+ * A command buffer is recorded by one thread at a time (the application's duty), so its sub_state needs no lock; the
+ * submitting threads read only the device's sub_marked. */
+
+/* The command buffers that are BEGUN or BARRIER, on any device. While there is none - all the time but for the
+ * moments in which vkd3d-proton records its barrier command buffers - a command costs its watcher one load. */
+static atomic_uint sub_open;
+/* an application got a command buffer command the layer's build does not know through vkGetInstanceProcAddr, where
+ * the device is not known: as sub_blind, for every device */
+static atomic_bool sub_blind_all;
+
+/* a BEGUN or BARRIER command buffer is not the barrier's after all */
+static void
+sub_reject(struct xcmd *c, enum xsub_reject why)
+{
+   c->sub_state = XSUB_C_NONE;
+   atomic_fetch_sub(&sub_open, 1);
+   atomic_fetch_add_explicit(&xsub_stats.rejected[why], 1, memory_order_relaxed);
+}
+
+/* vkBeginCommandBuffer succeeded, and the layer's tools have recorded what they record at a begin. A candidate is a
+ * primary command buffer begun with exactly SIMULTANEOUS_USE; it stays one only if nothing of the layer's is in it
+ * (XMX_LAYER_PROF resets its query pool here, XMX_LAYER_DRAWPROF resets its own and writes a time stamp while
+ * recording: such a command buffer has to run for those to be read) and if its queue is one the mode applies to. */
+static void
+sub_begin(struct xdevice *d, struct xcmd *c, const VkCommandBufferBeginInfo *bi)
+{
+   if (!c->primary || bi->flags != VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT || bi->pNext)
+      return;
+   enum xsub_reject why;
+   if (atomic_load(&d->sub_blind) || atomic_load(&sub_blind_all)) {
+      why = XSUB_J_UNKNOWN;
+   } else if (c->qp || c->dok || c->dcb) {
+      why = XSUB_J_LAYER;
+   } else if (!c->family1 || c->family1 > 32 || !(d->sub_families >> (c->family1 - 1) & 1)) {
+      why = XSUB_J_FAMILY;
+   } else {
+      c->sub_state = XSUB_C_BEGUN;
+      atomic_fetch_add(&sub_open, 1);
+      return;
+   }
+   atomic_fetch_add_explicit(&xsub_stats.rejected[why], 1, memory_order_relaxed);
+}
+
+/* the watchers (submit_cmds.inc): a command was recorded while some command buffer is BEGUN or BARRIER */
+static void
+sub_touch(VkCommandBuffer cb)
+{
+   struct xcmd *c = cmd_of(cb);
+   if (c && (c->sub_state == XSUB_C_BEGUN || c->sub_state == XSUB_C_BARRIER))
+      sub_reject(c, XSUB_J_OTHER);
+}
+
+/* ... a barrier (full: the one of xsub_full_barrier2): the full one as the first command is what is looked for */
+static void
+sub_barrier(VkCommandBuffer cb, bool full)
+{
+   struct xcmd *c = cmd_of(cb);
+   if (!c || (c->sub_state != XSUB_C_BEGUN && c->sub_state != XSUB_C_BARRIER))
+      return;
+   if (full && c->sub_state == XSUB_C_BEGUN)
+      c->sub_state = XSUB_C_BARRIER;
+   else
+      sub_reject(c, XSUB_J_BARRIER);
+}
+
+/* vkEndCommandBuffer returned r for a BEGUN or BARRIER command buffer: with the barrier in it, it is one of the
+ * device's barrier command buffers from here on */
+static void
+sub_end(struct xdevice *d, struct xcmd *c, VkResult r)
+{
+   enum xsub_reject why = XSUB_J_FULL;
+   if (c->sub_state != XSUB_C_BARRIER) {
+      why = XSUB_J_EMPTY;
+   } else if (r != VK_SUCCESS) {
+      why = XSUB_J_OPEN;
+   } else if (atomic_load(&d->sub_blind) || atomic_load(&sub_blind_all)) {
+      why = XSUB_J_UNKNOWN;
+   } else {
+      for (unsigned i = 0; i < XSUB_SLOTS; i++) {
+         uintptr_t none = 0;
+         if (!atomic_compare_exchange_strong(&d->sub_marked[i], &none, (uintptr_t)c->handle))
+            continue;
+         unsigned hi = atomic_load(&d->sub_hi);
+         while (hi < i + 1 && !atomic_compare_exchange_weak(&d->sub_hi, &hi, i + 1))
+            ;
+         c->sub_slot = (uint8_t)i;
+         c->sub_state = XSUB_C_MARKED;
+         atomic_fetch_sub(&sub_open, 1);
+         const unsigned n = atomic_fetch_add(&d->sub_nmarked, 1) + 1;
+         if (atomic_fetch_add_explicit(&xsub_stats.marked, 1, memory_order_relaxed) < 16)
+            xlog("submit: command buffer %p (queue family %u) holds nothing but the full barrier: left out of "
+                 "submissions it ends from now on (%u such command buffer%s)",
+                 (void *)c->handle, c->family1 - 1, n, n == 1 ? "" : "s");
+         return;
+      }
+   }
+   sub_reject(c, why);
+}
+
+/* the command buffer is begun again, reset or freed, or its pool is reset or destroyed: whatever it was, it is not
+ * any more */
+static void
+sub_forget(struct xcmd *c)
+{
+   if (c->sub_state == XSUB_C_MARKED) {
+      atomic_store(&c->dev->sub_marked[c->sub_slot], 0);
+      atomic_fetch_sub(&c->dev->sub_nmarked, 1);
+      c->sub_state = XSUB_C_NONE;
+      if (atomic_fetch_add_explicit(&xsub_stats.forgotten, 1, memory_order_relaxed) < 16)
+         xlog("submit: command buffer %p is recorded again, reset or freed: no barrier command buffer any more",
+              (void *)c->handle);
+   } else if (c->sub_state != XSUB_C_NONE) {
+      sub_reject(c, XSUB_J_OPEN);
+   }
+}
+
+/* xsub_trim's question: is this one of the device's barrier command buffers? */
+static bool
+sub_marked(void *user, VkCommandBuffer cb)
+{
+   struct xdevice *d = user;
+   const uintptr_t h = (uintptr_t)cb;
+   const unsigned hi = atomic_load_explicit(&d->sub_hi, memory_order_acquire);
+   for (unsigned i = 0; h && i < hi; i++)
+      if (atomic_load_explicit(&d->sub_marked[i], memory_order_acquire) == h)
+         return true;
+   return false;
+}
+
+/* XMX_LAYER_DRAWPROF, XMX_LAYER_FILL=cs and XMX_LAYER_SUBMIT_BARRIER=drop only (the hook is not handed out
+ * otherwise): the queue family of the pool's command buffers */
 static VKAPI_ATTR VkResult VKAPI_CALL
 x_CreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo *ci, const VkAllocationCallbacks *alloc,
                     VkCommandPool *out)
 {
    struct xdevice *d = dev_of(device);
    VkResult r = d->CreateCommandPool(device, ci, alloc, out);
-   if (r == VK_SUCCESS && (d->dp || d->fill))
+   if (r == VK_SUCCESS && (d->dp || d->fill || d->sub))
       xmap_put(&poolfam, HKEY(*out), (void *)(uintptr_t)(ci->queueFamilyIndex + 1));
    return r;
 }
@@ -2934,7 +3091,7 @@ x_AllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo *ai,
       cp->cmds = c;
       c->dev = d;
       c->primary = ai->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-      if (d->dp || d->fill)
+      if (d->dp || d->fill || d->sub)
          c->family1 = (uint32_t)(uintptr_t)xmap_get(&poolfam, HKEY(ai->commandPool));
       xmap_put(&cmdbufs, (uint64_t)(uintptr_t)out[i], c);
    }
@@ -2958,6 +3115,8 @@ x_FreeCommandBuffers(VkDevice device, VkCommandPool pool, uint32_t n, const VkCo
          cmd_release_pools(c);
          if (d->heaplog)
             xhl_cmd_gone(c->handle);
+         if (c->sub_state)
+            sub_forget(c);
          free(c);
       }
    }
@@ -2967,6 +3126,8 @@ x_FreeCommandBuffers(VkDevice device, VkCommandPool pool, uint32_t n, const VkCo
 static void
 cmd_reset(struct xcmd *c)
 {
+   if (c->sub_state)
+      sub_forget(c);   /* XMX_LAYER_SUBMIT_BARRIER=drop: no barrier command buffer until it is recorded as one again */
    prof_harvest(c);
    if (c->dev->dp)
       dp_reset(c);
@@ -3010,6 +3171,8 @@ x_BeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi)
       d->CmdResetQueryPool(cb, c->qp, 0, PROF_QUERIES);
    if (c && d->dp && r == VK_SUCCESS)
       dp_begin(c);
+   if (c && d->sub && r == VK_SUCCESS)
+      sub_begin(d, c, bi);
    return r;
 }
 
@@ -3026,7 +3189,12 @@ x_EndCommandBuffer(VkCommandBuffer cb)
       d->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->dqp, 1);
       c->dcb = 2;
    }
-   return d->EndCommandBuffer(cb);
+   if (!c || (c->sub_state != XSUB_C_BEGUN && c->sub_state != XSUB_C_BARRIER))
+      return d->EndCommandBuffer(cb);
+   /* XMX_LAYER_SUBMIT_BARRIER=drop: a command buffer begun as vkd3d-proton's barrier command buffer is */
+   const VkResult r = d->EndCommandBuffer(cb);
+   sub_end(d, c, r);
+   return r;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -3049,6 +3217,8 @@ cmdpool_free(struct xcmdpool *cp)
       cmd_release_pools(c);
       if (c->dev->heaplog)
          xhl_cmd_gone(c->handle);
+      if (c->sub_state)
+         sub_forget(c);
       free(c);
    }
    atomic_fetch_add(&cmd_epoch, 1);
@@ -3072,7 +3242,7 @@ x_DestroyCommandPool(VkDevice device, VkCommandPool pool, const VkAllocationCall
    struct xcmdpool *cp = pool ? xmap_take(&cmdpools, HKEY(pool)) : NULL;
    if (cp)
       cmdpool_free(cp);
-   if (pool && (d->dp || d->fill))
+   if (pool && (d->dp || d->fill || d->sub))
       xmap_take(&poolfam, HKEY(pool));
    d->DestroyCommandPool(device, pool, alloc);
 }
@@ -4415,6 +4585,133 @@ x_CmdEndRenderPass2(VkCommandBuffer cb, const VkSubpassEndInfo *sei)
    dpc_rp_after(c, false, dt);
 }
 
+/* ---- XMX_LAYER_SUBMIT_BARRIER=drop (submit.h): every command buffer command watched, and the submissions ----
+ * None of these functions is handed out unless the switch says drop and the application is vkd3d-proton
+ * (sub_proc, sub_instance_proc). */
+
+/* What the layer hands out for command i of xsub_cmds without this mode: its own hook where it has one (the
+ * dispatches, the profiling tools, XMX_LAYER_FSR, XMX_LAYER_FILL), else the next layer's function. Set when the
+ * device is created (sub_setup), for every device a watcher can be called for. */
+static inline __attribute__((always_inline)) PFN_vkVoidFunction
+sub_next(VkCommandBuffer cb, unsigned i)
+{
+   /* (dev_of's first case here, so that a watcher is a few loads and a jump: a game has one device) */
+   struct xdevice *d = atomic_load_explicit(&last_dev, memory_order_acquire);
+   if (__builtin_expect(!d || d->key != DKEY(cb), 0))
+      d = dev_of(cb);
+   return d->sub_next[i];
+}
+
+/* A watcher's part (tools/gen_submit_cmds.py): while some command buffer is recorded that may become a barrier
+ * command buffer, tell the command's own command buffer about it. */
+#define XSUB_WATCH(cb)                                    \
+   if (__builtin_expect(atomic_load(&sub_open) != 0, 0)) \
+      sub_touch(cb)
+#define XSUB_WATCH_BARRIER2(cb, di)                       \
+   if (__builtin_expect(atomic_load(&sub_open) != 0, 0)) \
+      sub_barrier(cb, xsub_full_barrier2(di))
+#define XSUB_WATCH_BARRIER(cb, src, dst, flags, nm, m, nb, ni) \
+   if (__builtin_expect(atomic_load(&sub_open) != 0, 0))      \
+      sub_barrier(cb, xsub_full_barrier(src, dst, flags, nm, m, nb, ni))
+#include "submit_cmds.inc"
+
+/* the watcher of a command name, NULL for a name that is not in the Vulkan headers the layer was built with */
+static const struct xsub_cmd *
+sub_find(const char *name)
+{
+   unsigned lo = 0, hi = XSUB_NCMDS;
+   while (lo < hi) {
+      const unsigned mid = (lo + hi) / 2;
+      const int c = strcmp(name, xsub_cmds[mid].name);
+      if (!c)
+         return &xsub_cmds[mid];
+      if (c < 0)
+         hi = mid;
+      else
+         lo = mid + 1;
+   }
+   return NULL;
+}
+
+/* A call of vkQueueSubmit2 / vkQueueSubmit2KHR (sub_submit2) or vkQueueSubmit (sub_submit) without the barrier
+ * command buffers at its end (xsub_trim2, xsub_trim), everything else as it came: the other command buffers, the
+ * waits and signals, the fence, the pNext chains, a submit info left without command buffers. next: what the layer
+ * hands out for that command without this mode (XMX_LAYER_PACE's wrapper, which takes its queue lock around the
+ * driver's call, else the next layer's function). The copy of the submit infos is on the stack; nothing is locked
+ * or allocated. */
+static inline VkResult
+sub_submit2(struct xdevice *d, PFN_vkQueueSubmit2 next, VkQueue queue, uint32_t n, const VkSubmitInfo2 *si,
+            VkFence fence)
+{
+   if (!d->sub)
+      return next(queue, n, si, fence);
+   atomic_fetch_add_explicit(&xsub_stats.calls, 1, memory_order_relaxed);
+   atomic_fetch_add_explicit(&xsub_stats.infos, n, memory_order_relaxed);
+   if (!n || !atomic_load(&d->sub_nmarked))
+      return next(queue, n, si, fence);
+   VkSubmitInfo2 cut[XSUB_MAX_INFOS];
+   uint32_t kept = 0;
+   const uint32_t dropped = xsub_trim2(n, si, cut, sub_marked, d, &kept);
+   if (kept)
+      atomic_fetch_add_explicit(&xsub_stats.kept, kept, memory_order_relaxed);
+   if (!dropped)
+      return next(queue, n, si, fence);
+   atomic_fetch_add_explicit(&xsub_stats.dropped, dropped, memory_order_relaxed);
+   return next(queue, n, cut, fence);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+x_QueueSubmit2(VkQueue queue, uint32_t n, const VkSubmitInfo2 *si, VkFence fence)
+{
+   struct xdevice *d = dev_of(queue);
+   return sub_submit2(d, d->sub_QueueSubmit2, queue, n, si, fence);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+x_QueueSubmit2KHR(VkQueue queue, uint32_t n, const VkSubmitInfo2 *si, VkFence fence)
+{
+   struct xdevice *d = dev_of(queue);
+   return sub_submit2(d, d->sub_QueueSubmit2KHR, queue, n, si, fence);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+x_QueueSubmit(VkQueue queue, uint32_t n, const VkSubmitInfo *si, VkFence fence)
+{
+   struct xdevice *d = dev_of(queue);
+   if (!d->sub)
+      return d->sub_QueueSubmit(queue, n, si, fence);
+   atomic_fetch_add_explicit(&xsub_stats.calls, 1, memory_order_relaxed);
+   atomic_fetch_add_explicit(&xsub_stats.infos, n, memory_order_relaxed);
+   if (!n || !atomic_load(&d->sub_nmarked))
+      return d->sub_QueueSubmit(queue, n, si, fence);
+   VkSubmitInfo cut[XSUB_MAX_INFOS];
+   uint32_t kept = 0;
+   const uint32_t dropped = xsub_trim(n, si, cut, sub_marked, d, &kept);
+   if (kept)
+      atomic_fetch_add_explicit(&xsub_stats.kept, kept, memory_order_relaxed);
+   if (!dropped)
+      return d->sub_QueueSubmit(queue, n, si, fence);
+   atomic_fetch_add_explicit(&xsub_stats.dropped, dropped, memory_order_relaxed);
+   return d->sub_QueueSubmit(queue, n, cut, fence);
+}
+
+/* the counters into the log: every 10 s while they change (at a present), and when a device is destroyed */
+static void
+sub_log_stats(bool now)
+{
+   static atomic_uint_fast64_t next, last;
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+   const uint64_t t = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+   uint_fast64_t due = atomic_load_explicit(&next, memory_order_relaxed);
+   if (!now && (t < due || !atomic_compare_exchange_strong(&next, &due, t + 10000000000ull)))
+      return;
+   char line[700];
+   const uint64_t sum = xsub_stats_line(line, sizeof(line));
+   if (atomic_exchange(&last, sum) != sum || now)
+      xlog("%s", line);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 x_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pi)
 {
@@ -4429,6 +4726,8 @@ x_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pi)
       fsr_log_stats(false);
    if (d->fill)
       fill_log_stats(false);
+   if (d->sub)
+      sub_log_stats(false);
    if (d->pace)
       return xpace_present(d->pace, queue, pi);
    return d->QueuePresentKHR(queue, pi);
@@ -4553,6 +4852,8 @@ x_DestroyDevice(VkDevice device, const VkAllocationCallbacks *alloc)
       d->DestroyPipeline(device, d->fill_pipe, NULL);
       d->DestroyPipelineLayout(device, d->fill_layout, NULL);
    }
+   if (d->sub)
+      sub_log_stats(true);   /* XMX_LAYER_SUBMIT_BARRIER=drop: the last counts */
    xhl_destroy(d->heaplog);
    d->heaplog = NULL;
    free(d->heap_data);
@@ -4737,6 +5038,78 @@ fill_setup(struct xdevice *d, struct xinstance *in, VkPhysicalDevice phys, const
         "recorded as a compute dispatch of %u bytes per invocation, at most %u groups (%s%s, queue families 0x%x)",
         (unsigned long long)d->fill_min, XFILL_CHUNK_WORDS * 4, d->fill_max_groups, drv.driverInfo,
         any ? ", XMX_LAYER_FILL_ANY_DRIVER" : "", d->fill_families);
+}
+
+/* XMX_LAYER_SUBMIT_BARRIER when a device is created and in the layer's map (layer_device_proc looks it up there):
+ * whether the mode applies to it, and what its functions call */
+static PFN_vkVoidFunction layer_device_proc(VkDevice device, const char *name);
+static void
+sub_setup(struct xdevice *d, struct xinstance *in, VkPhysicalDevice phys)
+{
+   const char *dflt = xsub_env_unset() ? " (the default)" : "";
+   if (xsub_mode() != XSUB_DROP) {
+      if (xsub_env_bad())
+         xlog("submit: XMX_LAYER_SUBMIT_BARRIER=%s is neither keep nor drop: every command buffer is submitted as "
+              "the application names it (keep)", xsub_env_bad());
+      else
+         xlog("submit: XMX_LAYER_SUBMIT_BARRIER=keep%s: every command buffer is submitted as the application names "
+              "it; drop: one that holds nothing but vkd3d-proton's full barrier is left out of a submission it ends",
+              dflt);
+      return;
+   }
+   if (in->sub) {
+      /* what the mode's functions call; before anything can call them */
+      d->sub_QueueSubmit = (PFN_vkQueueSubmit)layer_device_proc(d->handle, "vkQueueSubmit");
+      d->sub_QueueSubmit2 = (PFN_vkQueueSubmit2)layer_device_proc(d->handle, "vkQueueSubmit2");
+      d->sub_QueueSubmit2KHR = (PFN_vkQueueSubmit2)layer_device_proc(d->handle, "vkQueueSubmit2KHR");
+      for (unsigned i = 0; i < XSUB_NCMDS; i++)
+         d->sub_next[i] = layer_device_proc(d->handle, xsub_cmds[i].name);
+      if (!d->CreateCommandPool)
+         d->CreateCommandPool = (PFN_vkCreateCommandPool)d->gdpa(d->handle, "vkCreateCommandPool");
+   }
+   VkPhysicalDeviceDrmPropertiesEXT drm = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT };
+   VkPhysicalDeviceDriverProperties drv = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+   VkPhysicalDeviceProperties2 q = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv };
+   if (phys_has_ext(in, phys, "VK_EXT_physical_device_drm"))
+      drv.pNext = &drm;
+   in->GetPhysicalDeviceProperties2(phys, &q);
+   /* the kernel driver behind the device's DRM node, and the kernel's version */
+   char kdrv[64] = "";
+   if (drm.hasRender)
+      xsub_kernel_driver("/sys", (uint32_t)drm.renderMajor, (uint32_t)drm.renderMinor, kdrv, sizeof(kdrv));
+   else if (drm.hasPrimary)
+      xsub_kernel_driver("/sys", (uint32_t)drm.primaryMajor, (uint32_t)drm.primaryMinor, kdrv, sizeof(kdrv));
+   struct utsname un;
+   if (uname(&un))
+      un.release[0] = 0;
+   uint32_t nf = 0;
+   in->GetPhysicalDeviceQueueFamilyProperties(phys, &nf, NULL);
+   VkQueueFamilyProperties qf[32];
+   nf = nf > 32 ? 32 : nf;
+   in->GetPhysicalDeviceQueueFamilyProperties(phys, &nf, qf);
+   uint32_t families = 0;
+   for (uint32_t i = 0; i < nf; i++)
+      if (qf[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
+         families |= 1u << i;
+   const struct xsub_where w = { in->engine[0] ? in->engine : NULL, drv.driverID == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA,
+                                 drv.driverInfo, d->gen != NULL, kdrv, un.release, families };
+   const bool any = xsub_any_driver();
+   const char *why = xsub_refusal(&w, any);
+   if (!why && (!d->sub_QueueSubmit || !d->CreateCommandPool))
+      why = "the driver lacks a function";
+   if (why) {
+      xlog("submit: XMX_LAYER_SUBMIT_BARRIER=drop%s does nothing on this device: %s (engine %s, %s, kernel driver "
+           "%s, Linux %s)", dflt, why, in->engine[0] ? in->engine : "not named", drv.driverInfo,
+           kdrv[0] ? kdrv : "unknown", un.release);
+      return;
+   }
+   d->sub_families = families;
+   d->sub = true;
+   xlog("submit: XMX_LAYER_SUBMIT_BARRIER=drop%s: a command buffer that holds nothing but vkd3d-proton's full "
+        "barrier is left out of a queue submission it ends (%s, kernel driver %s, Linux %s, queue families 0x%x%s; "
+        "the %u command buffer commands of Vulkan headers %u are watched)",
+        dflt, drv.driverInfo, kdrv[0] ? kdrv : "unknown", un.release, families,
+        any ? ", XMX_LAYER_SUBMIT_BARRIER_ANY_DRIVER" : "", XSUB_NCMDS, XSUB_HEADER_VERSION);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -4978,6 +5351,8 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
                               ci_in, &d->info);
    }
    xmap_put(&devices, DKEY(*out), d);
+   /* XMX_LAYER_SUBMIT_BARRIER (submit.h): vkd3d-proton's barrier command buffer left out of the submissions */
+   sub_setup(d, in, phys);
    char grf[32] = "kernels' own GRF";
    if (d->info.max_grf)
       snprintf(grf, sizeof(grf), "kernels at %u GRF", d->info.max_grf);
@@ -5061,6 +5436,10 @@ x_CreateInstance(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *al
       (PFN_vkGetPhysicalDeviceQueueFamilyProperties)gipa(*out, "vkGetPhysicalDeviceQueueFamilyProperties");
    in->GetPhysicalDeviceMemoryProperties =
       (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(*out, "vkGetPhysicalDeviceMemoryProperties");
+   /* XMX_LAYER_SUBMIT_BARRIER=drop is for vkd3d-proton, which names itself as Mesa's driconf knows it */
+   if (ci->pApplicationInfo && ci->pApplicationInfo->pEngineName)
+      snprintf(in->engine, sizeof(in->engine), "%s", ci->pApplicationInfo->pEngineName);
+   in->sub = xsub_mode() == XSUB_DROP && !strcmp(in->engine, "vkd3d");
    xmap_put(&instances, DKEY(*out), in);
    /* physical devices -> instance */
    PFN_vkEnumeratePhysicalDevices enumerate = (PFN_vkEnumeratePhysicalDevices)gipa(*out, "vkEnumeratePhysicalDevices");
@@ -5154,8 +5533,57 @@ fill_hook(const char *name)
    return NULL;
 }
 
-EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
-xmx_GetDeviceProcAddr(VkDevice device, const char *name)
+EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL xmx_GetDeviceProcAddr(VkDevice device, const char *name);
+EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL xmx_GetInstanceProcAddr(VkInstance instance, const char *name);
+
+/* XMX_LAYER_SUBMIT_BARRIER=drop on a device it applies to (pf: what the layer hands out for the name without the
+ * mode, not NULL): the three submission commands, the command pools (for their queue families), and a watcher for
+ * every command buffer command. A command buffer command that is not in the Vulkan headers the layer was built with
+ * cannot be watched: once the application has asked for one that the driver has, no further command buffer is taken
+ * for a barrier command buffer on this device (those taken before stay: they cannot change without a new begin). */
+static PFN_vkVoidFunction
+sub_proc(struct xdevice *d, const char *name, PFN_vkVoidFunction pf)
+{
+   HOOK(QueueSubmit);
+   HOOK(QueueSubmit2);
+   HOOK(QueueSubmit2KHR);
+   HOOK(CreateCommandPool);
+   if (strncmp(name, "vkCmd", 5))
+      return pf;
+   const struct xsub_cmd *w = sub_find(name);
+   if (w)
+      return w->fn;
+   if (!atomic_exchange(&d->sub_blind, true))
+      xlog("submit: the application asked for %s, a command buffer command that the Vulkan headers this layer was "
+           "built with (%u) do not have: no further command buffer is taken for a barrier command buffer", name,
+           XSUB_HEADER_VERSION);
+   return pf;
+}
+
+/* the same where only the instance is known: for a vkd3d-proton instance while the switch says drop. The functions
+ * work on every device (sub_setup); a command the layer cannot watch counts for all devices. */
+static PFN_vkVoidFunction
+sub_instance_proc(const char *name, PFN_vkVoidFunction pf)
+{
+   HOOK(QueueSubmit);
+   HOOK(QueueSubmit2);
+   HOOK(QueueSubmit2KHR);
+   HOOK(CreateCommandPool);
+   if (strncmp(name, "vkCmd", 5))
+      return pf;
+   const struct xsub_cmd *w = sub_find(name);
+   if (w)
+      return w->fn;
+   if (!atomic_exchange(&sub_blind_all, true))
+      xlog("submit: the application asked for %s through vkGetInstanceProcAddr, a command buffer command that the "
+           "Vulkan headers this layer was built with (%u) do not have: no further command buffer is taken for a "
+           "barrier command buffer", name, XSUB_HEADER_VERSION);
+   return pf;
+}
+
+/* the layer's function for a device command without XMX_LAYER_SUBMIT_BARRIER, as before that mode */
+static PFN_vkVoidFunction
+layer_device_proc(VkDevice device, const char *name)
 {
    PFN_vkVoidFunction pf = xpace_proc(device, name);
    if (pf)
@@ -5177,7 +5605,21 @@ xmx_GetDeviceProcAddr(VkDevice device, const char *name)
 }
 
 EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
-xmx_GetInstanceProcAddr(VkInstance instance, const char *name)
+xmx_GetDeviceProcAddr(VkDevice device, const char *name)
+{
+   PFN_vkVoidFunction pf = layer_device_proc(device, name);
+   if (pf && xsub_mode() == XSUB_DROP) {
+      struct xdevice *d = dev_of(device);
+      if (d && d->sub)
+         return sub_proc(d, name, pf);
+   }
+   return pf;
+}
+
+/* the layer's function for a name asked through vkGetInstanceProcAddr without XMX_LAYER_SUBMIT_BARRIER, as before
+ * that mode */
+static PFN_vkVoidFunction
+layer_instance_proc(VkInstance instance, const char *name)
 {
    HOOK(CreateInstance);
    HOOK(DestroyInstance);
@@ -5204,6 +5646,22 @@ xmx_GetInstanceProcAddr(VkInstance instance, const char *name)
       return NULL;
    struct xinstance *in = xmap_get(&instances, DKEY(instance));
    return in ? in->gipa(instance, name) : NULL;
+}
+
+EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+xmx_GetInstanceProcAddr(VkInstance instance, const char *name)
+{
+   PFN_vkVoidFunction pf = layer_instance_proc(instance, name);
+   /* (only for the names sub_instance_proc has something for: the loader asks for others before the layer has
+    * seen any instance) */
+   if (pf && instance && xsub_mode() == XSUB_DROP &&
+       (!strncmp(name, "vkCmd", 5) || !strncmp(name, "vkQueueSubmit", 13) || !strcmp(name, "vkCreateCommandPool"))) {
+      call_once(&maps_once, maps_init);
+      struct xinstance *in = xmap_get(&instances, DKEY(instance));
+      if (in && in->sub)
+         return sub_instance_proc(name, pf);
+   }
+   return pf;
 }
 
 EXPORT VKAPI_ATTR VkResult VKAPI_CALL

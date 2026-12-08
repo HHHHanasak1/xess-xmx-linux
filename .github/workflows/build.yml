@@ -109,7 +109,9 @@ jobs:
         run: VULKAN_HEADERS="$PWD/vulkan-headers" bash layer/tests/build-fsrtest.sh out/fsrtest
       - name: the device test of XMX_LAYER_FILL compiles (it needs a Vulkan driver to run)
         run: VULKAN_HEADERS="$PWD/vulkan-headers" bash layer/tests/build-filltest.sh out/filltest
-      - name: exports, glibc floor at most 2.38, XMX_LAYER_FSR and XMX_LAYER_FILL in both layers, the developer tools only in the debug layer
+      - name: the device test of XMX_LAYER_SUBMIT_BARRIER compiles (it needs a Vulkan driver to run)
+        run: VULKAN_HEADERS="$PWD/vulkan-headers" bash layer/tests/build-submittest.sh out/submittest
+      - name: exports, glibc floor at most 2.38, XMX_LAYER_FSR, XMX_LAYER_FILL and XMX_LAYER_SUBMIT_BARRIER in both layers, the developer tools only in the debug layer
         run: |
           for so in out/libVkLayer_xess_xmx.so out-debug/libVkLayer_xess_xmx.so; do
             nm -D --defined-only $so | grep -q ' xmx_NegotiateLoaderLayerInterfaceVersion$'
@@ -117,6 +119,7 @@ jobs:
             echo "$so: GLIBC_2.$v"; [ "$v" -le 38 ]
             grep -aq 'fsr: XMX_LAYER_FSR=fixed' $so
             grep -aq 'fill: XMX_LAYER_FILL=cs: vkCmdFillBuffer of at least' $so
+            grep -aq 'submit: XMX_LAYER_SUBMIT_BARRIER=drop%s: a command buffer that holds nothing but' $so
           done
           for s in 'drawprof: recording' 'heap: capture mode'; do
             grep -aq "$s" out-debug/libVkLayer_xess_xmx.so
