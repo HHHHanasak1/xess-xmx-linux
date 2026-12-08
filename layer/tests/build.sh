@@ -175,6 +175,11 @@ B3SRC=("$B3/blake3.c" "$B3/blake3_dispatch.c" "$B3/blake3_portable.c")
 B3DEF=(-DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 -DBLAKE3_USE_NEON=0)
 "${CC[@]}" "${B3DEF[@]}" -o "$O/test_anvbin" "$T/test_anvbin.c" \
   "$T/../src/anvbin.c" "${B3SRC[@]}"
+# which build of a Mesa version wrote a template (Mesa as released, this project's patched driver, a build with the
+# performance series): made-up binaries of every version and build, then the template as real drivers exported it
+# (fixtures/*.hex, see fixtures/README.md)
+"$O/test_anvbin" --builds
+"$O/test_anvbin" -f "$T"/fixtures/*.hex
 if [ -n "${TEMPLATES:-}" ] && ls "$TEMPLATES"/*.blob >/dev/null 2>&1; then
   "$O/test_anvbin" "$TEMPLATES"/*.blob
 else

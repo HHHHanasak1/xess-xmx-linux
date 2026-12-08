@@ -265,6 +265,8 @@ struct xdevice {
    bool binaries;               /* pipeline binaries enabled by the layer */
    const struct anv_layout *L;  /* the serialized-shader layout of this driver (layouts.h), NULL if unknown */
    struct anv_layout Lp;        /* L with the patched driver's prog_data size, once a template showed it (L = &Lp) */
+   struct anv_layout Lf;        /* L of a build with the performance series, once a template showed it (L = &Lf):
+                                 * an unpatched driver for everything the layer does, never Lp */
    bool ok;                     /* the self-test passed: placeholders are served */
    bool tested;
    mtx_t mtx;
@@ -1361,20 +1363,31 @@ template_get(struct xdevice *d, VkPipelineLayout layout, struct xlayer_set *ls, 
    struct xtemplate *t = calloc(1, sizeof(*t));
    char err[200];
    /* 26.1.2: the data is the serialized shader with no leading bytes, aligned from its start (probe, stage 3) */
-   bool parsed = anvbin_parse(d->L, data, dn, 0, 0, 0, &t->bin, err, sizeof(err));
-   if (!parsed && d->L != &d->Lp && d->L->pd_size_patched) {
-      /* this project's patched driver: the same layout, prog_data longer by its C-for-Metal fields (layouts.h). Its
-       * own kernel injection only takes vkd3d's descriptor heap, so the layer serves XeSS' Vulkan path there too. */
-      struct anv_layout lp = *d->L;
-      lp.pd_size = lp.pd_size_patched;
-      char err2[200];
-      if (anvbin_parse(&lp, data, dn, 0, 0, 0, &t->bin, err2, sizeof(err2))) {
-         d->Lp = lp;
+   bool parsed;
+   if (d->L == &d->Lp || d->L == &d->Lf) {
+      /* an earlier template showed which build of its Mesa version this driver is */
+      parsed = anvbin_parse(d->L, data, dn, 0, 0, 0, &t->bin, err, sizeof(err));
+   } else {
+      /* The first template tells (anvbin_detect, layouts.h): Mesa as released; this project's patched driver, the
+       * same layout with prog_data longer by its C-for-Metal fields (its own kernel injection only takes vkd3d's
+       * descriptor heap, so the layer serves XeSS' Vulkan path there too); or a build with this project's
+       * performance series, whose push ranges are longer. The last is an unpatched driver in every other respect
+       * and gets a slot of its own: d->L == &d->Lp asks for the patched driver all over this file. */
+      struct anv_layout lb;
+      const enum anvbin_build build = anvbin_detect(d->L, data, dn, 0, &lb, &t->bin, err, sizeof(err));
+      parsed = build != ANVBIN_BUILD_NONE;
+      if (anvbin_build_is_patched_driver(build)) {
+         d->Lp = lb;
          d->L = &d->Lp;
-         t->bin.L = d->L;
-         parsed = true;
-         xlog("template (set %u): the patched driver's layout (prog_data %u bytes)", set_index, lp.pd_size);
+         xlog("template (set %u): the patched driver's layout (prog_data %u bytes)", set_index, lb.pd_size);
+      } else if (build == ANVBIN_BUILD_PERF) {
+         d->Lf = lb;
+         d->L = &d->Lf;
+         xlog("template (set %u): the layout of a build with the performance series (push ranges %u bytes)",
+              set_index, lb.push_ranges_size);
       }
+      if (parsed)
+         t->bin.L = d->L;
    }
    if (!parsed) {
       xlog("template (set %u) does not parse: %s", set_index, err);

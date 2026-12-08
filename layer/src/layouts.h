@@ -6,7 +6,13 @@
  * shim's self-test stays unanswered, XeSS uses its generic paths).
  * This project's patched drivers (patches/) serialize the same layout with prog_data longer by the C-for-Metal
  * fields of brw_cs_prog_data (pd_size_patched; every offset in the table is in front of them): measured the same way
- * on patched 26.1.2 (656) and 26.3.0 (664). The template tells which one a driver is (layer.c, template_get).
+ * on patched 26.1.2 (656) and 26.3.0 (664).
+ * A driver built with this project's performance series (patches/mesa-26.3-perf/; the package's lib/mesa-perf-*)
+ * has another struct anv_push_range, 12 bytes in place of 8, so the bind map's four push ranges are 48 bytes
+ * (anv_layout_perf; read from the series' patch "anv: make the start of a push range 16 bits" and checked against
+ * the template that such a build exports, tests/fixtures). Nothing else of the serialized shader differs.
+ * The template tells which of the three a driver is (anvbin_detect; layer.c, template_get): the driver's version
+ * string is the same for the patched driver and need not say anything for a build somebody made of the series.
  *
  * Order of the payload (anvbin.c):
  *   26.1, 26.3: stage, code size, code, brw_cs_prog_data (pd_size; its num_relocs counts the relocations), relocations
@@ -20,6 +26,11 @@
 struct anv_layout {
    const char *version;         /* driverInfo prefix, e.g. "Mesa 26.1." */
    uint32_t pd_size, pd_size_patched, stats_size, reloc_size, emb_size, input_att_size, push_ranges_size, dyn_desc_size, max_inline;
+   /* One struct anv_push_range of the bind map's four (push_ranges_size = 4 * pr_size): where its set, its start and
+    * its length are, start and length in units of 32 bytes, start pr_start_size bytes wide. Mesa: u32 index, u8 set,
+    * u8 dynamic offset index, u8 start, u8 length */
+   uint8_t pr_size, pr_set, pr_start, pr_start_size, pr_length;
+   bool perf_build;             /* this version has a build with the performance series (anv_layout_perf) */
    /* Mesa !45002 (27.0) replaced brw_*_prog_data by intel_shader_bin::info, which the driver writes in front of the
     * code; the code size and the relocation count are fields of the payload of their own then (program_size and
     * num_relocs -1) */
@@ -55,6 +66,7 @@ static const struct anv_layout anv_layouts[] = {
       .version = "Mesa 26.1.",
       .pd_size = 152, .pd_size_patched = 656, .stats_size = 72, .reloc_size = 16, .emb_size = 40, .input_att_size = 36,
       .push_ranges_size = 32, .dyn_desc_size = 32, .max_inline = 8,
+      .pr_size = 8, .pr_set = 4, .pr_start = 6, .pr_start_size = 1, .pr_length = 7,
       .stage = 0, .total_scratch = 20, .total_shared = 24, .program_size = 28, .num_relocs = 40, .grf_used = 68,
       .source_hash = 72, .source_hash_size = 4,
       .local_size = 80, .prog_offset = 92, .prog_mask = 104, .prog_spilled = 108, .uses_barrier = 112,
@@ -68,6 +80,7 @@ static const struct anv_layout anv_layouts[] = {
       .version = "Mesa 26.3.",
       .pd_size = 160, .pd_size_patched = 664, .stats_size = 80, .reloc_size = 16, .emb_size = 40, .input_att_size = 36,
       .push_ranges_size = 32, .dyn_desc_size = 32, .max_inline = 8,
+      .pr_size = 8, .pr_set = 4, .pr_start = 6, .pr_start_size = 1, .pr_length = 7, .perf_build = true,
       .stage = 0, .total_scratch = 20, .total_shared = 24, .program_size = 28, .num_relocs = 40, .grf_used = 68,
       .source_hash = 72, .source_hash_size = 8,
       .local_size = 88, .prog_offset = 100, .prog_mask = 112, .prog_spilled = 116, .uses_barrier = 120,
@@ -87,6 +100,7 @@ static const struct anv_layout anv_layouts[] = {
       .version = "Mesa 27.0.",
       .pd_size = 928, .stats_size = 80, .reloc_size = 16, .emb_size = 56, .input_att_size = 36,
       .push_ranges_size = 32, .dyn_desc_size = 32, .max_inline = 16,
+      .pr_size = 8, .pr_set = 4, .pr_start = 6, .pr_start_size = 1, .pr_length = 7,
       .info_first = true, .max_stats = 3,
       .stage = 8, .total_scratch = 16, .total_shared = 20, .program_size = -1, .num_relocs = -1, .grf_used = 24,
       .source_hash = 0, .source_hash_size = 8,
@@ -105,6 +119,36 @@ anv_layout_for(const char *driver_info)
       if (!strncmp(driver_info, anv_layouts[i].version, strlen(anv_layouts[i].version)))
          return &anv_layouts[i];
    return NULL;
+}
+
+/* The layout of this project's patched driver of a version (patches/, patches/mesa-26.3/): prog_data longer by the
+ * C-for-Metal fields. false if the version has none. */
+static inline bool
+anv_layout_patched(const struct anv_layout *L, struct anv_layout *out)
+{
+   if (!L->pd_size_patched)
+      return false;
+   *out = *L;
+   out->pd_size = L->pd_size_patched;
+   return true;
+}
+
+/* The layout of a build of a version with this project's performance series (patches/mesa-26.3-perf/): struct
+ * anv_push_range is u32 index, u16 start, u8 set, u8 dynamic offset index, u8 length and three bytes of padding.
+ * false if the version has no such build. */
+static inline bool
+anv_layout_perf(const struct anv_layout *L, struct anv_layout *out)
+{
+   if (!L->perf_build)
+      return false;
+   *out = *L;
+   out->pr_size = 12;
+   out->pr_start = 4;
+   out->pr_start_size = 2;
+   out->pr_set = 6;
+   out->pr_length = 8;
+   out->push_ranges_size = 4 * out->pr_size;
+   return true;
 }
 
 /* binding table entry (the same in 26.1, 26.3 and 27.0) */

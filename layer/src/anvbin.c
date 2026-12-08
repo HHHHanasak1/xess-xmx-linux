@@ -146,6 +146,56 @@ anvbin_parse(const struct anv_layout *L, const uint8_t *d, size_t n, size_t hdr_
    return true;
 }
 
+enum anvbin_build
+anvbin_detect(const struct anv_layout *L, const uint8_t *d, size_t n, size_t hdr_len, struct anv_layout *out,
+              struct anvbin *b, char *err, size_t errlen)
+{
+   struct anv_layout cand[3];
+   enum anvbin_build kind[3];
+   unsigned nc = 0;
+   cand[nc] = *L;
+   kind[nc++] = ANVBIN_BUILD_MESA;
+   if (anv_layout_patched(L, &cand[nc]))
+      kind[nc++] = ANVBIN_BUILD_PATCHED;
+   if (anv_layout_perf(L, &cand[nc]))
+      kind[nc++] = ANVBIN_BUILD_PERF;
+   unsigned parsed = 0, found = 0;
+   char e[200], first[200] = "";
+   for (unsigned i = 0; i < nc; i++) {
+      if (anvbin_parse(&cand[i], d, n, hdr_len, 0, 0, b, e, sizeof(e))) {
+         if (!parsed++)
+            found = i;
+      } else if (i == 0) {
+         snprintf(first, sizeof(first), "%s", e);
+      }
+   }
+   if (!parsed) {
+      snprintf(err, errlen, "%s", first);
+      return ANVBIN_BUILD_NONE;
+   }
+   if (parsed > 1) {
+      snprintf(err, errlen, "%u of the %u layouts of %s take it", parsed, nc, L->version);
+      return ANVBIN_BUILD_NONE;
+   }
+   *out = cand[found];
+   if (!anvbin_parse(out, d, n, hdr_len, 0, 0, b, err, errlen))
+      return ANVBIN_BUILD_NONE;
+   if (kind[found] == ANVBIN_BUILD_MESA)
+      b->L = L;
+   return kind[found];
+}
+
+const char *
+anvbin_build_name(enum anvbin_build build)
+{
+   switch (build) {
+   case ANVBIN_BUILD_MESA: return "Mesa as released";
+   case ANVBIN_BUILD_PATCHED: return "this project's patched driver";
+   case ANVBIN_BUILD_PERF: return "a build with this project's performance series";
+   default: return "none";
+   }
+}
+
 /* ---- writer ---- */
 struct wr {
    uint8_t *d;
@@ -444,11 +494,15 @@ anvbin_heap_template(const struct anvbin *t, uint8_t *so_dword, char *info, size
    char inl[64] = "";
    for (unsigned i = 0; i < t->inline_count; i++)
       snprintf(inl + strlen(inl), sizeof(inl) - strlen(inl), "%s%u", i ? "," : "", t->inline_dwords[i]);
-   const uint8_t *r0 = t->push_ranges;   /* struct anv_push_range: u32 index, u8 set, u8 dynamic offset, u8 start,
-                                          * u8 length (32-byte units) */
+   /* push range 0 (struct anv_push_range, its fields where the layout has them): set, start and length, the last
+    * two in units of 32 bytes */
+   const uint8_t *r0 = t->push_ranges;
+   const unsigned r0_set = r0[L->pr_set], r0_length = r0[L->pr_length];
+   const unsigned r0_start = L->pr_start_size == 2 ? r0[L->pr_start] | (unsigned)r0[L->pr_start + 1] << 8 :
+                                                     r0[L->pr_start];
    snprintf(info, infolen, "binding mode %u, %u surfaces, %u samplers, inline [%s], push range 0: set %u start %u "
-            "length %u, binding mask %#x", t->layout_type, t->surface_count, t->sampler_count, inl, r0[4], r0[6] * 32,
-            r0[7] * 32, t->binding_mask);
+            "length %u, binding mask %#x", t->layout_type, t->surface_count, t->sampler_count, inl, r0_set,
+            r0_start * 32, r0_length * 32, t->binding_mask);
    if (!L->dyn_state_base || t->layout_type != L->layout_type_heap)
       return false;
    bool lo = false, hi = false;
@@ -467,7 +521,7 @@ anvbin_heap_template(const struct anvbin *t, uint8_t *so_dword, char *info, size
          extra++;
    }
    /* the push data address inline, the whole client push data (256 bytes) in the push buffer from its start */
-   if (!lo || !hi || so < 0 || extra || r0[4] != ANV_SET_PUSH_CONSTANTS || r0[6] != 0 || r0[7] != 8)
+   if (!lo || !hi || so < 0 || extra || r0_set != ANV_SET_PUSH_CONSTANTS || r0_start != 0 || r0_length != 8)
       return false;
    *so_dword = (uint8_t)so;
    return true;

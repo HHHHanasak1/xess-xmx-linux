@@ -13,7 +13,7 @@
  * Xe-HPG (DG2 / Arc A, Meteor Lake and Arrow Lake graphics) is not served: the same mode switch is missing, and its
  * SIMD8 kernel set spills at 128 GRF. It stays with the patched driver.
  * The ids: layer/gpu-ids.txt (Mesa 26.3's Panther Lake, Wildcat Lake, Lunar Lake and Battlemage ids), which
- * build.sh turns into gpu_ids.inc and install.sh reads for its stock-mode choice. */
+ * build.sh turns into gpu_ids.inc and install.sh reads to choose the session's driver. */
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
