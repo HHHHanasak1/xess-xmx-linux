@@ -104,13 +104,16 @@ jobs:
       - name: build with the developer tools (the debug archive's layer)
         run: XMX_LAYER_TOOLS=1 VULKAN_HEADERS="$PWD/vulkan-headers" bash layer/build.sh out-debug
       - name: unit tests (those without IGC, kernel sets or a device are skipped by the script)
-        run: bash layer/tests/build.sh out/tests
-      - name: exports, glibc floor at most 2.38, the developer tools only in the debug layer
+        run: VULKAN_HEADERS="$PWD/vulkan-headers" bash layer/tests/build.sh out/tests
+      - name: the device test of XMX_LAYER_FSR compiles (it needs a GPU to run)
+        run: VULKAN_HEADERS="$PWD/vulkan-headers" bash layer/tests/build-fsrtest.sh out/fsrtest
+      - name: exports, glibc floor at most 2.38, XMX_LAYER_FSR in both layers, the developer tools only in the debug layer
         run: |
           for so in out/libVkLayer_xess_xmx.so out-debug/libVkLayer_xess_xmx.so; do
             nm -D --defined-only $so | grep -q ' xmx_NegotiateLoaderLayerInterfaceVersion$'
             v=$(objdump -T $so | grep -o 'GLIBC_2\.[0-9]*' | sort -t. -k2 -n -u | tail -1 | cut -d. -f2)
             echo "$so: GLIBC_2.$v"; [ "$v" -le 38 ]
+            grep -aq 'fsr: XMX_LAYER_FSR=fixed' $so
           done
           for s in 'drawprof: recording' 'heap: capture mode'; do
             grep -aq "$s" out-debug/libVkLayer_xess_xmx.so
