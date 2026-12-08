@@ -2,10 +2,11 @@
  * vkCmdFillBuffer that the layer records as a compute dispatch as after the driver's own fill, and is the
  * application's state around it untouched? No window.
  *
- *   filltest            runs the cases twice in child processes, (a) with XMX_LAYER_FILL unset and (b) with
+ *   filltest            runs the cases twice in child processes, (a) with XMX_LAYER_FILL=off and (b) with
  *                       XMX_LAYER_FILL=cs, prints both tables and compares them, and checks in the layer's log of (b)
  *                       that exactly the fills the rules allow were replaced. "RESULT filltest PASS|FAIL ..." and
  *                       exit code 0 or 1. Without the layer in the loader's path both runs test the driver's fill.
+ *                       (Both runs name the switch: unset, it is cs for vkd3d-proton and off for everything else.)
  *   filltest cases      one run of the cases in this environment ("CASE <name> PASS|FAIL|SKIP ...")
  *   filltest bench      the benchmark in both modes: GPU time (time stamps) and wall time per fill of the three
  *                       sizes the game has, between compute dispatches and between render passes, medians of 40
@@ -42,6 +43,8 @@
  * edges, whole, nobda, local, xess, first, state, draw, order, conditional, statistics, secondary, reuse, threads);
  * FILLTEST_MARK=1 prints "@@ <case>" to stderr when a case is done (to find its lines in a driver's debug output,
  * e.g. INTEL_DEBUG=pc); FILLTEST_FRAMES, FILLTEST_FRAME_MS and FILLTEST_CTL for "filltest frames" (above).
+ * FILLTEST_ENGINE=<name> is the Vulkan engine name the test gives (default: none; "vkd3d" is the one the layer's
+ * default is for: with it, "filltest cases" without XMX_LAYER_FILL must have its fills replaced, and without it not).
  * XMX_LAYER_FILL_MIN is read as the layer reads it, to know which fills it has to replace;
  * XMX_LAYER_FILL_ANY_DRIVER=1 lets the layer replace fills on a driver that is not ANV (lavapipe).
  * Built by tests/build-filltest.sh (gcc, glslangValidator, the Vulkan headers). */
@@ -1377,7 +1380,9 @@ init(void)
       exit(2);
    }
    vkCreateInstance = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
+   const char *engine = getenv("FILLTEST_ENGINE");
    const VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "filltest",
+                                   .pEngineName = engine && *engine ? engine : NULL,
                                    .apiVersion = VK_API_VERSION_1_3 };
    const char *iext[1] = { "VK_KHR_surface" };
    const VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
@@ -1485,17 +1490,18 @@ init(void)
       if (end != e && !*end)
          fill_min = v;
    }
-   const char *sw = getenv("XMX_LAYER_FILL");
-   printf("filltest: %s, driver %s %s, queue family %u, XMX_LAYER_FILL=%s, threshold %llu bytes%s%s\n",
-          props.properties.deviceName, drv.driverName, drv.driverInfo, qfam, sw ? sw : "(unset)",
-          (unsigned long long)fill_min, has_cond ? "" : ", no conditional rendering",
+   const char *sw = getenv("XMX_LAYER_FILL"), *en = getenv("FILLTEST_ENGINE");
+   printf("filltest: %s, driver %s %s, queue family %u, engine %s, XMX_LAYER_FILL=%s, threshold %llu bytes%s%s\n",
+          props.properties.deviceName, drv.driverName, drv.driverInfo, qfam, en && *en ? en : "(none)",
+          sw ? sw : "(unset)", (unsigned long long)fill_min, has_cond ? "" : ", no conditional rendering",
           has_stats ? "" : ", no pipeline statistics");
    fflush(stdout);
 }
 
 /* ---- the two runs ---- */
-/* runs "filltest <sub>" with XMX_LAYER_FILL unset (cs false) or cs, the layer's log into `log`; its output, each line
- * printed with the prefix; returns the exit code (-1: not run) */
+/* runs "filltest <sub>" with XMX_LAYER_FILL=off (cs false) or cs, the layer's log into `log`; its output, each line
+ * printed with the prefix; returns the exit code (-1: not run). The switch is named in both runs: unset, it means cs
+ * for an application whose engine is vkd3d and off for any other (src/fill.h). */
 static int
 child(const char *sub, bool cs, const char *log, const char *prefix, char **text)
 {
@@ -1507,10 +1513,7 @@ child(const char *sub, bool cs, const char *log, const char *prefix, char **text
    if (pid < 0)
       return -1;
    if (pid == 0) {
-      if (cs)
-         setenv("XMX_LAYER_FILL", "cs", 1);
-      else
-         unsetenv("XMX_LAYER_FILL");
+      setenv("XMX_LAYER_FILL", cs ? "cs" : "off", 1);
       setenv("XMX_LAYER_LOG", log, 1);
       dup2(fd[1], 1);
       close(fd[0]);
@@ -1656,7 +1659,7 @@ run_both(void)
       ok = false;
    }
    if (s_off == 3 || r0) {
-      printf("filltest: the layer replaced fills in the run without XMX_LAYER_FILL\n");
+      printf("filltest: the layer replaced fills in the run with XMX_LAYER_FILL=off\n");
       ok = false;
    }
    printf("RESULT filltest %s cases=%d differences=%d layer=%s fills=%llu replaced=%llu expected=%llu\n",

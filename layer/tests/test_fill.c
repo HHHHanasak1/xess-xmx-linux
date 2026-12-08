@@ -202,8 +202,11 @@ int
 main(int argc, char **argv)
 {
    if (argc > 1 && !strcmp(argv[1], "env")) {
-      printf("cs=%d bad=%s min=%llu any=%d\n", xfill_cs(), xfill_env_bad() ? xfill_env_bad() : "-",
-             (unsigned long long)xfill_min(), xfill_any_driver());
+      /* on: xfill_wanted for the engines "vkd3d", "DXVK", "vkd3d-proton", "" and none */
+      printf("cs=%d unset=%d bad=%s min=%llu any=%d on=%d%d%d%d%d\n", xfill_cs(), xfill_env_unset(),
+             xfill_env_bad() ? xfill_env_bad() : "-", (unsigned long long)xfill_min(), xfill_any_driver(),
+             xfill_wanted("vkd3d"), xfill_wanted("DXVK"), xfill_wanted("vkd3d-proton"), xfill_wanted(""),
+             xfill_wanted(NULL));
       return 0;
    }
    const char *dir = argc > 1 ? argv[1] : ".";
@@ -302,19 +305,34 @@ main(int argc, char **argv)
    for (int r = 0; r < XFILL_R_N; r++)
       CHECK(strcmp(xfill_reason_name(r), "?") != 0);
 
-   /* the switch: only "cs" turns it on; the threshold is a whole number of bytes */
-   check_env(argv[0], "", "cs=0 bad=- min=65536 any=0");
-   check_env(argv[0], "XMX_LAYER_FILL=cs", "cs=1 bad=- min=65536 any=0");
-   check_env(argv[0], "XMX_LAYER_FILL=", "cs=0 bad=- min=65536 any=0");
-   check_env(argv[0], "XMX_LAYER_FILL=CS", "cs=0 bad=CS min=65536 any=0");
-   check_env(argv[0], "XMX_LAYER_FILL=1", "cs=0 bad=1 min=65536 any=0");
-   check_env(argv[0], "XMX_LAYER_FILL=cs XMX_LAYER_FILL_MIN=4", "cs=1 bad=- min=4 any=0");
-   check_env(argv[0], "XMX_LAYER_FILL=cs XMX_LAYER_FILL_MIN=0x100000", "cs=1 bad=- min=1048576 any=0");
-   check_env(argv[0], "XMX_LAYER_FILL=cs XMX_LAYER_FILL_MIN=64k", "cs=1 bad=- min=65536 any=0");
-   check_env(argv[0], "XMX_LAYER_FILL=cs XMX_LAYER_FILL_MIN=", "cs=1 bad=- min=65536 any=0");
-   check_env(argv[0], "XMX_LAYER_FILL=cs XMX_LAYER_FILL_ANY_DRIVER=1", "cs=1 bad=- min=65536 any=1");
-   check_env(argv[0], "XMX_LAYER_FILL=cs XMX_LAYER_FILL_ANY_DRIVER=0", "cs=1 bad=- min=65536 any=0");
+   /* the switch. Unset (or empty): the default, which is for vkd3d-proton alone (its engine name exactly); every
+    * other engine: off */
+   char want[80];
+   snprintf(want, sizeof(want), "cs=0 unset=1 bad=- min=65536 any=0 on=%d0000", XFILL_DEFAULT_VKD3D ? 1 : 0);
+   check_env(argv[0], "", want);
+   check_env(argv[0], "XMX_LAYER_FILL=", want);
+   snprintf(want, sizeof(want), "cs=0 unset=1 bad=- min=4 any=1 on=%d0000", XFILL_DEFAULT_VKD3D ? 1 : 0);
+   check_env(argv[0], "XMX_LAYER_FILL_MIN=4 XMX_LAYER_FILL_ANY_DRIVER=1", want);
+   /* set: "cs" turns it on and "off" turns it off, for every engine */
+   check_env(argv[0], "XMX_LAYER_FILL=cs", "cs=1 unset=0 bad=- min=65536 any=0 on=11111");
+   check_env(argv[0], "XMX_LAYER_FILL=off", "cs=0 unset=0 bad=- min=65536 any=0 on=00000");
+   /* anything else must not replace any fill, for vkd3d-proton either */
+   check_env(argv[0], "XMX_LAYER_FILL=CS", "cs=0 unset=0 bad=CS min=65536 any=0 on=00000");
+   check_env(argv[0], "XMX_LAYER_FILL=1", "cs=0 unset=0 bad=1 min=65536 any=0 on=00000");
+   check_env(argv[0], "XMX_LAYER_FILL=on", "cs=0 unset=0 bad=on min=65536 any=0 on=00000");
+   check_env(argv[0], "XMX_LAYER_FILL=OFF", "cs=0 unset=0 bad=OFF min=65536 any=0 on=00000");
+   check_env(argv[0], "XMX_LAYER_FILL=driver", "cs=0 unset=0 bad=driver min=65536 any=0 on=00000");
+   check_env(argv[0], "XMX_LAYER_FILL=fixed", "cs=0 unset=0 bad=fixed min=65536 any=0 on=00000");
+   /* the threshold is a whole number of bytes */
+   check_env(argv[0], "XMX_LAYER_FILL=cs XMX_LAYER_FILL_MIN=4", "cs=1 unset=0 bad=- min=4 any=0 on=11111");
+   check_env(argv[0], "XMX_LAYER_FILL=cs XMX_LAYER_FILL_MIN=0x100000", "cs=1 unset=0 bad=- min=1048576 any=0 on=11111");
+   check_env(argv[0], "XMX_LAYER_FILL=cs XMX_LAYER_FILL_MIN=64k", "cs=1 unset=0 bad=- min=65536 any=0 on=11111");
+   check_env(argv[0], "XMX_LAYER_FILL=cs XMX_LAYER_FILL_MIN=", "cs=1 unset=0 bad=- min=65536 any=0 on=11111");
+   check_env(argv[0], "XMX_LAYER_FILL=cs XMX_LAYER_FILL_ANY_DRIVER=1", "cs=1 unset=0 bad=- min=65536 any=1 on=11111");
+   check_env(argv[0], "XMX_LAYER_FILL=cs XMX_LAYER_FILL_ANY_DRIVER=0", "cs=1 unset=0 bad=- min=65536 any=0 on=11111");
 
+   printf("test_fill: unset XMX_LAYER_FILL means %s for engine vkd3d (XFILL_DEFAULT_VKD3D), off for every other\n",
+          XFILL_DEFAULT_VKD3D ? "cs" : "off");
    printf("test_fill: %llu checks, %d failed\n", checks, fails);
    return fails ? 1 : 0;
 }

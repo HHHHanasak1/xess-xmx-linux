@@ -2,6 +2,8 @@
 #define _GNU_SOURCE
 #include "submit.h"
 
+#include "engine.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -141,7 +143,7 @@ xsub_refusal(const struct xsub_where *w, bool any_driver)
    /* The application. The rule holds for any application (submit.h), but only vkd3d-proton is known to record such
     * a command buffer, and with the mode on every command buffer command of the application goes through the layer:
     * other applications are left exactly as they are. */
-   if (!w->engine || strcmp(w->engine, "vkd3d"))
+   if (!xmx_engine_is_vkd3d(w->engine))
       return "the application's Vulkan engine is not vkd3d";
    if (!any_driver) {
       if (!w->anv)

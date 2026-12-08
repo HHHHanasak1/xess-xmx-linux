@@ -1,4 +1,4 @@
-/* fill.h - XMX_LAYER_FILL=cs: large vkCmdFillBuffer calls as a compute dispatch (experimental, off by default).
+/* fill.h - XMX_LAYER_FILL=cs: large vkCmdFillBuffer calls as a compute dispatch.
  *
  * ANV fills a buffer with one BLORP rectangle on the 3D pipeline, over a linear surface that is as wide as the range
  * allows (Mesa 26.3: anv_cmd_buffer_fill_area in anv_blorp.c, isl_surf_from_mem). On an Arc B390 that writes about
@@ -10,8 +10,9 @@
  * With XMX_LAYER_FILL=cs the layer records, in place of such a fill, a dispatch of a pipeline of its own that stores
  * the value through the buffer's device address (fill.comp), between two barriers of its own, and then binds the
  * compute pipeline and pushes the compute push constants the application had: the application's state is as before.
- * A fill stays the driver's when the layer cannot be sure of the same result (xfill_reason). Unset, or any other value:
- * nothing of this is hooked and every call is passed on as before.
+ * A fill stays the driver's when the layer cannot be sure of the same result (xfill_reason). XMX_LAYER_FILL=off, or
+ * any other value: nothing of this is hooked and every call is passed on as before. Unset: cs for vkd3d-proton, off
+ * for every other application (XFILL_DEFAULT_VKD3D below, engine.h).
  *
  * This file has the parts that need no driver, so that tests/test_fill.c can run them: the switch, what a fill becomes
  * (xfill_plan) and the counters. layer.c has the hooks, the pipeline and the calls into the driver;
@@ -24,9 +25,23 @@
 
 #include <vulkan/vulkan.h>
 
-/* XMX_LAYER_FILL=cs (read once); xfill_env_bad: a value that is not "cs" (it counts as unset), else NULL */
+/* ---- the switch ---- */
+/* What an unset XMX_LAYER_FILL means for vkd3d-proton (an application whose Vulkan engine name is "vkd3d", engine.h):
+ * true = cs, false = off. This line is the only place that decides it. For every other application unset means off,
+ * whatever this line says: the mode was measured and device-tested under vkd3d-proton only (Wuthering Waves, XeSS SR
+ * + FG 4x, Arc B390, 2026-12-08: a fill of 8.2 MB in 12.9 us in place of 120.4 us, about 0.6 ms of GPU time per
+ * rendered frame at 4x). XMX_LAYER_FILL=cs opts another engine in (the mode's own conditions, fill_setup in layer.c,
+ * still decide per device), and XMX_LAYER_FILL=off turns the mode off for vkd3d-proton too. Unset also means off
+ * next to this project's patched driver, where the mode was not tested (engine.h). */
+#define XFILL_DEFAULT_VKD3D true
+/* XMX_LAYER_FILL (read once): xfill_cs: it says cs; xfill_env_unset: unset or empty; xfill_env_bad: a value that is
+ * neither "cs" nor "off" (it counts as off), else NULL */
 bool xfill_cs(void);
+bool xfill_env_unset(void);
 const char *xfill_env_bad(void);
+/* The mode for an application with this Vulkan engine name (NULL or "": none given): what the variable says, and
+ * while it is unset XFILL_DEFAULT_VKD3D for vkd3d-proton and off for everything else. */
+bool xfill_wanted(const char *engine);
 /* XMX_LAYER_FILL_MIN=<bytes>: the smallest fill that is replaced (default XFILL_MIN_DEFAULT; read once) */
 #define XFILL_MIN_DEFAULT 65536u
 uint64_t xfill_min(void);

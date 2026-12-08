@@ -2,6 +2,8 @@
 #define _GNU_SOURCE
 #include "fsr.h"
 
+#include "engine.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,19 +16,20 @@
 
 /* ---- XMX_LAYER_FSR ---- */
 static once_flag env_once = ONCE_FLAG_INIT;
-static bool env_fixed;
+static bool env_fixed, env_unset = true;
 static const char *env_bad;
 
 static void
 env_init(void)
 {
    const char *e = getenv("XMX_LAYER_FSR");
-   if (!e || !*e || !strcmp(e, "app"))
+   if (!e || !*e)
       return;
+   env_unset = false;
    if (!strcmp(e, "fixed"))
       env_fixed = true;
-   else
-      env_bad = e;
+   else if (strcmp(e, "app"))
+      env_bad = e;   /* a value that is not understood must not change any pipeline */
 }
 
 bool
@@ -34,6 +37,20 @@ xfsr_fixed(void)
 {
    call_once(&env_once, env_init);
    return env_fixed;
+}
+
+bool
+xfsr_env_unset(void)
+{
+   call_once(&env_once, env_init);
+   return env_unset;
+}
+
+bool
+xfsr_wanted(const char *engine)
+{
+   call_once(&env_once, env_init);
+   return env_unset ? XFSR_DEFAULT_VKD3D && xmx_engine_is_vkd3d(engine) : env_fixed;
 }
 
 const char *

@@ -35,7 +35,8 @@
  *    flush is not the one ANV makes of the barrier, so those stay;
  *  - the device: Mesa's Intel driver in a version whose submission path was read (xsub_mesa_known), on an Xe2 or Xe3
  *    GPU, on the xe kernel driver in a version whose batch epilogue and prologue were read (xsub_kernel_known), in an
- *    application whose Vulkan engine name is "vkd3d". Anything else: every command buffer is submitted as before.
+ *    application whose Vulkan engine name is "vkd3d" (engine.h). Anything else: every command buffer is submitted
+ *    as before.
  * XMX_LAYER_SUBMIT_BARRIER=keep is the way out: nothing of this is hooked and every call is passed on as it is.
  *
  * This file has the parts that need no driver, so that tests/test_submit.c can run them: the switch, where the mode
@@ -53,7 +54,8 @@
 enum xsub_mode { XSUB_KEEP, XSUB_DROP };
 /* What an unset XMX_LAYER_SUBMIT_BARRIER means. XSUB_DROP: the barrier command buffer is left out on the devices
  * xsub_refusal lets through, and the variable is only needed to turn that off (keep). XSUB_KEEP: nothing changes
- * unless a game's launch options say drop. This line is the only place that decides it. */
+ * unless a game's launch options say drop. This line is the only place that decides it. (An unset switch never
+ * acts next to this project's patched driver, where the mode was not tested: engine.h, sub_setup in layer.c.) */
 #define XSUB_DEFAULT XSUB_DROP
 /* XMX_LAYER_SUBMIT_BARRIER (read once): drop or keep; unset: XSUB_DEFAULT (xsub_env_unset); any other value counts
  * as keep (xsub_env_bad: that value, else NULL) */

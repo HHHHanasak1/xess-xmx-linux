@@ -52,6 +52,9 @@
 //                                                                    every second, as with 3
 //   5, 6                    -                                        158.8 fps, 95.6 % busy, latency 38.5 - 41.6 ms
 //                                                                    (every frame started 2 ms earlier)
+//   5, 6, set by this shim  173.8 and 170.2 fps, latency             155.1 and 156.5 fps, latency 38 - 43 ms; the
+//   (both automatic)        33 - 37 ms, the wait kept                check cut the wait by 1.5 and 2.0 ms and kept
+//                                                                    it (154.4 fps in a run in which it did not cut)
 //   3, 12                   no better than 3, 6
 // So by day, where the display limited, the images gave all of the gain; at night, where the GPU did, the frame
 // latency gave it and the images nothing. In every row the low latency's check kept its wait (at night with the
@@ -81,7 +84,8 @@
 //     length of the display's queue: 5 unshown Presents instead of 2 at 4x, up to 3 refresh intervals more
 //     wherever the frame rate reaches the limit (by reading; not measured). And Present no longer waits for the
 //     GPU, which the low latency's wait used to lean on (measured; AutoPace.h).
-// kAutomatic says which of the two the package does by itself. Either can be asked for with its switch.
+// kAutomatic says which of the two the package does by itself: both. Either can be turned off, or given another
+// number, with its switch.
 // Not measured: 2x, 3x and more than 4x; a frame rate below the display's refresh rate; a swap chain that is
 // initialized for 4x while the game's menu is at 2x; frame generation switched off on such a swap chain; the low
 // latency off; the package's own frame generation DLL (ffxfg/); V-Sync or a frame limiter with either number.
@@ -118,8 +122,12 @@ constexpr const char* kImagesSwitch = "IGDEXT_XEFG_SWAPCHAIN_IMAGES";    // auto
 //   AutoImages    the images, as IGDEXT_XEFG_SWAPCHAIN_IMAGES=auto
 //   AutoLatency   the frame latency, as IGDEXT_XEFG_LATENCY_FRAMES=auto
 //   AutoBoth      both; IGDEXT_XEFG_SWAPCHAIN_IMAGES=off and IGDEXT_XEFG_LATENCY_FRAMES=off turn each off
+// AutoBoth since 2026-12-08: it is the set that was measured as the best by day and at night (the table at the top),
+// and this shim was device-tested with both on. What it rests on a reading for, not on a measurement: with V-Sync
+// in the game or SteamOS's frame limiter (FIFO) the larger frame latency is a longer queue to the display
+// (the Presents per rendered frame + 1 unshown in place of 2), which IGDEXT_XEFG_LATENCY_FRAMES=off takes away.
 enum Automatic { AutoNothing, AutoImages, AutoLatency, AutoBoth };
-const Automatic kAutomatic = AutoNothing;
+const Automatic kAutomatic = AutoBoth;
 
 const int kVkd3dLatency = 3;       // DEFAULT_FRAME_LATENCY
 const int kVkd3dLatencyMax = 16;   // DXGI_MAX_SWAP_CHAIN_BUFFERS: the largest number vkd3d-proton takes

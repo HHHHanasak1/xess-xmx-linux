@@ -11,8 +11,9 @@
  * default, 1x1 with both combiner operations KEEP, and the driver compiles the ordinary per-pixel shader. The
  * application's handle is this "fixed variant". The layer keeps a copy of the create info, follows the shading rate
  * state of every command buffer, and binds the "dynamic variant" (the pipeline as the application asked for it, created
- * on first need) while the rate in force is not certain to be 1x1 for every fragment. XMX_LAYER_FSR=app, the default,
- * leaves everything as the application made it.
+ * on first need) while the rate in force is not certain to be 1x1 for every fragment. XMX_LAYER_FSR=app leaves
+ * everything as the application made it. Unset: fixed for vkd3d-proton, app for every other application
+ * (XFSR_DEFAULT_VKD3D below, engine.h).
  *
  * This file has the parts that need no driver, so that tests/test_fsr.c can run them: the rule (xfsr_rate_is_1x1), what
  * a SPIR-V module says (xfsr_spv_flags), the reading and the copy of a VkGraphicsPipelineCreateInfo (xfsr_classify,
@@ -26,10 +27,23 @@
 
 #include <vulkan/vulkan.h>
 
-/* XMX_LAYER_FSR=fixed (read once); xfsr_env_bad: a value that is neither "fixed" nor "app" (it counts as app),
- * else NULL */
+/* ---- the switch ---- */
+/* What an unset XMX_LAYER_FSR means for vkd3d-proton (an application whose Vulkan engine name is "vkd3d", engine.h):
+ * true = fixed, false = app. This line is the only place that decides it. For every other application unset means
+ * app, whatever this line says: the mode was measured and device-tested under vkd3d-proton only (Wuthering Waves,
+ * XeSS SR + FG 4x, Arc B390, 2026-12-08: the game never left 1x1, about 3% less GPU time in the graphics pipelines).
+ * Its rules are the specification's and hold for any application, so XMX_LAYER_FSR=fixed opts another engine in,
+ * and XMX_LAYER_FSR=app turns the mode off for vkd3d-proton too. Unset also means app next to this project's
+ * patched driver, where the mode was not tested (engine.h; layer.c looks at the driver when a device is created). */
+#define XFSR_DEFAULT_VKD3D true
+/* XMX_LAYER_FSR (read once): xfsr_fixed: it says fixed; xfsr_env_unset: unset or empty; xfsr_env_bad: a value that is
+ * neither "fixed" nor "app" (it counts as app), else NULL */
 bool xfsr_fixed(void);
+bool xfsr_env_unset(void);
 const char *xfsr_env_bad(void);
+/* The mode for an application with this Vulkan engine name (NULL or "": none given): what the variable says, and
+ * while it is unset XFSR_DEFAULT_VKD3D for vkd3d-proton and app for everything else. */
+bool xfsr_wanted(const char *engine);
 
 /* ---- the rule ----
  * True if the fragment shading rate of every fragment is certain to be 1x1 with this pipeline rate (w x h) and these

@@ -1,4 +1,5 @@
 /* test_fsr.c - src/fsr.c (XMX_LAYER_FSR) without a driver:
+ *   switch    the variable's values, and what it means for which Vulkan engine while it is unset (XFSR_DEFAULT_VKD3D)
  *   rule      xfsr_rate_is_1x1 against every value the primitive's and the attachment's rate can have
  *   spv       xfsr_spv_flags on hand-made modules and, with a folder, on glslang's (tests/fsr_*.vert, .geom, .frag,
  *             ph.comp)
@@ -15,6 +16,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "../src/fsr.h"
 
@@ -1600,18 +1603,80 @@ test_stats(void)
       CHECK(strcmp(xfsr_reason_name(r), "?") != 0);
 }
 
+/* ---- the switch ---- */
+/* what a child with this XMX_LAYER_FSR (NULL: unset) says: "<fixed 0|1> <unset 0|1> <bad value|-> on:" and then
+ * xfsr_wanted for the engines "vkd3d", "DXVK", "vkd3d-proton", "VKD3D", "" and none */
+static void
+check_env(const char *self, const char *sw, const char *want)
+{
+   int fd[2];
+   char got[200] = "";
+   if (pipe(fd))
+      return;
+   const pid_t pid = fork();
+   if (pid == 0) {
+      if (sw)
+         setenv("XMX_LAYER_FSR", sw, 1);
+      else
+         unsetenv("XMX_LAYER_FSR");
+      dup2(fd[1], 1);
+      execl(self, self, "env", (char *)NULL);
+      _exit(127);
+   }
+   close(fd[1]);
+   const ssize_t n = read(fd[0], got, sizeof(got) - 1);
+   got[n > 0 ? n : 0] = 0;
+   got[strcspn(got, "\n")] = 0;
+   close(fd[0]);
+   waitpid(pid, NULL, 0);
+   checks++;
+   if (strcmp(got, want)) {
+      fails++;
+      printf("FAIL XMX_LAYER_FSR=%s: \"%s\", expected \"%s\"\n", sw ? sw : "(unset)", got, want);
+   }
+}
+
+static void
+test_switch(const char *self)
+{
+   /* unset: the default, which is for vkd3d-proton alone (its engine name exactly); every other engine: app */
+   char want[64];
+   snprintf(want, sizeof(want), "0 1 - on: %d 0 0 0 0 0", XFSR_DEFAULT_VKD3D ? 1 : 0);
+   check_env(self, NULL, want);
+   check_env(self, "", want);                  /* empty counts as unset */
+   /* set: it decides for every engine */
+   check_env(self, "fixed", "1 0 - on: 1 1 1 1 1 1");
+   check_env(self, "app", "0 0 - on: 0 0 0 0 0 0");
+   /* anything else must not change any pipeline, for vkd3d-proton either */
+   check_env(self, "FIXED", "0 0 FIXED on: 0 0 0 0 0 0");
+   check_env(self, "1", "0 0 1 on: 0 0 0 0 0 0");
+   check_env(self, "on", "0 0 on on: 0 0 0 0 0 0");
+   check_env(self, "off", "0 0 off on: 0 0 0 0 0 0");
+   check_env(self, "fixed ", "0 0 fixed  on: 0 0 0 0 0 0");
+   check_env(self, "cs", "0 0 cs on: 0 0 0 0 0 0");
+}
+
 int
 main(int argc, char **argv)
 {
+   if (argc > 1 && !strcmp(argv[1], "env")) {
+      printf("%d %d %s on: %d %d %d %d %d %d\n", xfsr_fixed(), xfsr_env_unset(),
+             xfsr_env_bad() ? xfsr_env_bad() : "-", xfsr_wanted("vkd3d"), xfsr_wanted("DXVK"),
+             xfsr_wanted("vkd3d-proton"), xfsr_wanted("VKD3D"), xfsr_wanted(""), xfsr_wanted(NULL));
+      return 0;
+   }
+   test_switch(argv[0]);
    /* the variable is read once: "fixed" */
    setenv("XMX_LAYER_FSR", "fixed", 1);
-   CHECK(xfsr_fixed() && !xfsr_env_bad());
+   CHECK(xfsr_fixed() && !xfsr_env_bad() && !xfsr_env_unset() && xfsr_wanted("fsrtest") && xfsr_wanted(NULL));
    test_rule();
    test_spv(argc > 1 ? argv[1] : NULL);
    test_classify_and_save();
    test_relink();
    test_state();
    test_stats();
+   printf("test_fsr: unset XMX_LAYER_FSR means %s for engine vkd3d (XFSR_DEFAULT_VKD3D), app for every other\n",
+          XFSR_DEFAULT_VKD3D ? "fixed" : "app");
    printf("test_fsr: %u checks, %u failed\n", checks, fails);
    return fails ? 1 : 0;
 }

@@ -2,6 +2,8 @@
 #define _GNU_SOURCE
 #include "fill.h"
 
+#include "engine.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,7 +11,7 @@
 
 /* ---- XMX_LAYER_FILL, XMX_LAYER_FILL_MIN, XMX_LAYER_FILL_ANY_DRIVER ---- */
 static once_flag env_once = ONCE_FLAG_INIT;
-static bool env_cs, env_any;
+static bool env_cs, env_unset = true, env_any;
 static const char *env_bad;
 static uint64_t env_min = XFILL_MIN_DEFAULT;
 
@@ -18,10 +20,11 @@ env_init(void)
 {
    const char *e = getenv("XMX_LAYER_FILL");
    if (e && *e) {
+      env_unset = false;
       if (!strcmp(e, "cs"))
          env_cs = true;
-      else
-         env_bad = e;
+      else if (strcmp(e, "off"))
+         env_bad = e;   /* a value that is not understood must not replace any fill */
    }
    e = getenv("XMX_LAYER_FILL_MIN");
    if (e && *e) {
@@ -39,6 +42,20 @@ xfill_cs(void)
 {
    call_once(&env_once, env_init);
    return env_cs;
+}
+
+bool
+xfill_env_unset(void)
+{
+   call_once(&env_once, env_init);
+   return env_unset;
+}
+
+bool
+xfill_wanted(const char *engine)
+{
+   call_once(&env_once, env_init);
+   return env_unset ? XFILL_DEFAULT_VKD3D && xmx_engine_is_vkd3d(engine) : env_cs;
 }
 
 const char *

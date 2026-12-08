@@ -45,6 +45,7 @@
 #include "cmk.h"
 #include "compile.h"
 #include "drawprof.h"
+#include "engine.h"
 #include "fill.h"
 #include "fill_spv.h"
 #include "fsr.h"
@@ -154,10 +155,13 @@ struct xinstance {
    PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2;
    PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties;
    PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
-   /* XMX_LAYER_SUBMIT_BARRIER=drop (submit.h): the application's Vulkan engine name ("": none given), and whether
-    * the mode's functions are handed out for this instance (the switch says drop and the engine is vkd3d) */
+   /* The application's Vulkan engine name ("": none given), and which of the three modes are wanted for this
+    * instance, i.e. have their functions handed out for it (engine.h). sub: XMX_LAYER_SUBMIT_BARRIER says drop, or
+    * is unset with that as its default, and the engine is vkd3d. fsr_want, fill_want: XMX_LAYER_FSR says fixed /
+    * XMX_LAYER_FILL says cs, for any engine, or the variable is unset and the engine is vkd3d (xfsr_wanted,
+    * xfill_wanted). Whether a wanted mode acts on a device is the device's (xdevice.sub, fsr, fill). */
    char engine[32];
-   bool sub;
+   bool sub, fsr_want, fill_want;
 };
 
 #define DEVICE_FNS(X) \
@@ -299,13 +303,18 @@ struct xdevice {
    VkDeviceAddress smp_va;
    VkSamplerCreateInfo smp_ci[16];
    unsigned nsmp;
-   /* XMX_LAYER_FSR=fixed (fsr.h) and a device it applies to; fsr_strict: MUL of 1x1 and 1x1 is 1x1 here
-    * (fragmentShadingRateStrictMultiplyCombiner) */
-   bool fsr, fsr_strict;
+   /* XMX_LAYER_FSR=fixed (fsr.h; set, or the default for this application) and a device it applies to; fsr_strict:
+    * MUL of 1x1 and 1x1 is 1x1 here (fragmentShadingRateStrictMultiplyCombiner). fsr_why, fill_why, sub_why: for a
+    * mode that is wanted (xinstance) and does nothing on this device, the reason its own log line gives; else NULL.
+    * no_dflt: a mode whose switch is unset does not act on this device, because it has this project's patched
+    * driver (x_CreateDevice, engine.h). fsr_want, fill_want: the mode's functions are handed out for this device
+    * (xinstance's, but for a default that does not act here) */
+   bool fsr, fsr_strict, no_dflt, fsr_want, fill_want;
+   const char *fsr_why, *fill_why, *sub_why;
    PFN_vkCmdSetFragmentShadingRateKHR CmdSetFragmentShadingRateKHR;
-   /* XMX_LAYER_FILL=cs (fill.h) and a device it applies to: the layer's fill pipeline and its layout (16 bytes of
-    * compute push constants, no descriptor set), the smallest fill that is replaced, the most groups one dispatch
-    * may have, and bit f: queue family f has graphics and compute */
+   /* XMX_LAYER_FILL=cs (fill.h; set, or the default for this application) and a device it applies to: the layer's
+    * fill pipeline and its layout (16 bytes of compute push constants, no descriptor set), the smallest fill that is
+    * replaced, the most groups one dispatch may have, and bit f: queue family f has graphics and compute */
    bool fill;
    VkPipeline fill_pipe;
    VkPipelineLayout fill_layout;
@@ -4926,17 +4935,69 @@ tools_hint(void)
    }
 }
 
-/* XMX_LAYER_FILL when a device is created: whether the mode applies to it, its functions and the fill pipeline */
+/* For the log lines of XMX_LAYER_FSR and XMX_LAYER_FILL while the variable is unset: what the default is for this
+ * application and why (engine.h). on: the mode is wanted for it; dflt_vkd3d: XFSR_DEFAULT_VKD3D / XFILL_DEFAULT_VKD3D;
+ * on_value: the switch's value that turns the mode on. */
+static void
+mode_default(char *out, size_t n, bool on, bool dflt_vkd3d, const char *on_value, const char *engine)
+{
+   if (on)
+      snprintf(out, n, " (the default for engine " XMX_ENGINE_VKD3D ")");
+   else if (dflt_vkd3d && engine && *engine)
+      snprintf(out, n, " (the default for engine %s; %s is the default for engine " XMX_ENGINE_VKD3D " only)",
+               engine, on_value);
+   else if (dflt_vkd3d)
+      snprintf(out, n, " (the default for an application that names no engine; %s is the default for engine "
+               XMX_ENGINE_VKD3D " only)", on_value);
+   else
+      snprintf(out, n, " (the default)");
+}
+
+/* One clause of the "modes:" line of a device: why a mode is on or off there, in one wording for the three.
+ * unset / bad: the mode's variable is not set / has a value the layer does not know (that value); wanted: the mode
+ * is to act for this application (the variable, or its default); refused: wanted, but it does nothing on this
+ * device (the reason of the mode's own line); dflt_on: the default turns the mode on for vkd3d-proton; no_dflt: the
+ * default does not act on this device (the patched driver: refused says so and names the switch). */
+static void
+mode_why(char *out, size_t n, const char *var, bool unset, const char *bad, bool wanted, const char *refused,
+         bool dflt_on, const char *engine, bool no_dflt)
+{
+   if (bad)
+      snprintf(out, n, "%s=%s is not a value it has", var, bad);
+   else if (wanted && refused && unset && no_dflt)
+      snprintf(out, n, "off: %s", refused);
+   else if (wanted && refused)
+      snprintf(out, n, "%s%s, but not on this device: %s", unset ? "the default for engine " XMX_ENGINE_VKD3D : var,
+               unset ? "" : " is set", refused);
+   else if (!unset)
+      snprintf(out, n, "%s is set", var);
+   else if (wanted)
+      snprintf(out, n, "the default for engine " XMX_ENGINE_VKD3D);
+   else if (dflt_on && engine && *engine)
+      snprintf(out, n, "off: engine %s is not " XMX_ENGINE_VKD3D, engine);
+   else if (dflt_on)
+      snprintf(out, n, "off: the application names no engine, the default is for " XMX_ENGINE_VKD3D);
+   else
+      snprintf(out, n, "the default");
+}
+
+/* XMX_LAYER_FILL when a device is created: whether the mode applies to it, its functions and the fill pipeline
+ * (d->no_dflt: not by default on this device) */
 static void
 fill_setup(struct xdevice *d, struct xinstance *in, VkPhysicalDevice phys, const VkDeviceCreateInfo *ci,
            const VkPhysicalDeviceLimits *limits)
 {
-   if (!xfill_cs()) {
+   /* " (the default for engine vkd3d)" where the variable is unset: the mode's lines are the same but for this */
+   char dflt[160] = "";
+   if (xfill_env_unset())
+      mode_default(dflt, sizeof(dflt), in->fill_want, XFILL_DEFAULT_VKD3D, "cs", in->engine);
+   if (!in->fill_want) {
       if (xfill_env_bad())
-         xlog("fill: XMX_LAYER_FILL=%s is not cs: vkCmdFillBuffer stays the driver's", xfill_env_bad());
+         xlog("fill: XMX_LAYER_FILL=%s is neither cs nor off: vkCmdFillBuffer stays the driver's (off)",
+              xfill_env_bad());
       else
-         xlog("fill: XMX_LAYER_FILL unset (the default): vkCmdFillBuffer stays the driver's; cs: fills of at least "
-              "XMX_LAYER_FILL_MIN bytes (default %u) are recorded as a compute dispatch", XFILL_MIN_DEFAULT);
+         xlog("fill: XMX_LAYER_FILL=off%s: vkCmdFillBuffer stays the driver's; cs: fills of at least "
+              "XMX_LAYER_FILL_MIN bytes (default %u) are recorded as a compute dispatch", dflt, XFILL_MIN_DEFAULT);
       return;
    }
 #define X(n, a)                                      \
@@ -4979,7 +5040,9 @@ fill_setup(struct xdevice *d, struct xinstance *in, VkPhysicalDevice phys, const
    const bool any = xfill_any_driver();
    const char *why = NULL;
    VkResult res = VK_SUCCESS;
-   if (!any && drv.driverID != VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA)
+   if (xfill_env_unset() && d->no_dflt)
+      why = XMX_WHY_PATCHED("XMX_LAYER_FILL=cs");
+   else if (!any && drv.driverID != VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA)
       why = "not Mesa's Intel driver";
    else if (!any && !anv_layout_for(drv.driverInfo))
       why = "a driver version the layer does not know";
@@ -5028,15 +5091,17 @@ fill_setup(struct xdevice *d, struct xinstance *in, VkPhysicalDevice phys, const
       }
    }
    if (why) {
-      xlog("fill: XMX_LAYER_FILL=cs does nothing on this device: %s (%s, result %d)", why, drv.driverInfo, res);
+      d->fill_why = why;
+      xlog("fill: XMX_LAYER_FILL=cs%s does nothing on this device: %s (%s, result %d)", dflt, why, drv.driverInfo,
+           res);
       return;
    }
    d->fill_min = xfill_min();
    d->fill_max_groups = limits->maxComputeWorkGroupCount[0];
    d->fill = true;
-   xlog("fill: XMX_LAYER_FILL=cs: vkCmdFillBuffer of at least %llu bytes into a buffer with a device address is "
+   xlog("fill: XMX_LAYER_FILL=cs%s: vkCmdFillBuffer of at least %llu bytes into a buffer with a device address is "
         "recorded as a compute dispatch of %u bytes per invocation, at most %u groups (%s%s, queue families 0x%x)",
-        (unsigned long long)d->fill_min, XFILL_CHUNK_WORDS * 4, d->fill_max_groups, drv.driverInfo,
+        dflt, (unsigned long long)d->fill_min, XFILL_CHUNK_WORDS * 4, d->fill_max_groups, drv.driverInfo,
         any ? ", XMX_LAYER_FILL_ANY_DRIVER" : "", d->fill_families);
 }
 
@@ -5094,10 +5159,13 @@ sub_setup(struct xdevice *d, struct xinstance *in, VkPhysicalDevice phys)
    const struct xsub_where w = { in->engine[0] ? in->engine : NULL, drv.driverID == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA,
                                  drv.driverInfo, d->gen != NULL, kdrv, un.release, families };
    const bool any = xsub_any_driver();
-   const char *why = xsub_refusal(&w, any);
+   /* (no_dflt is only ever set for vkd3d-proton: another application is told that the mode is not for it) */
+   const char *why = xsub_env_unset() && d->no_dflt ? XMX_WHY_PATCHED("XMX_LAYER_SUBMIT_BARRIER=drop")
+                                                    : xsub_refusal(&w, any);
    if (!why && (!d->sub_QueueSubmit || !d->CreateCommandPool))
       why = "the driver lacks a function";
    if (why) {
+      d->sub_why = why;
       xlog("submit: XMX_LAYER_SUBMIT_BARRIER=drop%s does nothing on this device: %s (engine %s, %s, kernel driver "
            "%s, Linux %s)", dflt, why, in->engine[0] ? in->engine : "not named", drv.driverInfo,
            kdrv[0] ? kdrv : "unknown", un.release);
@@ -5206,7 +5274,7 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
    if (xms_enabled()) {
       MS_FNS(X)
    }
-   if (xfsr_fixed()) {
+   if (in->fsr_want) {
       FSR_FNS(X)
    }
 #undef X
@@ -5287,9 +5355,23 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
               "recording, at most %d per type and recording", XDP_TRACE_MAX);
    }
    tools_hint();
+   /* The defaults of the three modes below are not for this project's patched driver, the one that injects XeSS's
+    * kernels itself: they were measured and tested on the unpatched driver (engine.h). Only the template tells the
+    * two drivers apart (template_get: the patched one's prog_data is longer), so where a mode would act by default
+    * the self-test runs now, when the device is created, and not at XeSS's first kernel. A mode whose switch is
+    * set acts on the patched driver as on any other, and needs no look at the driver here. */
+   if ((in->fsr_want && xfsr_env_unset()) || (in->fill_want && xfill_env_unset()) || (in->sub && xsub_env_unset())) {
+      self_test(d);
+      d->no_dflt = !xmx_default_acts(in->engine, d->L == &d->Lp);
+   }
+   d->fsr_want = in->fsr_want && !(xfsr_env_unset() && d->no_dflt);
+   d->fill_want = in->fill_want && !(xfill_env_unset() && d->no_dflt);
    /* XMX_LAYER_FSR (fsr.h): fixed variants on Mesa's Intel driver, which decides at compile time whether a fragment
     * shader runs per coarse pixel, where the application uses the shading rate extension and draws with pipelines */
-   if (xfsr_fixed()) {
+   char fsr_dflt[160] = "";   /* " (the default for engine vkd3d)" where the variable is unset */
+   if (xfsr_env_unset())
+      mode_default(fsr_dflt, sizeof(fsr_dflt), in->fsr_want, XFSR_DEFAULT_VKD3D, "fixed", in->engine);
+   if (in->fsr_want) {
       d->CmdSetFragmentShadingRateKHR =
          (PFN_vkCmdSetFragmentShadingRateKHR)gdpa(*out, "vkCmdSetFragmentShadingRateKHR");
       VkPhysicalDeviceFragmentShadingRatePropertiesKHR frp = {
@@ -5298,7 +5380,9 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
       VkPhysicalDeviceDriverProperties drv = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, &frp };
       VkPhysicalDeviceProperties2 q = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv };
       const char *why = NULL;
-      if (!has_ext(ci_in, "VK_KHR_fragment_shading_rate")) {
+      if (xfsr_env_unset() && d->no_dflt) {
+         why = XMX_WHY_PATCHED("XMX_LAYER_FSR=fixed");
+      } else if (!has_ext(ci_in, "VK_KHR_fragment_shading_rate")) {
          why = "the application does not enable VK_KHR_fragment_shading_rate";
       } else if (has_ext(ci_in, "VK_EXT_shader_object")) {
          why = "VK_EXT_shader_object is enabled (draws without pipelines)";
@@ -5316,19 +5400,20 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
             why = "not Mesa's Intel driver";
       }
       d->fsr = !why;
+      d->fsr_why = why;
       d->fsr_strict = frp.fragmentShadingRateStrictMultiplyCombiner;
       if (d->fsr)
-         xlog("fsr: XMX_LAYER_FSR=fixed: pipelines with the dynamic fragment shading rate are created with a fixed "
-              "1x1 rate, and as the application made them once another rate can apply (%s, strict multiply %d)",
-              drv.driverInfo, d->fsr_strict);
+         xlog("fsr: XMX_LAYER_FSR=fixed%s: pipelines with the dynamic fragment shading rate are created with a "
+              "fixed 1x1 rate, and as the application made them once another rate can apply (%s, strict multiply "
+              "%d)", fsr_dflt, drv.driverInfo, d->fsr_strict);
       else
-         xlog("fsr: XMX_LAYER_FSR=fixed does nothing on this device: %s", why);
+         xlog("fsr: XMX_LAYER_FSR=fixed%s does nothing on this device: %s", fsr_dflt, why);
    } else if (xfsr_env_bad()) {
       xlog("fsr: XMX_LAYER_FSR=%s is neither fixed nor app: pipelines stay as the application makes them (app)",
            xfsr_env_bad());
    } else {
-      xlog("fsr: XMX_LAYER_FSR=app (the default): pipelines stay as the application makes them; fixed: a fixed 1x1 "
-           "rate for those with the dynamic fragment shading rate");
+      xlog("fsr: XMX_LAYER_FSR=app%s: pipelines stay as the application makes them; fixed: a fixed 1x1 rate for "
+           "those with the dynamic fragment shading rate", fsr_dflt);
    }
    /* XMX_LAYER_FILL (fill.h): large buffer fills as dispatches of a pipeline of the layer's, created here */
    fill_setup(d, in, phys, ci_in, &p2.properties.limits);
@@ -5353,6 +5438,21 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
    xmap_put(&devices, DKEY(*out), d);
    /* XMX_LAYER_SUBMIT_BARRIER (submit.h): vkd3d-proton's barrier command buffer left out of the submissions */
    sub_setup(d, in, phys);
+   /* the three modes on this device in one line: which are on, and whether that is the default for vkd3d-proton,
+    * the mode's variable, or (off) another engine or a condition of the device */
+   {
+      char fw[320], lw[320], sw[320];
+      mode_why(fw, sizeof(fw), "XMX_LAYER_FSR", xfsr_env_unset(), xfsr_env_bad(), in->fsr_want, d->fsr_why,
+               XFSR_DEFAULT_VKD3D, in->engine, d->no_dflt);
+      mode_why(lw, sizeof(lw), "XMX_LAYER_FILL", xfill_env_unset(), xfill_env_bad(), in->fill_want, d->fill_why,
+               XFILL_DEFAULT_VKD3D, in->engine, d->no_dflt);
+      /* (drop is for vkd3d-proton only: under another engine it is wanted, and refused, only when it is set) */
+      mode_why(sw, sizeof(sw), "XMX_LAYER_SUBMIT_BARRIER", xsub_env_unset(), xsub_env_bad(),
+               xsub_mode() == XSUB_DROP && (in->sub || !xsub_env_unset()), d->sub_why, XSUB_DEFAULT == XSUB_DROP,
+               in->engine, d->no_dflt);
+      xlog("modes: fsr %s (%s), fill %s (%s), submit %s (%s)", d->fsr ? "fixed" : "app", fw, d->fill ? "cs" : "off",
+           lw, d->sub ? "drop" : "keep", sw);
+   }
    char grf[32] = "kernels' own GRF";
    if (d->info.max_grf)
       snprintf(grf, sizeof(grf), "kernels at %u GRF", d->info.max_grf);
@@ -5436,10 +5536,14 @@ x_CreateInstance(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *al
       (PFN_vkGetPhysicalDeviceQueueFamilyProperties)gipa(*out, "vkGetPhysicalDeviceQueueFamilyProperties");
    in->GetPhysicalDeviceMemoryProperties =
       (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(*out, "vkGetPhysicalDeviceMemoryProperties");
-   /* XMX_LAYER_SUBMIT_BARRIER=drop is for vkd3d-proton, which names itself as Mesa's driconf knows it */
+   /* The three modes that are on by default are so for vkd3d-proton, which names itself as Mesa's driconf knows it
+    * (engine.h): XMX_LAYER_SUBMIT_BARRIER=drop is for it alone; XMX_LAYER_FSR and XMX_LAYER_FILL act for any
+    * engine when their variable says so, and for vkd3d-proton also when it is unset */
    if (ci->pApplicationInfo && ci->pApplicationInfo->pEngineName)
       snprintf(in->engine, sizeof(in->engine), "%s", ci->pApplicationInfo->pEngineName);
-   in->sub = xsub_mode() == XSUB_DROP && !strcmp(in->engine, "vkd3d");
+   in->sub = xsub_mode() == XSUB_DROP && xmx_engine_is_vkd3d(in->engine);
+   in->fsr_want = xfsr_wanted(in->engine);
+   in->fill_want = xfill_wanted(in->engine);
    xmap_put(&instances, DKEY(*out), in);
    /* physical devices -> instance */
    PFN_vkEnumeratePhysicalDevices enumerate = (PFN_vkEnumeratePhysicalDevices)gipa(*out, "vkEnumeratePhysicalDevices");
@@ -5500,11 +5604,13 @@ tool_hook(const char *name)
    return NULL;
 }
 
-/* XMX_LAYER_FSR=fixed: its functions, handed out as the tools' are (NULL while the variable does not say fixed) */
+/* XMX_LAYER_FSR=fixed: its functions, handed out as the tools' are, but only where the mode is wanted (on:
+ * xdevice.fsr_want for a device, xinstance.fsr_want where only the instance is known; NULL otherwise, so that an
+ * application the mode is not for has none of them between itself and the driver) */
 static PFN_vkVoidFunction
-fsr_hook(const char *name)
+fsr_hook(const char *name, bool on)
 {
-   if (!xfsr_fixed())
+   if (!on)
       return NULL;
 #define X(n, a)                                             \
    if (!strcmp(name, "vk" #n) || (*a && !strcmp(name, a))) \
@@ -5516,11 +5622,12 @@ fsr_hook(const char *name)
    return NULL;
 }
 
-/* XMX_LAYER_FILL=cs: its functions, handed out as the tools' are (NULL while the variable does not say cs) */
+/* XMX_LAYER_FILL=cs: its functions, handed out as the tools' are, but only where the mode is wanted (on:
+ * xdevice.fill_want, xinstance.fill_want; NULL otherwise) */
 static PFN_vkVoidFunction
-fill_hook(const char *name)
+fill_hook(const char *name, bool on)
 {
-   if (!xfill_cs())
+   if (!on)
       return NULL;
 #define X(n, a)                                             \
    if (!strcmp(name, "vk" #n) || (*a && !strcmp(name, a))) \
@@ -5592,15 +5699,13 @@ layer_device_proc(VkDevice device, const char *name)
    if (pf)
       return pf;
    DEVICE_HOOKS;
-   if ((pf = tool_hook(name)) || (pf = fsr_hook(name)) || (pf = fill_hook(name))) {
-      struct xdevice *d = dev_of(device);
+   struct xdevice *d = dev_of(device);
+   if ((pf = tool_hook(name)) || (pf = fsr_hook(name, d && d->fsr_want)) || (pf = fill_hook(name, d && d->fill_want)))
       return d && d->gdpa(device, name) ? pf : NULL;
-   }
    if (!strcmp(name, "vkCmdDispatchBaseKHR"))
       return (PFN_vkVoidFunction)x_CmdDispatchBase;
    if (!strcmp(name, "vkGetDeviceProcAddr"))
       return (PFN_vkVoidFunction)xmx_GetDeviceProcAddr;
-   struct xdevice *d = dev_of(device);
    return d ? d->gdpa(device, name) : NULL;
 }
 
@@ -5629,22 +5734,23 @@ layer_instance_proc(VkInstance instance, const char *name)
    if (!strcmp(name, "vkGetPhysicalDeviceFeatures2KHR"))
       return (PFN_vkVoidFunction)x_GetPhysicalDeviceFeatures2;
    DEVICE_HOOKS;
+   /* (the maps first: this function is also asked before the layer has seen any instance) */
+   struct xinstance *in = NULL;
+   if (instance) {
+      call_once(&maps_once, maps_init);
+      in = xmap_get(&instances, DKEY(instance));
+   }
    PFN_vkVoidFunction pf = tool_hook(name);
    if (!pf)
-      pf = fsr_hook(name);
+      pf = fsr_hook(name, in && in->fsr_want);
    if (!pf)
-      pf = fill_hook(name);
-   if (pf) {
-      struct xinstance *in = instance ? xmap_get(&instances, DKEY(instance)) : NULL;
+      pf = fill_hook(name, in && in->fill_want);
+   if (pf)
       return in && in->gipa(instance, name) ? pf : NULL;
-   }
    if (!strcmp(name, "vkGetInstanceProcAddr"))
       return (PFN_vkVoidFunction)xmx_GetInstanceProcAddr;
    if (!strcmp(name, "vkGetDeviceProcAddr"))
       return (PFN_vkVoidFunction)xmx_GetDeviceProcAddr;
-   if (!instance)
-      return NULL;
-   struct xinstance *in = xmap_get(&instances, DKEY(instance));
    return in ? in->gipa(instance, name) : NULL;
 }
 

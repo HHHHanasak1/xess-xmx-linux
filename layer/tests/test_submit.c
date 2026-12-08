@@ -7,6 +7,8 @@
 #define _GNU_SOURCE
 #include "../src/submit.h"
 
+#include "../src/engine.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -211,6 +213,21 @@ test_refusal(void)
    CHECK(strstr(xsub_refusal(&w, false), "engine"));
    w.engine = "vkd3d-proton";
    CHECK(strstr(xsub_refusal(&w, false), "engine"));
+   /* the test is the one of src/engine.h, which XMX_LAYER_FSR and XMX_LAYER_FILL use for their defaults: the name
+    * exactly */
+   w.engine = "";
+   CHECK(strstr(xsub_refusal(&w, false), "engine"));
+   w.engine = "VKD3D";
+   CHECK(strstr(xsub_refusal(&w, false), "engine"));
+   w.engine = "vkd3d ";
+   CHECK(strstr(xsub_refusal(&w, false), "engine"));
+   CHECK(xmx_engine_is_vkd3d("vkd3d") && !xmx_engine_is_vkd3d("DXVK") && !xmx_engine_is_vkd3d("") &&
+         !xmx_engine_is_vkd3d(NULL) && !xmx_engine_is_vkd3d("vkd3d-proton") && !strcmp(XMX_ENGINE_VKD3D, ok.engine));
+   /* a default acts for vkd3d-proton, and not next to this project's patched driver */
+   CHECK(xmx_default_acts("vkd3d", false) && !xmx_default_acts("vkd3d", true) && !xmx_default_acts("DXVK", false) &&
+         !xmx_default_acts("DXVK", true) && !xmx_default_acts(NULL, false) && !xmx_default_acts("", false));
+   CHECK(!strcmp(XMX_WHY_PATCHED("XMX_LAYER_FILL=cs"),
+                 "the package's patched driver (not tested there); XMX_LAYER_FILL=cs turns it on"));
    w = ok;
    w.anv = false;
    CHECK(strstr(xsub_refusal(&w, false), "not Mesa's Intel driver"));
