@@ -8,8 +8,9 @@
 #      the reason in the hook's lines
 #   3. XESS_LL, XESS_ASYNC, XESS_LATENCY_FRAMES, XESS_LOG, the hook's own log
 #   4. a run that is killed outright, and a second run of a game whose first run is still alive
-#   5. VKD3D_DISABLE_EXTENSIONS in stock and patched mode, with lists and MESA of the launch options, and XESS_HEAP=1
-#   6. no_staggered_submit in VKD3D_CONFIG in stock and patched mode, and with a value of the launch options
+#   5. VKD3D_DISABLE_EXTENSIONS in stock, perf and patched mode, with lists and MESA of the launch options, and
+#      XESS_HEAP=1
+#   6. no_staggered_submit in VKD3D_CONFIG in stock, perf and patched mode, and with a value of the launch options
 # The sandbox is a temporary folder with a package made of this tree's hook plus stand-ins for the binaries, a HOME
 # and a prefix: nothing outside it is touched, and no Proton, Steam, GPU or network is needed.
 # Run: python3 tools/tests/hook-sandbox.py     (KEEP=1 keeps the sandbox and prints its path)
@@ -479,6 +480,8 @@ def main():
              "ANV_CM_KERNEL_DIR": pkg + "/kernels", "VKD3D_DISABLE_EXTENSIONS": all3}
     patched = {"VK_DRIVER_FILES": pkg + "/run/intel_icd.json", "ANV_CM_KERNEL_DIR": pkg + "/kernels",
                "VKD3D_DISABLE_EXTENSIONS": all3}
+    # perf mode: as stock mode, with the package's Mesa that has the performance series
+    perf = dict(stock, MESA="perf-26.3.1")
     # xmx-stock.sh: the system's Intel driver with the layer, here in a session of the patched driver
     wrapper = dict(patched, VK_DRIVER_FILES="/usr/share/vulkan/icd.d/intel_icd.x86_64.json",
                    VK_ADD_LAYER_PATH=pkg + "/layer", VK_LOADER_LAYERS_ENABLE="VK_LAYER_XESS_xmx")
@@ -501,6 +504,16 @@ def main():
             ("stock mode, XESS_HEAP=OFF: as without it", stock, "XESS_HEAP=OFF", "", None),
             ("stock mode, XESS_HEAP=1 MESA=26.3 (a patched driver for this game): the heap stays off, and why", stock,
              "XESS_HEAP=1 MESA=26.3", "", "patched driver"),
+            ("perf mode: the session's list as it is", perf, "", "", None),
+            ("perf mode, XESS_HEAP=1: the descriptor heap taken out", perf, "XESS_HEAP=1", no_heap, "taken out"),
+            ("perf mode, XESS_HEAP=1 MESA=stock-26.3.1 (the unpatched driver for this game): the heap taken out", perf,
+             "XESS_HEAP=1 MESA=stock-26.3.1", no_heap, "taken out"),
+            ("perf mode, XESS_HEAP=1 MESA=26.3 (a patched driver for this game): the heap stays off, and why", perf,
+             "XESS_HEAP=1 MESA=26.3", "", "patched driver"),
+            ("stock mode, XESS_HEAP=1 MESA=perf-26.3.1 (the performance series for this game): the heap taken out",
+             stock, "XESS_HEAP=1 MESA=perf-26.3.1", no_heap, "taken out"),
+            ("stock mode, XESS_HEAP=1 MESA=perf (a prefix: the package's ICD loads the build with the performance "
+             "series for it as well): the heap taken out", stock, "XESS_HEAP=1 MESA=perf", no_heap, "taken out"),
             ("patched mode: the session's list as it is", patched, "", "", None),
             ("patched mode, XESS_HEAP=1: the heap stays off, and why", patched, "XESS_HEAP=1", "", "patched driver"),
             ("patched mode, XESS_HEAP=1 with a list of the launch options: all three added", patched,
@@ -523,6 +536,7 @@ def main():
     for what, session, line, want, said in (
             ("stock mode: set", stock, "", " | " + flag, None),
             ("patched mode: set", patched, "", " | " + flag, None),
+            ("perf mode: set", perf, "", " | " + flag, None),
             ("xmx-stock.sh: set", wrapper, "", " | " + flag, None),
             ("with XESS=auto as well", stock, "XESS=auto", None, None),
             ("a value of the launch options: added to it, and said so", stock, "VKD3D_CONFIG=dxr,",

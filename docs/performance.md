@@ -9,7 +9,7 @@
 - **XMX** (Xe Matrix Extensions, the GPU's hardware matrix engines): the native path this project enables.
 - **FG 3x**: XeSS frame generation at 3x (`XESS_FG=3`). XeSS's generic path offers at most 2x, so DP4a is compared without frame generation only.
 - **26.1.2 / 26.3**: this project's patched Mesa ANV (Intel's open-source Vulkan driver) builds from release `20261104` (Mesa `26.1.2` / `26.3.0-rc3`).
-- **Unpatched + layer**: Mesa `26.3.0-rc3` as Mesa ships it, with this project's Vulkan layer (`VK_LAYER_XESS_xmx`) running the same XMX kernels. It was first available as `xmx-stock.sh` from release `20261107`. The package's unpatched driver + layer is now the session default on the Xe3 and Xe2 GPUs of `layer/gpu-ids.txt` ([drivers.md](drivers.md)); these runs are on Xe3.
+- **Unpatched + layer**: Mesa `26.3.0-rc3` as Mesa ships it, with this project's Vulkan layer (`VK_LAYER_XESS_xmx`) running the same XMX kernels. It was first available as `xmx-stock.sh` from release `20261107`. The package's unpatched driver + layer is now the session default on the Xe2 GPUs of `layer/gpu-ids.txt`, and on its Xe3 GPUs with this project's performance series on top ([drivers.md](drivers.md)); these runs are on Xe3, without the series.
 - All runs use the libraries from Intel's XeSS SDK 3.0.2 (`XESS=latest`).
 
 ---

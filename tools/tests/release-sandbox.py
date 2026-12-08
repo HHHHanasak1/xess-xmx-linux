@@ -8,6 +8,8 @@
 #   3. a version that only looks like a debug one (-debug2, -DEBUG, debug) is a regular archive
 #   4. a binary that is absent is refused as missing, not passed because there was nothing to look at
 #   5. a file that is not this project's build under one of the borrowed names: refused
+#   6. the drivers that go with the layer: the performance series' mark (xess-xmx-perf) in lib/mesa-perf-<version>/
+#      only, the unpatched driver of the same version next to it, and lib/active on a patched driver
 # The other files of the archive are empty stand-ins; their names come from the script's own "missing:" answer, so
 # the list is not repeated here. The sandbox is a temporary folder: nothing outside it is touched.
 # Run: python3 tools/tests/release-sandbox.py     (KEEP=1 keeps the sandbox and prints its path)
@@ -25,7 +27,8 @@ BINARIES = {
 # the other files whose content the script looks at
 OWN = {"ffxfg/dxgi.dll": b"MZ dxgi_xefg.log", "vkwrap/vulkan-1.dll": b"MZ xess-xmx vkwrap",
        "lib/libvulkan_intel.so": b"\x7fELF xess-xmx: using the Mesa", "lib/mesa-26.3.1/libvulkan_intel.so": b"\x7fELF",
-       "lib/active": b"26.3.1\n"}
+       "lib/mesa-perf-26.3.1/libvulkan_intel.so": b"\x7fELF xess-xmx-perf",
+       "lib/mesa-stock-26.3.1/libvulkan_intel.so": b"\x7fELF", "lib/active": b"26.3.1\n"}
 checks = fails = 0
 
 
@@ -131,8 +134,9 @@ def main():
     builds(sb, False)
     foreign = dict(OWN)
     foreign.update({rel: base for rel, (base, mark) in BINARIES.items() if rel != "igdext64.dll"})
-    for rel in ("lib/mesa-26.3.1/libvulkan_intel.so", "lib/active"):
-        del foreign[rel]
+    for rel in ("lib/mesa-26.3.1/libvulkan_intel.so", "lib/mesa-stock-26.3.1/libvulkan_intel.so",
+                "lib/active"):
+        del foreign[rel]   # in a driver only the mark of the performance series is looked for (part 6)
     for rel, data in foreign.items():
         put(sb, rel, b"MZ somebody else's file\n")
         rc, out, z = release(sb, "20270101")
@@ -140,6 +144,29 @@ def main():
         put(sb, rel, data + b"\n")
     rc, out, z = release(sb, "20270101")
     check(rc == 0 and z, "the tree no longer makes an archive after part 5 (%s)" % out)
+
+    # 6. the drivers that go with the layer
+    perf_so, stock_so = "lib/mesa-perf-26.3.1/libvulkan_intel.so", "lib/mesa-stock-26.3.1/libvulkan_intel.so"
+    for rel, data, what in ((perf_so, b"\x7fELF", "a driver without the mark in lib/mesa-perf-26.3.1/"),
+                            (stock_so, b"\x7fELF xess-xmx-perf", "the mark in the unpatched driver"),
+                            ("lib/mesa-26.3.1/libvulkan_intel.so", b"\x7fELF xess-xmx-perf",
+                             "the mark in a patched driver")):
+        put(sb, rel, data)
+        rc, out, z = release(sb, "20270101")
+        check(rc != 0 and not z and rel in out, "%s: %s" % (what, "archive written" if z else out))
+        put(sb, rel, OWN[rel])
+    os.remove(os.path.join(sb, stock_so))
+    rc, out, z = release(sb, "20270101")
+    check(rc != 0 and not z and stock_so in out,
+          "the driver with the series without the unpatched one: %s" % ("archive written" if z else out))
+    put(sb, stock_so, OWN[stock_so])
+    put(sb, "lib/active", b"perf-26.3.1\n")
+    rc, out, z = release(sb, "20270101")
+    check(rc != 0 and not z and "lib/active" in out,
+          "lib/active on the driver with the series: %s" % ("archive written" if z else out))
+    put(sb, "lib/active", OWN["lib/active"])
+    rc, out, z = release(sb, "20270101")
+    check(rc == 0 and z, "the tree no longer makes an archive after part 6 (%s)" % out)
 
     if os.environ.get("KEEP"):
         print("sandbox kept: " + sb)

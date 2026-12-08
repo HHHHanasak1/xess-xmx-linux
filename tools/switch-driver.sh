@@ -6,6 +6,8 @@
 #   tools/switch-driver.sh 26.3     make Mesa 26.3 the default (a prefix is enough: 26.3, 26.1.2, ...)
 # The driver is checked like the session check does first. Games that are running keep the driver they loaded; the
 # next game started uses the new default. No re-login needed.
+# The drivers without the XMX patches (stock-<version>, perf-<version>) are listed but cannot be the default here: they
+# need the layer, which the session's mode turns on (XMX_DRIVER=stock or XMX_DRIVER=perf ./install.sh).
 set -u
 PKG="$(cd "$(dirname "$0")/.." && pwd)"
 . "$PKG/tools/steam-libraries.sh"
@@ -23,6 +25,12 @@ fi
 # same choice as lib/libvulkan_intel.so: the exact version, else a final release before a release candidate, else the newest
 match=$(versions | awk -v w="$1" 'index($0, w) == 1 { print ($0 == w ? 2 : ($0 ~ /-/ ? 0 : 1)) " " $0 }' | sort -k1,1n -k2,2V | tail -1 | cut -d' ' -f2)
 [ -n "$match" ] || { echo "no driver for '$1' in $LIB (see: $0)"; exit 1; }
+case "$match" in
+  stock-*|perf-*)
+    echo "Mesa $match has no XMX patches: it runs XeSS on XMX only with VK_LAYER_XESS_xmx. Nothing changed."
+    echo "   The whole session: XMX_DRIVER=${match%%-*} ./install.sh; one game: MESA=$match %command% (docs/drivers.md)"
+    exit 1 ;;
+esac
 NEW="$LIB/mesa-$match/libvulkan_intel.so"
 
 TMPICD=$(mktemp --suffix=.json)
@@ -40,9 +48,10 @@ if ! XMX_CHECK_LIB="$NEW" XMX_CHECK_ICD="$TMPICD" bash "$PKG/tools/session-check
 fi
 echo "$match" > "$LIB/active.new" && mv -f "$LIB/active.new" "$LIB/active"
 echo "== default: Mesa $match. Games started from now on use it (unless their launch options set MESA)."
-if command -v systemctl >/dev/null && systemctl --user show-environment 2>/dev/null | grep -q "^MESA=stock-"; then
-  echo "   This session is in stock mode (unpatched Mesa + VK_LAYER_XESS_xmx), so games keep using that driver. To use"
-  echo "   Mesa $match: XMX_DRIVER=patched ./install.sh, then log out and in."
+mode=$(command -v systemctl >/dev/null && systemctl --user show-environment 2>/dev/null | sed -n 's/^MESA=\(stock\|perf\)-.*/\1/p' | head -1)
+if [ -n "$mode" ]; then
+  echo "   This session is in $mode mode (a Mesa without the XMX patches + VK_LAYER_XESS_xmx), so games keep using that"
+  echo "   driver. To use Mesa $match: XMX_DRIVER=patched ./install.sh, then log out and in."
 elif command -v systemctl >/dev/null && ! systemctl --user show-environment 2>/dev/null | grep -q "^VK_DRIVER_FILES=$PKG/run/intel_icd.json"; then
   echo "   This session does not use the patched driver (session check failed, or install.sh not run): log out and in once."
 fi
