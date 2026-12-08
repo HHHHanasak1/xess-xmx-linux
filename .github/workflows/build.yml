@@ -9,8 +9,8 @@ name: build
 #                        patches, only the upstream fix 0007),
 #                        the forwarding ICD (icd/) and the bundled libraries (tools/build-deps.sh)
 #   libVkLayer_xess_xmx.so (layer/, the Vulkan layer for an unpatched ANV)
-# plus syntax checks of the scripts and a run of the install scripts and of the Proton hook in a sandbox
-# (tools/tests/install-sandbox.sh, tools/tests/hook-sandbox.py).
+# plus syntax checks of the scripts, a run of the install scripts and of the Proton hook in a sandbox
+# (tools/tests/install-sandbox.sh, tools/tests/hook-sandbox.py), and the shim's stand-alone tests (shim/test/).
 # Release archives are made from these artifacts (tools/make-release.py, see docs/dev/building.md); they also show that
 # the tree builds and give Mesa ABI mismatches a place to surface.
 
@@ -193,6 +193,19 @@ jobs:
           exports shim/build/igdext64.dll > exports.txt
           exports shim/build-debug/igdext64.dll > exports-debug.txt
           echo "$(wc -l < exports.txt) exports"; [ -s exports.txt ] && cmp exports.txt exports-debug.txt
+      # the shim's stand-alone tests (shim/test/): the images and the frame latency of vkd3d-proton's swap chain under
+      # XeSS frame generation (src/dll/FgLatency.h: the numbers, the two switches, who decides, the environment
+      # variables at an initialization call) and the low latency's wait with its check against a simulated game
+      # (src/dll/AutoPace.h, common/lowlat_check.h)
+      - name: unit tests of the shim (the swap chain under XeSS-FG, the low latency's wait)
+        run: |
+          mkdir shim\test\build
+          cl /nologo /O2 /EHsc /MT /W3 /std:c++17 shim\test\fglat_test.cpp /Foshim\test\build\ /Fe:shim\test\build\fglat_test.exe || exit /b 1
+          shim\test\build\fglat_test.exe || exit /b 1
+          cl /nologo /O2 /EHsc /MT /W3 /std:c++17 shim\test\pace_test.cpp /Foshim\test\build\ /Fe:shim\test\build\pace_test.exe || exit /b 1
+          shim\test\build\pace_test.exe > shim\test\build\pace_test.txt || (type shim\test\build\pace_test.txt & exit /b 1)
+          findstr /b /c:"pace_test:" shim\test\build\pace_test.txt
+        shell: cmd
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: igdext64

@@ -18,6 +18,10 @@
 #   XESS_ASYNC=1 %command%  frame generation's Present on a thread of its own, the game's returns at once (one frame
 #                           in flight): for a game held in Present while the GPU idles (FFX_XEFG_ASYNC=1 for the FSR
 #                           routes, IGDEXT_XEFG_ASYNC=1 for a game's own XeSS-FG; docs/frame-generation.md)
+#   XESS_LATENCY_FRAMES=6 %command%   the frame latency of vkd3d-proton's swap chain where XeSS frame generation
+#                           creates its swap chain, by a short name: a number from 1 to 16, auto (the shim's number
+#                           for the multiplier) or off (IGDEXT_XEFG_LATENCY_FRAMES, which the shim reads in the game;
+#                           docs/frame-generation.md)
 #   XESS_HEAP=1 %command%   vkd3d-proton in its descriptor heap mode (VK_EXT_descriptor_heap, which the session turns
 #                           off), served by the layer as well: VK_EXT_descriptor_heap is taken out of
 #                           VKD3D_DISABLE_EXTENSIONS (heap_mode). Less CPU time per frame, a little more GPU time in
@@ -90,10 +94,13 @@ VKD3D_OFF = ("VK_EXT_descriptor_buffer", HEAP_EXT, "VK_KHR_present_wait2")
 LOCKS = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "xess-xmx", "xess-swap")
 # variables for the game: user_settings.py passes its dict in; Proton applies them unless the launch options set them
 SETTINGS = globals().get("SETTINGS", {})
+# the frame latency of vkd3d-proton's swap chain under XeSS frame generation: the launch option's short name and the
+# shim's variable it is handed on as (swap_chain_latency). The only place in this script that names them
+LATENCY = ("XESS_LATENCY_FRAMES", "IGDEXT_XEFG_LATENCY_FRAMES")
 # what the launch options can say to this script, and the three that change what its routes do: for the log's first
 # line. A run with one of this script's own gets that line also when there is nothing else to say (OWN)
-OPTIONS = ("XESS", "XESS_FG", "XESS_VK", "XESS_LL", "XESS_ASYNC", "XESS_HEAP", "XESS_LOG", "FSR", "FSR_FG", "FSR_VENDOR",
-           "OFLOW_FG", "MESA", "IGDEXT_XELL_CAP")
+OPTIONS = ("XESS", "XESS_FG", "XESS_VK", "XESS_LL", "XESS_ASYNC", LATENCY[0], "XESS_HEAP", "XESS_LOG", "FSR", "FSR_FG",
+           "FSR_VENDOR", "OFLOW_FG", "MESA", "IGDEXT_XELL_CAP")
 OWN = tuple(k for k in OPTIONS if k not in ("XESS_FG", "MESA", "IGDEXT_XELL_CAP"))
 XESS_OPT = "XESS=latest"   # the option the lines about a game's own XeSS name: main() makes it XESS=auto
 _log = None   # the hook's own log: opened by the first line of a run (hook_log), False when it cannot be written
@@ -801,6 +808,29 @@ def async_present(s):
             SETTINGS[k] = "1"
 
 
+def swap_chain_latency(s):
+    """XESS_LATENCY_FRAMES: the frame latency of vkd3d-proton's swap chain where XeSS frame generation creates its
+    swap chain, by a short name, handed on as IGDEXT_XEFG_LATENCY_FRAMES, which the shim reads in the game: off / 0
+    (vkd3d-proton's own, 3), auto (the shim's number for the multiplier, for a game's own XeSS-FG), or a number from
+    1 to 16 (on every route). An IGDEXT_XEFG_LATENCY_FRAMES that is set decides, as with every shorthand.
+    VKD3D_SWAPCHAIN_LATENCY_FRAMES itself is not touched here: the shim sets it in the game, for the swap chain that
+    XeSS-FG creates only, and leaves a value of the user's alone (docs/frame-generation.md)."""
+    short, name = LATENCY
+    v = os.environ.get(short, "")
+    if not v:
+        return
+    value = {"off": "off", "0": "off", "auto": "auto"}.get(v.lower())
+    if value is None and v.strip("0123456789") == "" and 1 <= int(v) <= 16:
+        value = str(int(v))
+    cur = (s.env if s else os.environ).get(name)
+    if value is None:
+        say("%s=%s: unknown value (auto, off, 1 to 16); ignored" % (short, v))
+    elif cur is None:
+        SETTINGS[name] = value
+    elif cur != value:
+        say("%s=%s: %s=%s is set as well and decides" % (short, v, name, cur))
+
+
 def logs(s):
     """XESS_LOG=1: the package's logs in the game's prefix. XESS_LOG=2, for a report: also Proton's log (the game's
     stderr goes there, and with it the patched driver's ANV_CM_DEBUG lines; the game runs slower), the layer's log as
@@ -865,6 +895,7 @@ def main():
     logs(s)
     low_latency(s)
     async_present(s)
+    swap_chain_latency(s)
     if want == "dp4a":
         SETTINGS["IGDEXT_FORCE_FALLBACK"] = "1"
     elif want == "auto_off":

@@ -2,7 +2,8 @@
 //   XellHook.cpp      libxell.dll: the frame cap fix, the low latency's wait (AutoPaceWait), IGDEXT_XELL_LOG; the
 //                     environment variables are listed at its top
 //   XefgAnswers.cpp   a game's questions to XeSS-FG's swap chain, answered as of its last Present (IGDEXT_XELL_POLLS)
-//   XefgHook.cpp      libxess_fg.dll: IGDEXT_XEFG_LOG, XESS_FG above 4x, frame generation on / off for the low latency
+//   XefgHook.cpp      libxess_fg.dll: IGDEXT_XEFG_LOG, XESS_FG above 4x, frame generation on / off for the low latency,
+//                     the images and the frame latency of vkd3d-proton's swap chain under XeSS-FG (FgLatency.h)
 //   HookUtil.cpp      what the hooks are put in with: PatchThunk, the wait for a library the game loads later, the
 //                     thread that keeps this module mapped meanwhile
 // State that several of these files use is defined here, as C++17 inline variables (one for the DLL); what one file

@@ -5,6 +5,7 @@
 #include <mutex>
 #ifndef IGDEXT_DEBUG
 #include "../../common/unread_env.h"
+#include "dll/FgLatency.h"   // the names of its switches, for kReadSwitches
 #endif
 
 static std::mutex g_lock;
@@ -83,7 +84,7 @@ const char* SafeStr(const void* p, char* buf, size_t cap)
 // other IGDEXT_* variable that is set, one of those switches or a misspelt name (common/unread_env.h).
 static const char* const kReadSwitches[] = { "IGDEXT_TRACE", "IGDEXT_GMD", "IGDEXT_FORCE_FALLBACK", "IGDEXT_IGNORE_FAILED",
     "IGDEXT_XELL_LOG", "IGDEXT_XELL_FIXCAP", "IGDEXT_XELL_KEEPCAP", "IGDEXT_XELL_CAP", "IGDEXT_XELL_CHECK", "IGDEXT_XELL_POLLS",
-    "IGDEXT_XEFG_LOG", "IGDEXT_XEFG_ASYNC" };
+    "IGDEXT_XEFG_LOG", "IGDEXT_XEFG_ASYNC", fglat::kLatencySwitch, fglat::kImagesSwitch };
 #endif
 
 void StartXellHook();

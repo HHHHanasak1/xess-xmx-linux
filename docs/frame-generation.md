@@ -59,7 +59,7 @@ The same three things happen on every path:
 
 1. **The wait.** The game is held back until its next frame should start. The wait follows what is measured for each frame. If nothing queues (the game is CPU-limited, at a frame limit, or at the display's limit), there is no wait.
 2. **The answers.** Many games ask the swap chain something every frame (`GetFrameStatistics`, `CheckColorSpaceSupport`). DXVK locks the swap chain for a whole Present, so the question waits while XeSS-FG presents. The game then starts its next frame late, and the GPU idles. So the game gets the answers as of its last Present, without a wait. A game that never asks is not touched.
-3. **The check.** The wait has to prove itself. Now and then it is left out for about 100 frames. It stays only if the frame time with it is within 1% of the frame time without it, and the latency is lower. A wait that costs in two checks in a row is shortened and checked again. A wait that does not help is dropped for a while. The check runs only while the frame time is steady, because a changing scene says nothing about the wait.
+3. **The check.** The wait has to prove itself. Now and then it is left out for about 100 frames. It stays only if the frame time with it is within 1% of the frame time without it, and the latency is lower. A wait that costs in two checks in a row is shortened and checked again: for a game's own XeSS-FG by two and a half times what it cost (1 to 2 ms at a time, 3 ms in all), on the FSR routes by a share of its length. A wait that does not help is dropped for a while. The check runs only while the frame time is steady, because a changing scene says nothing about the wait; for a game's own XeSS-FG it also comes early when the frame time has moved by 5% since the last one.
 
 With `OFLOW_FG`, the frame cap takes the place of the wait. It starts the rendered frames evenly and at the GPU's own rate, so they do not queue. The answers are the same as on the other paths. The check does not apply to the cap, which limits the frame rate on purpose. With the cap off (`FFX_XEFG_CAP=0`), the wait of the FSR routes and its check take over.
 
@@ -126,6 +126,20 @@ Arc B390, SteamOS, 1920x1200, 144 Hz VRR, 3x, 2026-11-19, two runs each, interle
 
 **30 fps after enabling frame generation:** A game can pass a 33.3 ms (30 fps) frame cap to XeLL right after it enables frame generation, and clear it only when the pause menu is opened and closed (Wuthering Waves does). The shim's fix replaces any non-zero cap arriving within 1.5 s of enabling frame generation with the previous interval (`IGDEXT_XELL_LOG=1` logs `frame cap ... keeping` lines when this triggers). It is on by default for Wuthering Waves only; `IGDEXT_XELL_FIXCAP=1` applies it in any game.
 
+### The Swap Chain Under Frame Generation (`XESS_LATENCY_FRAMES`)
+
+<!-- STUB (2026-12-08). To be replaced by the full text once it is decided what the package does by itself
+     (fglat::kAutomatic in shim/src/dll/FgLatency.h): what holds the game back, what was measured, when to use which
+     option, and what each costs with V-Sync or a frame limiter. -->
+
+With XeSS-FG, vkd3d-proton's swap chain can hold the game back: where the images come faster than the display takes them, and where the GPU needs most of a frame for its work. Two numbers of that swap chain change this. The shim sets either one where XeSS-FG creates its swap chain, when asked to:
+
+| Launch Option | What It Does |
+|---|---|
+| `IGDEXT_XEFG_SWAPCHAIN_IMAGES=auto %command%` (or `3` to `8`) | The swap chain's images: 5 in place of vkd3d-proton's 3 (`VKD3D_SWAPCHAIN_IMAGES`), for every swap chain the game creates from then on |
+| `XESS_LATENCY_FRAMES=auto %command%` (or `1` to `16`) | The swap chain's frame latency, the number of Presents that may be unfinished when `Present` returns: the Presents per rendered frame + 2 (`6` at 4x) in place of vkd3d-proton's 3 (`VKD3D_SWAPCHAIN_LATENCY_FRAMES`), for the swap chain that XeSS-FG creates and no other |
+
+Neither is set by default. A `VKD3D_SWAPCHAIN_IMAGES` of your own, or a `VKD3D_SWAPCHAIN_LATENCY_FRAMES` of your own other than `3`, decides. `XESS_LATENCY_FRAMES` is the short name of `IGDEXT_XEFG_LATENCY_FRAMES`; `off` (or `0`) turns either one off. With `XESS_LOG=1`, `C:\igdext_xefg.log` in the game's prefix has a `swap chain images:` and a `swap chain latency:` line for each swap chain that XeSS-FG creates.
 ---
 
 ## 3. FSR 3.1+ on XeSS (`FSR=xess` and `FSR_FG=xess`)

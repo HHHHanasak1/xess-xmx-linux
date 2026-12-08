@@ -34,7 +34,7 @@ A Direct3D 12 (D3D12) game that ships XeSS 2.0.2.68 or newer needs no launch opt
 
 Keep a frame rate limiter on (the game's own or gamescope's) when using frame generation so generated frames reach the screen evenly, and run in windowed or borderless mode (XeSS-FG refuses exclusive fullscreen).
 
-**Game files.** This is about `XESS=auto`, `OFLOW_FG=1`, and the options under [Choosing the Route Yourself](#choosing-the-route-yourself). These options change or add DLLs in the game's folder while it runs. A game with anti-cheat can see that as tampering and refuse to start, or flag the account in online play: do not use them in online games that use anti-cheat. `XESS_FG`, `XESS_LL`, and `XESS_LOG` change no game files.
+**Game files.** This is about `XESS=auto`, `OFLOW_FG=1`, and the options under [Choosing the Route Yourself](#choosing-the-route-yourself). These options change or add DLLs in the game's folder while it runs. A game with anti-cheat can see that as tampering and refuse to start, or flag the account in online play: do not use them in online games that use anti-cheat. `XESS_FG`, `XESS_LL`, `XESS_LATENCY_FRAMES`, and `XESS_LOG` change no game files.
 
 `XESS=auto`, `XESS_LL`, and `XESS_LOG=2` came with release 20261115, as did `XESS=auto_off`, `FSR_FG=inject` without `FSR=xess`, and the hook's log.
 
@@ -123,6 +123,7 @@ If the layer files or a 64-bit system Intel ICD (Installable Client Driver) are 
 | Launch option | What it does | When |
 |---|---|---|
 | `IGDEXT_XELL_CAP=<us> %command%` | Instead of the low latency's wait, raises `minimumIntervalUs` to at least `<us>` microseconds per displayed frame when the game calls `xellSetSleepMode`. Valid values: `1` to `1000000`; `0` = off. Any other value turns both off. If a game never calls `xellSetSleepMode`, no cap is applied. It has no short name; `XESS_LL` does not take a number | Locking a steady fixed frame rate through XeLL |
+| `XESS_LATENCY_FRAMES=auto %command%`, `IGDEXT_XEFG_SWAPCHAIN_IMAGES=auto %command%` | The frame latency and the images of vkd3d-proton's swap chain where XeSS frame generation creates its swap chain: the Presents per rendered frame + 2 and 5, in place of 3 and 3; a number sets either by hand ([frame-generation.md](frame-generation.md#the-swap-chain-under-frame-generation-xess_latency_frames)). Off by default | A game with XeSS frame generation that renders fewer frames than the GPU could <!-- STUB (2026-12-08): to be completed with frame-generation.md --> |
 | `FFX_XEFG_HUDLESS=0`, `FFX_XEFG_HDR10=1`, `FFX_XESS_QUALITY=<n>`, `FFX_XEFG_CAP=...` | What the FSR routes and optical flow hand to XeSS, and optical flow's frame cap ([frame-generation.md](frame-generation.md#6-logs-and-configuration-variables)) | A game where FSR runs on XeSS, or with `OFLOW_FG=1` |
 | `XESS_HEAP=1 %command%` | vkd3d-proton runs this game in its descriptor heap mode (`VK_EXT_descriptor_heap`, its default from 3.2 on), which the package otherwise turns off: the hook takes the extension out of `VKD3D_DISABLE_EXTENSIONS` for this game, and the layer serves XeSS's kernels in that mode too. Off by default. On an Arc B390 with Wuthering Waves (XeSS SR + FG 4x) the game took about 3% less CPU time per rendered frame (measured at a capped frame rate, so that both modes rendered the same frames), and XeSS's kernels about 2-4% more GPU time (their bindless form); the frame rate can only gain where the CPU holds it. Only for the layer on an unpatched Mesa (stock mode, also `xmx-stock.sh`): on the package's patched driver (patched mode, or `MESA=26.3`) the extension stays off, as that driver binds XeSS's kernels in vkd3d-proton's classic descriptor heap only, and the hook's log says so. `XESS_HEAP=0`, or none: as without it | A game whose frame rate the CPU holds, on Xe3 or Xe2 in stock mode |
 
@@ -147,11 +148,11 @@ With `XESS=auto` there, the hook looks at every game you start and changes files
 
 These options are handled by the Proton hook, which needs the system-wide install ([install.md](install.md)):
 
-* `XESS`, `XESS_LL`, `XESS_ASYNC`, `XESS_HEAP`, and `XESS_LOG`
+* `XESS`, `XESS_LL`, `XESS_ASYNC`, `XESS_LATENCY_FRAMES`, `XESS_HEAP`, and `XESS_LOG`
 * `FSR`, `FSR_FG`, and `OFLOW_FG`
 * their modifiers `XESS_VK` and `FSR_VENDOR`
 
-`install.sh` puts a small `user_settings.py` into every Proton it can write to, which Proton runs before it starts a game (`tools/proton-hook.py`). If you already had a `user_settings.py` of your own, `install.sh` keeps it as `user_settings.user.py` next to it so your settings still apply. `XESS=dp4a`, `XESS_LL`, and `XESS_LOG` are shorthands for variables the package's DLLs read; any variable you set explicitly in the launch options wins over the variable a shorthand expands to.
+`install.sh` puts a small `user_settings.py` into every Proton it can write to, which Proton runs before it starts a game (`tools/proton-hook.py`). If you already had a `user_settings.py` of your own, `install.sh` keeps it as `user_settings.user.py` next to it so your settings still apply. `XESS=dp4a`, `XESS_LL`, `XESS_LATENCY_FRAMES`, and `XESS_LOG` are shorthands for variables the package's DLLs read; any variable you set explicitly in the launch options wins over the variable a shorthand expands to.
 
 The hook swaps files in the game's folder, which Steam gives it (`STEAM_COMPAT_INSTALL_PATH`). For a non-Steam game added as a shortcut, Steam may give none; the hook then uses the folder of the `.exe` the shortcut starts (and everything below it), so point the shortcut at the game's own executable. It refuses a folder that is too wide to touch (`/`, your home folder or one above it, the prefix's `windows` folder) and starts the game with its own libraries.
 
@@ -171,7 +172,7 @@ MESA=26.1 XESS_FG=3 /path/to/xess-xmx-linux/xmx-launch.sh %command%
 
 With the per-game install (or on a root-owned distribution Proton where `install.sh` could not install `user_settings.py`), the hook's options are not available:
 
-* Instead of `XESS=dp4a`, `XESS_LL`, `XESS_ASYNC=1`, and `XESS_LOG=1`, pass their underlying variables: `IGDEXT_FORCE_FALLBACK=1`, `IGDEXT_XELL_CAP=off` or `auto:<ms>`, `FFX_XEFG_ASYNC=1 IGDEXT_XEFG_ASYNC=1`, and the `IGDEXT_*` log variables with `XESS_FG_LOG=1` ([dev/debugging.md](dev/debugging.md)); instead of `XESS_HEAP=1` (stock mode only), `VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_buffer,VK_KHR_present_wait2`.
+* Instead of `XESS=dp4a`, `XESS_LL`, `XESS_ASYNC=1`, `XESS_LATENCY_FRAMES`, and `XESS_LOG=1`, pass their underlying variables: `IGDEXT_FORCE_FALLBACK=1`, `IGDEXT_XELL_CAP=off` or `auto:<ms>`, `FFX_XEFG_ASYNC=1 IGDEXT_XEFG_ASYNC=1`, `IGDEXT_XEFG_LATENCY_FRAMES=off` or `<n>`, and the `IGDEXT_*` log variables with `XESS_FG_LOG=1` ([dev/debugging.md](dev/debugging.md)); instead of `XESS_HEAP=1` (stock mode only), `VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_buffer,VK_KHR_present_wait2`.
 * Instead of `FSR=xess` and `FSR_FG=xess`, run `tools/fsr-fg.sh` ([frame-generation.md](frame-generation.md)). Note that `tools/fsr-fg.sh all` only works on game folders that have the FSR frame generation DLL or the single `amd_fidelityfx_dx12.dll`. It refuses folders with only `amd_fidelityfx_upscaler_dx12.dll`.
 * `XESS=auto`, `FSR_FG=inject`, `OFLOW_FG`, and the D3D11 and Vulkan parts of `XESS=latest` have no alternative without the hook. For old D3D12 XeSS, replace the DLLs by hand ([games.md](games.md#replacing-the-files-manually-without-the-hook)).
 

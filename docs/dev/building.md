@@ -18,6 +18,8 @@ patches/                      Mesa 26.1.2 ANV: 0001 kernel injection and run-tim
 layer/, xmx-stock.sh          VK_LAYER_XESS_xmx: the XMX kernels on an unpatched ANV (Xe3's and Xe2's session default; xmx-stock.sh:
                               the system's own, per game) and XeSS's Vulkan path (Xe3: every driver of the package; Xe2: unpatched)
 shim/                         igdext64.dll source: dxvk-igdext plus this project's code in src/dll/
+shim/test/                    the shim's stand-alone tests: vkd3d-proton's swap chain under XeSS-FG (src/dll/FgLatency.h)
+                              and the low latency's wait against a simulated game (src/dll/AutoPace.h)
 common/lowlat_check.h         the check of the low latency's wait, shared by the shim and the frame generation DLL
 controllib/                   ControlLib.dll source: the frame generation override (XESS_FG)
 ffxfg/                        source of amd_fidelityfx_upscaler_dx12.dll (FSR upscaling on XeSS SR),
@@ -103,6 +105,19 @@ The debug archive's `igdext64.dll` is the same source built with `IGDEXT_DEBUG`.
 cmake -S shim -B shim/build-debug -G Ninja -DCMAKE_BUILD_TYPE=Release -DIGDEXT_DEBUG=ON
 cmake --build shim/build-debug
 ```
+
+#### The Shim's Stand-Alone Tests (`shim/test/`)
+
+```bat
+shim\test\build.bat
+```
+
+This builds and runs two console programs that need no GPU and no game; a failed check ends the script with exit code 1. CI runs them in the job `shim`.
+
+* `fglat_test.exe` tests `shim/src/dll/FgLatency.h`, the images and the frame latency of vkd3d-proton's swap chain under XeSS frame generation: the numbers, the two switches and what they mean while they are not set (for every value `fglat::kAutomatic` can have), who decides in every combination, the log's lines, and the two environment variables at an initialization call (nested, from four threads at once), read back by copies of vkd3d-proton's own reads.
+* `pace_test.exe` runs the low latency's wait (`shim/src/dll/AutoPace.h`) and its check (`common/lowlat_check.h`) against a simulated game. It carries the wait's arithmetic as it was before `AutoPace.h` (copied from `XellHook.cpp`) and checks that the header gives the same wait for every frame and the same log lines where nothing starts a frame early; then the cases the header is for: a wait that costs frame time, a margin, the ceiling of the cuts, a scene that gets heavier. Its output is in `shim/test/build/pace_test.txt`.
+
+`pace_test.cpp` has nothing of Windows in it and builds on Linux too (`g++ -std=c++17 -O2 shim/test/pace_test.cpp -o pace_test`). To compare two versions of `common/lowlat_check.h`, build it with `-DPACE_TEST_BEFORE -I<folder of the header>` for each: that program runs only that older arithmetic against that header and prints every wait, and the two outputs have to be the same file as long as the check's new members keep their defaults.
 
 #### Regenerating and Checking the DXBC Placeholder Templates
 
