@@ -16,8 +16,9 @@
 #   XESS_LL=off %command%   the low latency by a short name: off, on, auto:<ms> (IGDEXT_XELL_CAP=off, auto, auto:<ms>,
 #                           which the shim and the frame generation DLL read in the game)
 #   XESS_ASYNC=1 %command%  frame generation's Present on a thread of its own, the game's returns at once (one frame
-#                           in flight): for a game held in Present while the GPU idles (FFX_XEFG_ASYNC=1 for the FSR
-#                           routes, IGDEXT_XEFG_ASYNC=1 for a game's own XeSS-FG; docs/frame-generation.md)
+#                           in flight): for a game held in Present while the GPU idles. The frame generation DLL
+#                           (FSR routes, OFLOW_FG) does it by default; XESS_ASYNC=1 adds IGDEXT_XEFG_ASYNC=1 for a
+#                           game's own XeSS-FG, XESS_ASYNC=0 sets FFX_XEFG_ASYNC=0 (docs/frame-generation.md)
 #   XESS_LATENCY_FRAMES=6 %command%   the frame latency of vkd3d-proton's swap chain where XeSS frame generation
 #                           creates its swap chain, by a short name: a number from 1 to 16, auto (the shim's number
 #                           for the multiplier) or off (IGDEXT_XEFG_LATENCY_FRAMES, which the shim reads in the game;
@@ -794,10 +795,15 @@ def low_latency(s):
 
 def async_present(s):
     """XESS_ASYNC=1: frame generation's Present on a thread of its own, handed on as FFX_XEFG_ASYNC (the frame generation
-    DLL, the FSR routes and OFLOW_FG) and IGDEXT_XEFG_ASYNC (the shim, a game's own XeSS-FG). 0 / off: as without it.
-    A variable of the two that is set already decides for its part."""
+    DLL, the FSR routes and OFLOW_FG; on there by default) and IGDEXT_XEFG_ASYNC (the shim, a game's own XeSS-FG).
+    0 / off: FFX_XEFG_ASYNC=0, the frame generation DLL presents on the game's thread. A variable of the two that is
+    set already decides for its part."""
     v = os.environ.get("XESS_ASYNC", "").lower()
-    if v in ("", "0", "off"):
+    if v == "":
+        return
+    if v in ("0", "off"):
+        if (s.env if s else os.environ).get("FFX_XEFG_ASYNC") is None:
+            SETTINGS["FFX_XEFG_ASYNC"] = "0"
         return
     if v not in ("1", "on"):
         say("XESS_ASYNC=%s: unknown value (1, on, 0, off); ignored" % v)

@@ -378,7 +378,7 @@ def main():
         ok("XESS_ASYNC=%s -> FFX_XEFG_ASYNC=1 IGDEXT_XEFG_ASYNC=1" % value, r["out"] == " | FFX_XEFG_ASYNC=1 IGDEXT_XEFG_ASYNC=1", r["out"])
     for value in ("0", "off"):
         r = run("neither", "XESS_ASYNC=" + value)
-        ok("XESS_ASYNC=%s: nothing set" % value, r["out"] == "", r["out"])
+        ok("XESS_ASYNC=%s -> FFX_XEFG_ASYNC=0" % value, r["out"] == " | FFX_XEFG_ASYNC=0", r["out"])
     r = run("neither", "XESS_ASYNC=2")
     ok("XESS_ASYNC=2: refused, nothing set", r["out"] == "" and any("unknown value" in l for l in r["log"]), r["out"])
     r = run("neither", "XESS_ASYNC=1 IGDEXT_XEFG_ASYNC=0")

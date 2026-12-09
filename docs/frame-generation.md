@@ -118,7 +118,7 @@ Arc B390, SteamOS, 1920x1200, 144 Hz VRR, 2026-11-15. Separate runs, interleaved
 
 XeSS-FG's `Present` shows a rendered frame's images one after another, spaced for even pacing, and returns only then: for most of a frame at 3x. A game that records its next frame only after `Present` returned then leaves the GPU idle meanwhile. With `XESS_ASYNC=1`, the game's `Present` hands the frame to a thread of its own, which calls XeSS-FG's `Present`, and returns at once; the next `Present` waits until that one is done, so one frame at most is in flight. Meanwhile the game is told the back buffer index the swap chain will have after that `Present`, and a resize, a fullscreen change or a colour space change waits for the frame in flight first. The XeLL markers the game sends during that `Present` go out once it has returned, as they would without the option.
 
-It works on every path: the Proton hook sets `FFX_XEFG_ASYNC=1` for the frame generation DLL (the FSR routes, `OFLOW_FG`) and `IGDEXT_XEFG_ASYNC=1` for the shim (a game's own XeSS-FG). It is off by default.
+It works on every path. The frame generation DLL (the FSR routes, `OFLOW_FG`) does it by default since 2026-12; `XESS_ASYNC=0` (the hook sets `FFX_XEFG_ASYNC=0`) turns it off there. For the shim (a game's own XeSS-FG) it stays opt-in: `XESS_ASYNC=1` sets `IGDEXT_XEFG_ASYNC=1`.
 
 Arc B390, SteamOS, 1920x1200, 144 Hz VRR, 3x, 2026-11-19, two runs each, interleaved:
 
@@ -386,7 +386,7 @@ These variables tune what the FSR routes and optical flow hand to XeSS. You can 
 | `FFX_XEFG_HUDLESS=0` | Ignore the game's HUD-less image and leave XeSS-FG UI composition off |
 | `FFX_XEFG_HDR10=1` | Tell XeSS-FG when the game's back buffer is HDR10 (PQ). By default it is not told and interpolates the PQ values as they are. Told, its network works on images in which 350 nits is white and everything brighter is one flat white |
 | `XESS_LL`, `IGDEXT_XELL_CAP` | The low latency's options, the same as for a game's own XeSS-FG ([section 2](#2-low-latency-with-frame-generation)) |
-| `XESS_ASYNC=1`, `FFX_XEFG_ASYNC=1` | XeSS-FG's `Present` on a thread of its own ([section 2](#present-on-a-thread-of-its-own-xess_async)) |
+| `XESS_ASYNC=1`, `FFX_XEFG_ASYNC` (default 1; `XESS_ASYNC=0` sets 0) | XeSS-FG's `Present` on a thread of its own ([section 2](#present-on-a-thread-of-its-own-xess_async)) |
 | `FFX_XEFG_OFLOW_DIV=1..4` | Run optical flow at `1/n` of the display resolution (`1` to `4`, default `1`) |
 | `FFX_XEFG_CAP=auto\|<us>\|0` | Rendered frame interval in microseconds via XeLL: `auto` (default with `OFLOW_FG=1`), `<us>` fixed interval per rendered frame, or `0` (off) |
 | `FFX_XEFG_REFRESH=<Hz>` | Override the display refresh rate for `FFX_XEFG_CAP=auto` when Windows/Wine reports a wrong one (default from `EnumDisplaySettingsA`, or `144` Hz) |

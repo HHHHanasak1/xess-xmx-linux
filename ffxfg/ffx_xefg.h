@@ -134,7 +134,7 @@ inline bool g_noExclusive = true;
 inline int g_oflow = 0;          // FFX_XEFG_OFLOW=1 (see the top of ffx_xefg.cpp)
 inline float g_oflowDepth = 1.0f;
 inline bool g_times = false;     // FFX_XEFG_TIMES=1
-inline bool g_async = false;     // FFX_XEFG_ASYNC=1: the proxy's Present on our own thread (FgSwapChain)
+inline bool g_async = true;      // FFX_XEFG_ASYNC (default 1; 0 turns it off): the proxy's Present on our own thread (FgSwapChain)
 inline bool g_capAuto = false;   // FFX_XEFG_CAP=auto (the default with FFX_XEFG_OFLOW)
 // The low latency (ffx_xefg_lowlat.cpp), from IGDEXT_XELL_CAP as the XMX shim reads it: 1 = auto (the default): the
 // game is kept in Present until its next frame should start; 2 = <us>: no wait of ours, XeLL's frame cap (the shim
