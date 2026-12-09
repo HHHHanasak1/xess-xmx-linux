@@ -128,7 +128,45 @@ Forza Horizon 6's built-in benchmark, 3x (`FSR_FG=inject`), from the game's resu
 
 ---
 
-## 4. Summary
+## 4. What Is On by Default: the Layer's Three Modes and the Swap Chain Under Frame Generation
+
+Five things are on without a launch option ([launch-options.md](launch-options.md#what-is-on-by-default)): in a D3D12 game on the package's Vulkan layer, fragment shaders compiled per pixel (`XMX_LAYER_FSR`), large buffer clears by a compute shader (`XMX_LAYER_FILL`) and one kernel submission per `ExecuteCommandLists` (`XMX_LAYER_SUBMIT_BARRIER`); with a game's own XeSS frame generation, five swap chain images and a frame latency of the Presents per rendered frame + 2 (`IGDEXT_XEFG_SWAPCHAIN_IMAGES`, `XESS_LATENCY_FRAMES`).
+
+**Test**: measured 2026-12-08, Wuthering Waves, XeSS SR + FG 4x, Arc B390, 144 Hz panel (ONEXPLAYER 3 at 35 W, SteamOS, 1920x1200, the package's unpatched Mesa 26.3.1 + layer, vkd3d-proton of GE-Proton11-16, the low latency on, no frame limiter). The game stood at one spot; a run's frame rate is the mean of 70 s.
+
+* **By day and at night.** The game's clock runs on, and the spot costs more GPU time at night. Runs are compared only with runs at the same time of day; single runs of one setting differ by about 0.5%, more when the weather changes (such runs are left out).
+* **Above the refresh rate.** Every frame rate here is above the panel's 144 Hz. The panel shows 144 images a second in all of them ([frame-generation.md](frame-generation.md#the-displays-limit)); a higher figure means more rendered frames, not more shown ones.
+* **Latency** is the shim's figure: XeLL's simulation start to the return of the game's `Present`.
+
+**All five together** against none of them. The runs with all five had them switched on with their launch options, in test builds of the layer and the shim in which they were not yet the default:
+
+| | By day | At night |
+|---|---|---|
+| None of the five | 164.1–164.3 fps, latency 36–38 ms | 150.7–152.3 fps, 39 ms |
+| All five | 173.8 and 170.2 fps (+4 to +6%), 33–37 ms | 155.1 and 156.5 fps (+2 to +3%), 38–43 ms |
+
+- At night the low latency's check has to shorten its wait once (by 1.5 and 2.0 ms in these two runs, about 90 s after the game was entered); the 70 s of a run hold the time before that. In a third night run the check found the wait's cost just under its limit and did not shorten it: 154.4 fps.
+- A run with the new shim and none of the five on: 163.4 fps by day against 164.1–164.5.
+
+**The layer's three modes**
+
+| Mode | Result |
+|---|---|
+| Fragment shaders per pixel (`XMX_LAYER_FSR=fixed`) | Three pairs of runs: +2.8%, +0.1% and +2.3% frames a second (mean +1.7%; the three runs without the mode spread over 4.7% by themselves, because each run is at another time of the game's day). The game's steady pipelines took 4 to 16% less GPU time each, as they had on 2026-12-07 with the shading rate extension turned off (graphics pipelines: 3.0% less GPU time). In the game, 1325 to 1344 pipelines had the dynamic shading rate; all of them were created with the fixed rate, none was left as made, and the game set no other rate than 1x1 in 116355 calls |
+| Buffer clears by a compute shader (`XMX_LAYER_FILL=cs`) | GPU time one clear adds (median of 40, between compute dispatches): 8.2 MB 120.4 -> 12.9 us, 4.6 MB 65.0 -> 8.4 us, 7.2 MB 104.2 -> 11.6 us. In the game: clears 177.1 -> 28.0 us per present, all command buffers 6678.9 -> 6580.6 us per present (−1.5%), about 0.6 ms per rendered frame. By itself that did not move the frame rate at night (152.2 and 153.5 fps against 152.7) |
+| One kernel submission per `ExecuteCommandLists` (`XMX_LAYER_SUBMIT_BARRIER=drop`) | Kernel executions per submission: 2 -> 1. A submission of a busy queue: 43.6 -> 22.8 us; a recorded command: 1.55 -> 2.06 ns. The game makes 10.8 such submissions per rendered frame: about 0.2 ms. With the mode's own switch at `keep`: 149.9 fps at night against 150.7 and 152.3 |
+| The three together | 3.85% less GPU time per present. By day 169.7 fps against 164.1–164.3 (+3.3%; a test build of the three), at night about +1% |
+
+- Each mode has a device test that compares the layer's result with the driver's own (`layer/tests/fsrtest.c`, `filltest.c`, `submittest.c`, [dev/how-it-works.md](dev/how-it-works.md)); all three pass on the Arc B390.
+- Below the refresh rate the GPU time saved did not become frame rate either: at 3x at night the render engine was 87.2% busy with the three modes and 91.6% without, at 117.6 and 120.2 presents a second. The CPU side held the frame there.
+
+**The swap chain under XeSS frame generation.** The table by images and frame latency, and what vkd3d-proton's own queue profile shows, are in [frame-generation.md](frame-generation.md#the-swap-chain-under-frame-generation-xess_latency_frames). In short: with vkd3d-proton's three images and frame latency of 3, 54.5% of the `Present` calls waited for a slot (7.2 ms each) and a `Present` then stood 7.5 ms in front of `vkQueuePresentKHR`; with five and 6 none waited and it stood 0.6 ms there, while an image was ready on the GPU 13.6 to 13.9 ms after its `Present` call in every configuration. By day, where the display limited, the images gave the gain; at night, where the GPU did, the frame latency.
+
+**Not measured:** other games; 2x and 3x with the swap chain's two numbers; a frame rate limiter or V-Sync (by the sources of vkd3d-proton and gamescope the larger frame latency then lets up to three more images wait for the display: `XESS_LATENCY_FRAMES=off`); the FSR routes and `OFLOW_FG`, where the two numbers are not set; Xe2 hardware; the layer's modes next to the package's patched drivers (`MESA=26.3` in a stock-mode session), where they are off by default for that reason.
+
+---
+
+## 5. Summary
 
 The baseline is the behavior **without this project**: Mesa 26.1.2 + DP4a (SteamOS ships Mesa 26.1.2, and without this project XeSS can only use DP4a). In these tests, that row uses the 26.1.2 driver from this package with the shim falling back to DP4a, which executes the same path.
 
@@ -141,6 +179,7 @@ The baseline is the behavior **without this project**: Mesa 26.1.2 + DP4a (Steam
 
 - Super resolution alone, moving from "without this project" to "26.3 + XMX": Cyberpunk 2077 is 28% faster, with about 23 percentage points coming from the newer driver (Jay) and about 5 from XMX. Forza Horizon 6, held back by its render thread, gains 7% in overall frame rate and 16% on the GPU.
 - With frame generation 3x on top, both games run at 2.3–2.5 times the starting frame rate, and the low latency lowers the latency of a game's own XeSS-FG by 30% (Cyberpunk 2077: 45.1 -> 31.7 ms) at a slightly higher frame rate (section 3).
+- What is on by default since 2026-12-08 (section 4) is not in the tables above, which are older: in Wuthering Waves at 4x it gave 4 to 6% more frames a second by day and 2 to 3% at night at the same latency, above the panel's refresh rate.
 - Issue [#19](https://github.com/HHHHanasak1/xess-xmx-linux/issues/19) also has a Final Fantasy VII Rebirth comparison showing about +15% total gain (roughly half from Jay, half from XMX). Not measured yet: image quality differences, and how much the game itself slows down because vkd3d-proton runs without `VK_EXT_descriptor_buffer`.
 
 ---

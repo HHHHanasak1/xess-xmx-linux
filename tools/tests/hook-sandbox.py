@@ -6,7 +6,7 @@
 #   1. the launch lines that existed before XESS=auto (OLD): the links and variables are the ones that hook made
 #   2. XESS=auto and the other new forms (NEW): the links of the old line for that kind of game, and the route and
 #      the reason in the hook's lines
-#   3. XESS_LL, XESS_LOG, the hook's own log
+#   3. XESS_LL, XESS_ASYNC, XESS_LATENCY_FRAMES, XESS_LOG, the hook's own log
 #   4. a run that is killed outright, and a second run of a game whose first run is still alive
 #   5. VKD3D_DISABLE_EXTENSIONS in stock and patched mode, with lists and MESA of the launch options, and XESS_HEAP=1
 # The sandbox is a temporary folder with a package made of this tree's hook plus stand-ins for the binaries, a HOME
@@ -378,13 +378,36 @@ def main():
         ok("XESS_ASYNC=%s -> FFX_XEFG_ASYNC=1 IGDEXT_XEFG_ASYNC=1" % value, r["out"] == " | FFX_XEFG_ASYNC=1 IGDEXT_XEFG_ASYNC=1", r["out"])
     for value in ("0", "off"):
         r = run("neither", "XESS_ASYNC=" + value)
-        ok("XESS_ASYNC=%s: nothing set" % value, r["out"] == "", r["out"])
+        ok("XESS_ASYNC=%s -> FFX_XEFG_ASYNC=0" % value, r["out"] == " | FFX_XEFG_ASYNC=0", r["out"])
     r = run("neither", "XESS_ASYNC=2")
     ok("XESS_ASYNC=2: refused, nothing set", r["out"] == "" and any("unknown value" in l for l in r["log"]), r["out"])
     r = run("neither", "XESS_ASYNC=1 IGDEXT_XEFG_ASYNC=0")
     ok("XESS_ASYNC next to IGDEXT_XEFG_ASYNC: that one decides for the shim", r["out"] == " | FFX_XEFG_ASYNC=1", r["out"])
     r = run("fsr-fg", "XESS=auto XESS_FG=3 XESS_LL=auto:2")
     ok("XESS_LL next to XESS=auto", r["out"] == old[("fsr-fg", "FSR=xess")] + " IGDEXT_XELL_CAP=auto:2", r["out"])
+    # XESS_LATENCY_FRAMES: the shim's IGDEXT_XEFG_LATENCY_FRAMES by a short name. vkd3d-proton's own variable is the
+    # shim's business in the game: the hook never sets or changes it, whoever set it (SteamOS's session has 3)
+    for value, shim in (("off", "off"), ("OFF", "off"), ("0", "off"), ("auto", "auto"), ("1", "1"), ("6", "6"), ("06", "6"),
+                        ("16", "16")):
+        r = run("neither", "XESS_LATENCY_FRAMES=" + value)
+        ok("XESS_LATENCY_FRAMES=%s -> IGDEXT_XEFG_LATENCY_FRAMES=%s" % (value, shim),
+           r["out"] == " | IGDEXT_XEFG_LATENCY_FRAMES=" + shim, r["out"])
+    for value in ("17", "00", "on", "6x", "-1", "1.5", "auto:2", "six"):
+        r = run("neither", "XESS_LATENCY_FRAMES=" + value)
+        ok("XESS_LATENCY_FRAMES=%s: refused, nothing set" % value, r["out"] == "" and any("unknown value" in l for l in r["log"]),
+           r["out"])
+    r = run("neither", "XESS_LATENCY_FRAMES=6 IGDEXT_XEFG_LATENCY_FRAMES=off")
+    ok("XESS_LATENCY_FRAMES next to IGDEXT_XEFG_LATENCY_FRAMES: the shim's name decides, and the hook says so",
+       r["out"] == "" and any("decides" in l for l in r["log"]), r["out"])
+    for vkd3d in ("3", "8"):   # SteamOS's session, a user's own
+        for line, want in (("XESS_LATENCY_FRAMES=6", " | IGDEXT_XEFG_LATENCY_FRAMES=6"), ("XESS_FG=4", ""),
+                           ("XESS_LL=off XESS_FG=4", " | IGDEXT_XELL_CAP=off")):
+            r = run("neither", line, session={"VKD3D_SWAPCHAIN_LATENCY_FRAMES": vkd3d})
+            ok("[%s] with VKD3D_SWAPCHAIN_LATENCY_FRAMES=%s in the session: that variable is left alone" % (line, vkd3d),
+               r["out"] == want, r["out"])
+    r = run("old-xess+fsr", "XESS=auto XESS_FG=4 XESS_LATENCY_FRAMES=off")
+    ok("XESS_LATENCY_FRAMES next to XESS=auto",
+       r["out"] == old[("old-xess+fsr", "XESS=latest")] + " IGDEXT_XEFG_LATENCY_FRAMES=off", r["out"])
     layer_log = os.path.join(sb, "home", ".cache", "xess-xmx", "layer.log")
     r = run("neither", "XESS_LOG=2")
     ok("XESS_LOG=2: also Proton's log, the driver's lines, the layer's log as a file, vkwrap's and the D3D11 bridge's",

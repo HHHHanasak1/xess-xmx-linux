@@ -1,12 +1,15 @@
 // XefgHook.cpp - the shim's hooks on the exports of libxess_fg.dll (XeSS frame generation): its log (IGDEXT_XEFG_LOG),
-// more than 4x (XESS_FG=5..8), the game's own multi-frame number under XESS_FG, and what the low latency of
-// XellHook.cpp needs of XeSS-FG: whether frame generation is on, and the swap chain it hands the game
-// (XefgAnswers.cpp).
+// more than 4x (XESS_FG=5..8), the game's own multi-frame number under XESS_FG, the images and the frame latency of
+// vkd3d-proton's swap chain where XeSS-FG creates its swap chain (IGDEXT_XEFG_SWAPCHAIN_IMAGES,
+// IGDEXT_XEFG_LATENCY_FRAMES, FgLatency.h), and what the low latency of XellHook.cpp needs of XeSS-FG: whether frame
+// generation is on, and the swap chain it hands the game (XefgAnswers.cpp).
 #include "XellHook.h"
+#include "FgLatency.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <intrin.h>
 
 // XeFG (libxess_fg.dll) diagnostics, IGDEXT_XEFG_LOG=1 (XESS_LOG=1 sets it): XeFG's own log through its public
 // xefgSwapChainSetLoggingCallback, and what the game asks for and gets: the maximum number of interpolated frames after
@@ -194,11 +197,78 @@ static void XefgInitAfter(void* ctx, int32_t r)
     FLog("  -> %d; initialization parameters (%d): maxInterpolatedFrames %u", r, g, got.maxInterpolatedFrames);
     XefgReportMax(ctx, "after initialization");
 }
+
+// The images and the frame latency of vkd3d-proton's swap chain (FgLatency.h has what they are, the numbers and the
+// measurements). XeSS-FG creates the real swap chain inside its initialization call, also where the game hands it a
+// swap chain of its own (it makes a new one in its place). vkd3d-proton reads VKD3D_SWAPCHAIN_LATENCY_FRAMES when a
+// swap chain is created, so that variable holds the number for the length of the call; it reads
+// VKD3D_SWAPCHAIN_IMAGES later, whenever it makes the Vulkan swap chain, so that variable is set at the call and
+// stays. One line in the log for each says what was set and from which numbers, or why nothing was.
+static fglat::Switch g_latSwitch;     // IGDEXT_XEFG_LATENCY_FRAMES (StartXefgHook)
+static fglat::Bracket g_latBracket;
+static fglat::Switch g_imgSwitch;     // IGDEXT_XEFG_SWAPCHAIN_IMAGES (StartXefgHook)
+static fglat::Kept g_imgKept;
+
+// the package's own frame generation DLL (ffxfg/: amd_fidelityfx_framegeneration_dx12.dll, or ffx_xefg_bridge.dll with
+// FSR_FG=inject and OFLOW_FG), by an export that only it has
+static bool FromPackageFg(void* ret)
+{
+    HMODULE m = nullptr;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR) ret, &m) && m &&
+           GetProcAddress(m, "XefgBridgeCreateSwapChain") != nullptr;
+}
+
+// right before the original initialization call, after XefgInitBefore (a maximum that XESS_FG raised is in place);
+// `ret`: where the hooked call returns to, which tells who initializes XeSS-FG
+static void SwapChainBefore(void* ctx, const void* params, void* ret)
+{
+    fglat::Inputs in;
+    char var[64], b[16], line[640];
+    in.sw = g_latSwitch;
+    in.varSet = fglat::ReadEnv(fglat::kLatencyVar, var, sizeof(var));
+    in.varFrames = fglat::Vkd3dReadsLatency(var);
+    in.pacing = g_capAuto;
+    in.packageFg = FromPackageFg(ret);
+    in.ask = params ? ((const XefgInitParams*) params)->maxInterpolatedFrames : 0;
+    XefgProps p = {};
+    if (g_fgGetProps && ctx && g_fgGetProps(ctx, &p) == 0) in.sup = p.maxSupportedInterpolations;
+    in.xessFg = GetEnvironmentVariableA("XESS_FG", b, sizeof(b)) > 0 ? atoi(b) : 0;
+    const fglat::Decision d = fglat::Decide(in);
+    const fglat::Began began = fglat::Begin(g_latBracket, d.frames);
+    DWORD err = GetLastError();
+    if (g_fgLog)
+    {
+        fglat::Describe(in, d, var, line, sizeof(line));
+        if (began == fglat::BeganInside) FLog("  swap chain latency: inside another initialization call, which has decided");
+        else if (began == fglat::BeganFailed) FLog("  swap chain latency: %s could not be set (%lu)", fglat::kLatencyVar, err);
+        else FLog("  %s", line);
+    }
+
+    fglat::ImagesInputs im;
+    im.sw = g_imgSwitch;
+    im.packageFg = in.packageFg;
+    im.presents = fglat::PresentsPerFrame(in.ask, in.sup, in.xessFg);
+    bool failed = false;
+    const fglat::ImagesDecision di = fglat::KeepImages(g_imgKept, im, var, sizeof(var), &failed);
+    err = GetLastError();
+    if (!g_fgLog) return;
+    fglat::DescribeImages(im, di, var, line, sizeof(line));
+    if (failed) FLog("  swap chain images: %s could not be set (%lu)", fglat::kImagesVar, err);
+    else FLog("  %s", line);
+}
+static void SwapChainAfter()
+{
+    if (!fglat::End(g_latBracket)) FLog("  swap chain latency: %s could not be put back (%lu)", fglat::kLatencyVar, GetLastError());
+}
+
 // xefgSwapChainD3D12InitFromSwapChain(ctx, queue, params)
 static int32_t Hook_XefgInit(void* ctx, void* queue, const void* params)
 {
     XefgInitBefore("xefgSwapChainD3D12InitFromSwapChain", ctx, params);
-    int32_t r = g_fgInit(ctx, queue, params);
+    SwapChainBefore(ctx, params, _ReturnAddress());
+    int32_t r = -1;
+    __try { r = g_fgInit(ctx, queue, params); }
+    __finally { SwapChainAfter(); }   // also when the call is left by an exception: the frame latency never stays
     XefgInitAfter(ctx, r);
     return r;
 }
@@ -208,7 +278,10 @@ static PFN_XefgInitDesc g_fgInitDescFn;
 static int32_t Hook_XefgInitDesc(void* ctx, HWND wnd, const void* desc, const void* fsDesc, void* queue, void* factory, const void* params)
 {
     XefgInitBefore("xefgSwapChainD3D12InitFromSwapChainDesc", ctx, params);
-    int32_t r = g_fgInitDescFn(ctx, wnd, desc, fsDesc, queue, factory, params);
+    SwapChainBefore(ctx, params, _ReturnAddress());
+    int32_t r = -1;
+    __try { r = g_fgInitDescFn(ctx, wnd, desc, fsDesc, queue, factory, params); }
+    __finally { SwapChainAfter(); }
     XefgInitAfter(ctx, r);
     return r;
 }
@@ -392,12 +465,17 @@ static DWORD WINAPI XefgThread(LPVOID)
 
 void StartXefgHook()
 {
-    // the log (IGDEXT_XEFG_LOG=1), the frame generation override (XESS_FG) or the low latency (its on/off source, after
-    // StartXellHook set g_capAuto) needs the hooks
+    // the log (IGDEXT_XEFG_LOG=1), the frame generation override (XESS_FG), the low latency (its on/off source, after
+    // StartXellHook set g_capAuto; the swap chain's frame latency goes by itself only with it), a frame latency that
+    // IGDEXT_XEFG_LATENCY_FRAMES sets or the swap chain's images (IGDEXT_XEFG_SWAPCHAIN_IMAGES) need the hooks
     char b[8];
     g_fgLog = GetEnvironmentVariableA("IGDEXT_XEFG_LOG", b, sizeof(b)) > 0 && atoi(b);
     bool raise = GetEnvironmentVariableA("XESS_FG", b, sizeof(b)) > 0 && atoi(b) >= 2;   // also 2..4: the game's own number
-    if (!g_fgLog && !raise && !g_capAuto) return;
+    g_latSwitch = fglat::ReadLatencySwitch();
+    g_imgSwitch = fglat::ReadImagesSwitch();
+    if (g_latSwitch.bad) FLog("%s is none of auto, off and 1 to %d: ignored", fglat::kLatencySwitch, fglat::kVkd3dLatencyMax);
+    if (g_imgSwitch.bad) FLog("%s is none of auto, off and %d to %d: ignored", fglat::kImagesSwitch, fglat::kImagesMin, fglat::kImagesMax);
+    if (!g_fgLog && !raise && !g_capAuto && g_latSwitch.mode != fglat::Fixed && g_imgSwitch.mode == fglat::Off) return;
     g_fgWanted = true;
     if (XefgInstallHooks()) return;   // already loaded (it loaded the shim): hook now, not later
     if (!StartModuleRefThread(XefgThread)) FLog("XeFG hook thread not started (%lu)", GetLastError());

@@ -27,6 +27,16 @@
 // a loading screen the frame time still settles), then every kEveryS seconds, and when the wait has become much
 // longer or shorter than it was at the last check (kRegime, kRegimeS apart at least). Kept again, a shortened wait
 // gets kLongerMs longer.
+//
+// How much shorter a wait that costs gets is the caller's choice (cutCost, cutMaxMs, cutSumMs; regimeFrame for an
+// earlier check after the scene changed). With the members as they are made, everything is as described above:
+// LatHold leaves them alone. AutoPaceWait sets them (shim/src/dll/AutoPace.h has the numbers and where they come
+// from): there the cost is not spread over the wait's length. It is the lateness of the frames that need more CPU
+// time than the fastest one, a millisecond or so at the end of the wait, and a cut by the wait's length took 7.4 ms
+// of 13.6 for a cost of 0.65 ms (Wuthering Waves at night, 2026-12-08). So that cut is a multiple of the cost
+// that was measured, with a ceiling for one cut and for all of them together; a kept wait gets longer again only
+// at the regular checks, not at the confirmation right after a cut, and a wait that was made longer is checked
+// again after kAgainS, so that a step back that costs is undone within a minute and not after kEveryS.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -45,6 +55,15 @@ struct Check
     static constexpr double kOffS = 15, kOffMaxS = 300, kLessMs = 1.0, kMinMs = 1.0, kLongerMs = 0.5;
     static constexpr double kRegime = 0.5, kRegimeMs = 3.0, kRegimeS = 60;
     static constexpr double kNoWaitMs = 0.3;   // a wait below this is none
+    static constexpr double kCutLeftMs = 0.25;   // with less than this left under cutSumMs, a wait is not cut any more
+    static constexpr int kSlowFrames = 200;      // regimeFrame: the slow frame time counts from this many frames on
+
+    // The caller's choice, set before the first frame and kept by Reset. As they are made: the cut of the top of
+    // this file, no ceiling, no check for a frame time that moved.
+    double cutCost = 0;        // > 0: a wait that costs gets cutCost x that cost shorter (kLessMs at least), not by its length
+    double cutMaxMs = 0;       // > 0: the most that one such cut takes
+    double cutSumMs = 0;       // > 0: the most that all cuts together take (shortMs); past it the wait is off for a while
+    double regimeFrame = 0;    // > 0: a check is also due when the frame time is this share away from the last verdict's
 
     enum State { Run, B1, A, B2, Off };
     int state = Run;
@@ -61,19 +80,27 @@ struct Check
     double frameMs = 0;        // the frame time, smoothed: a hitch is a frame over 1.5 x that
     double waitSlow = 0;       // the wait, smoothed
     double waitThen = -1;      // ... as it was at the last verdict
+    double frameSlow = 0;      // the frame time, smoothed over some hundred frames (regimeFrame) ...
+    int slowN = 0;             // ... and the frames it is of since a pause (it counts from kSlowFrames on)
+    double frameThen = 0;      // the frame time with the wait at the last verdict
     double shortMs = 0;        // every frame starts this much earlier (what a wait that cost was shortened by)
     double idleSince = -1;     // shortened and not waiting since then (s)
     int fails = 0, kept = 0, putOff = 0, said = 0;
     bool doubt = false;        // the last check said that the wait costs or does not help: the next one has to agree
+    bool longer = false;       // cutCost: the last verdict made the wait longer, the next one does not do it again
     bool on = true;            // false: no check, the wait is always allowed (the caller's switch)
 
     // frame generation went off (all = true), or a pause, a loading screen, a hitch: a check under way is dropped
     void Reset(bool all)
     {
         if (all) {
-            const bool keep = on;
+            const Check was = *this;
             *this = Check();
-            on = keep;
+            on = was.on;
+            cutCost = was.cutCost;
+            cutMaxMs = was.cutMaxMs;
+            cutSumMs = was.cutSumMs;
+            regimeFrame = was.regimeFrame;
             return;
         }
         if (state == B1 || state == A || state == B2) {
@@ -81,6 +108,8 @@ struct Check
             nextAt = -1;   // due again at once, kFirstS after frames are steady again (Frame sets it)
         }
         frameMs = 0;
+        frameSlow = 0;
+        slowN = 0;
     }
 
     // One frame. t: now (s); dtMs: this frame's time (start to start); waitedMs: the wait that was in it; latMs: the
@@ -96,6 +125,10 @@ struct Check
         }
         const bool usable = frameMs > 0 && dtMs < 1.5 * frameMs;
         frameMs = frameMs > 0 ? frameMs + (dtMs - frameMs) * 0.1 : dtMs;
+        if (usable || frameSlow <= 0) {
+            frameSlow = frameSlow > 0 ? frameSlow + (dtMs - frameSlow) * 0.01 : dtMs;
+            slowN++;
+        }
         waitSlow += (waitedMs - waitSlow) * 0.05;
         const auto begin = [&](int st, int settle) {
             state = st;
@@ -138,8 +171,12 @@ struct Check
             }
             if (waitSlow < kNoWaitMs)
                 return true;   // nothing waits: nothing to check
+            // due; or, kRegimeS after the last verdict at the earliest, the wait is another one than it was then, or
+            // (regimeFrame) the frame time is: the scene changed, and what the last check found may not hold any more
             if (t >= nextAt || (waitThen >= 0 && t - lastAt > kRegimeS &&
-                                std::abs(waitSlow - waitThen) > std::max(kRegimeMs, kRegime * waitThen))) {
+                                (std::abs(waitSlow - waitThen) > std::max(kRegimeMs, kRegime * waitThen) ||
+                                 (regimeFrame > 0 && frameThen > 0 && slowN >= kSlowFrames &&
+                                  std::abs(frameSlow - frameThen) > regimeFrame * frameThen)))) {
                 before = -1;
                 steadyN = 0;
                 begin(B1, 0);
@@ -215,6 +252,7 @@ private:
         }
         putOff = 0;
         waitThen = waited;
+        frameThen = with;
         if (waited < kNoWaitMs) {
             nextAt = t + kAgainS;
             return true;
@@ -230,7 +268,20 @@ private:
             said++;
             fails = 0;
             doubt = false;
-            if (++kept >= 2)   // kept again at a later check: a shortened wait gets a little longer
+            ++kept;
+            if (cutCost > 0) {
+                // A cut by the cost is small (a millisecond or two), and kLongerMs is a good part of it: the wait
+                // gets longer only at the regular checks (from the third time it is kept in a row), not at the
+                // confirmation kAgainS after the cut, and a wait that was made longer is checked again after
+                // kAgainS, by a check that does not make it longer once more.
+                const bool was = longer;
+                longer = shortMs > 0 && kept >= 3 && !was;
+                if (longer)
+                    shortMs = std::max(0.0, shortMs - kLongerMs);
+                nextAt = t + (kept == 1 || longer ? kAgainS : kEveryS);
+                return true;
+            }
+            if (kept >= 2)   // kept again at a later check: a shortened wait gets a little longer
                 shortMs = std::max(0.0, shortMs - kLongerMs);
             nextAt = t + (kept == 1 ? kAgainS : kEveryS);
             return true;
@@ -253,8 +304,17 @@ private:
         }
         doubt = false;
         kept = 0;
-        const double less = std::max(kLessMs, waited * (1.0 - limit / std::max(cost, 1e-6)));
-        if (costs && waited - less >= kMinMs) {
+        longer = false;
+        // by the wait's length, as if the cost grew with it; or (the caller's choice) by the cost that was measured
+        double less = std::max(kLessMs, waited * (1.0 - limit / std::max(cost, 1e-6)));
+        if (cutCost > 0) {
+            less = std::max(kLessMs, cutCost * cost);
+            if (cutMaxMs > 0)
+                less = std::min(less, cutMaxMs);
+        }
+        if (cutSumMs > 0)
+            less = std::min(less, cutSumMs - shortMs);   // what is left under the ceiling for all cuts
+        if (costs && less >= kCutLeftMs && waited - less >= kMinMs) {
             shortMs += less;
             if (log)
                 log("low latency: the wait (%.1f ms) costs frame time: frame %.2f ms with it, %.2f ms without; it is %.1f ms "

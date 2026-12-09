@@ -7,10 +7,10 @@
 // is left alone.
 //   IGDEXT_XELL_FIXCAP=1    apply the fix in any game;  IGDEXT_XELL_KEEPCAP=1   turn it off everywhere
 // Low latency, on by default in every game with XeSS frame generation: each frame starts its CPU time before the GPU is free,
-// so no frame waits in a queue (AutoPaceWait). It does nothing while frame generation is off. As on the FSR routes
-// (ffxfg/ffx_xefg*.cpp, "Low latency"), the wait is checked against the frame time and the latency
-// (common/lowlat_check.h), and a game's questions to XeSS-FG's swap chain are answered as of its last Present
-// (XefgAnswers.cpp).
+// so no frame waits in a queue (AutoPaceWait; AutoPace.h works out the wait). It does nothing while frame generation
+// is off. As on the FSR routes (ffxfg/ffx_xefg*.cpp, "Low latency"), the wait is checked against the frame time and
+// the latency (common/lowlat_check.h), and a game's questions to XeSS-FG's swap chain are answered as of its last
+// Present (XefgAnswers.cpp).
 //   IGDEXT_XELL_CAP=off     no low latency;  IGDEXT_XELL_CAP=auto:<ms>  start each frame <ms> earlier (later if negative)
 //   IGDEXT_XELL_CAP=<us>    instead: at least this interval per displayed frame (XeLL's frame cap, in both of its modes),
 //                           up to 1000000; any other value turns both off
@@ -19,6 +19,9 @@
 //   IGDEXT_XELL_LOG=1       append the parameters the game passes and xellSleep timing (real frame rate) to C:\igdext_xell.log;
 //                           with it, XInputGetState is watched too, for a second latency figure: from where the game
 //                           reads its input to the end of the frame's present (InputWatch below)
+//   IGDEXT_XELL_LOG=2       debug build only (IGDEXT_DEBUG): also XeLL's frame reports as they are, once a second for
+//                           the first 5 minutes after frame generation came on (ReportsDump below), to see what the
+//                           low latency's wait works from
 // The package's own frame generation DLL (ffxfg/ffx_xefg*.cpp, the FSR routes) sets the game's frame start itself, by
 // keeping the game in Present ("Low latency" there), and registers its XeLL context with IgdextXellExternalPacing:
 // xellSleep of such a context gets no AutoPaceWait.
@@ -26,7 +29,7 @@
 #include "Stdafx.h"
 #include "Trace.h"
 #include "XellHook.h"
-#include "../../../common/lowlat_check.h"
+#include "AutoPace.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -42,18 +45,21 @@ typedef uint32_t (*PFN_XellFg)(void*, uint32_t, uint32_t);
 
 static PFN_XellSet g_origSet; static PFN_XellSleep g_origSleep; static PFN_XellFg g_origFg;
 static uint32_t g_capUs = 0;
-static bool g_capBad = false; static double g_autoMarginMs = 0;
-static lowlat::Check g_chk;   // the check of the wait (IGDEXT_XELL_CHECK=0: g_chk.on = false)
+static bool g_capBad = false;
+// the low latency's wait (AutoPace.h): its state, the margin of IGDEXT_XELL_CAP=auto:<ms>, and the check of the wait
+// (IGDEXT_XELL_CHECK=0: g_pace.chk.on = false)
+static AutoPace g_pace;
+#ifdef IGDEXT_DEBUG
+static bool g_logReports = false;   // IGDEXT_XELL_LOG=2
+#endif
 static uint32_t g_mfg = 0;   // generated frames per rendered frame, 0 = frame generation off
 static bool g_fixCap = false; static uint32_t g_effInterval = 0, g_savedInterval = 0; static ULONGLONG g_fgOnTick = 0;
 static volatile LONG g_sleepCalls = 0;
 typedef uint32_t (*PFN_XellSetLog)(void*, uint32_t, void (*)(const char*, uint32_t));
 static PFN_XellSetLog g_setLog;   // xellSetLoggingCallback: XeLL's own messages go to the log with IGDEXT_XELL_LOG
-// xellGetFramesReports: per-frame time stamps (ns) XeLL collects; with IGDEXT_XELL_LOG the average time from the start
-// of a frame's simulation to the end of its present (the latency XeLL itself works on) is logged every 100 frames
-#pragma pack(push, 8)
-struct XellFrameReport { uint32_t id; uint64_t simS, simE, rsS, rsE, prS, prE, r1, r2, r3, r4, r5; };
-#pragma pack(pop)
+// xellGetFramesReports: per-frame time stamps (ns) XeLL collects (XellFrameReport, AutoPace.h); with IGDEXT_XELL_LOG the
+// average time from the start of a frame's simulation to the end of its present (the latency XeLL itself works on) is
+// logged every 100 frames
 typedef uint32_t (*PFN_XellReports)(void*, XellFrameReport*);
 typedef LONG (NTAPI* PFN_NtDelayExecution)(BOOLEAN alertable, PLARGE_INTEGER interval);   // ntdll; negative = relative, 100 ns
 static PFN_XellReports g_reports;
@@ -166,109 +172,57 @@ static uint32_t Hook_SetSleepMode(void* ctx, const XellSleepParams* p)
     return g_origSet(ctx, &q);
 }
 
-// IGDEXT_XELL_CAP=auto: a frame should reach the GPU when the GPU gets free, not wait there. The GPU is free at the end of
-// the newest finished frame + the frames in flight x a frame's time; the frame's simulation starts its CPU time before
-// that. The CPU time is the time without a queue (a queue adds its wait to it): the lowest simulation -> render submit of
-// the 64 frames XeLL reports, after a start with kStartCpuMs that drains the queue. The frame time is the interval of
-// those reports, never above the one learned without a wait: under the wait the interval follows the wait, and following
-// it upwards would drift. It goes up only when a queue shows that the GPU got slower, and follows a lighter scene down.
-// The wait counts from the newest real completion, so a heavier scene moves every start with it.
-// The wait is checked (g_chk, common/lowlat_check.h): now and then it is left out for some frames, and it stays only if
-// the frame time is no longer with it and the latency (XeLL's simulation start -> present end) is lower. A wait that
-// cost is shortened: every frame starts g_chk.shortMs earlier. After frames without the wait, the CPU time learned
-// before them is used until the reports are of frames with the wait again.
+#ifdef IGDEXT_DEBUG
+// IGDEXT_XELL_LOG=2: XeLL's frame reports as they are, once a second for the first kDumpS seconds after frame
+// generation came on: per report the frame's id and its six time stamps in ns (simulation start and end, render submit
+// start and end, present start and end; 0 = not there yet), and what the pacer started that frame with: the wait it
+// made and how much earlier than "just in time" the start was (AutoPace::ring; -1 = not one of the last 128 frames
+// it started). For reading what the low latency's wait works from, e.g. whether a frame had a queue in front of the
+// render thread (render submit start right at the present end of the frame before) or came late.
+static void ReportsDump(const XellFrameReport* r, uint32_t frame, uint64_t nowNs)
+{
+    const uint64_t kDumpS = 300;
+    static uint64_t since = 0, last = 0; static int said = -1; static uint32_t n = 0;
+    const int fgOn = g_fgState == 1;
+    if (fgOn != said) { said = fgOn; since = nowNs; last = 0; }
+    if (!fgOn || nowNs - since > kDumpS * 1000000000ull || (last && nowNs - last < 1000000000ull)) return;
+    last = nowNs;
+    // one write for all of it: the log file is opened and closed for each XLog
+    static char text[64 * 176 + 8];
+    int o = 0;
+    ++n;
+    for (int i = 0; i < 64; ++i)
+    {
+        if (!r[i].id) continue;
+        const AutoPace::Started& s = g_pace.ring[r[i].id % AutoPace::kRing];
+        const bool ours = s.id == r[i].id;
+        o += snprintf(text + o, sizeof(text) - o, "\nrep %u %u %llu %llu %llu %llu %llu %llu %.3f %.3f", n, r[i].id, (unsigned long long) r[i].simS,
+                      (unsigned long long) r[i].simE, (unsigned long long) r[i].rsS, (unsigned long long) r[i].rsE, (unsigned long long) r[i].prS,
+                      (unsigned long long) r[i].prE, ours ? s.wait : -1.0, ours ? s.early : -1.0);
+    }
+    text[o] = 0;
+    XLog("reports #%u at %llu ns, xellSleep frame %u, margin %.2f ms, cut %.2f ms, CPU term %.2f ms; per line: rep <#> <id> simS simE rsS rsE prS prE (ns) "
+         "wait early (ms)%s",
+         n, (unsigned long long) nowNs, frame, g_pace.marginMs, g_pace.chk.shortMs, g_pace.lastCpu, text);
+}
+#endif
+
+// IGDEXT_XELL_CAP=auto, the low latency's wait: after XeLL's own sleep the game is held until its next frame should
+// start. When that is, AutoPace.h works out (and says how); here are the clock, XeLL's reports and the wait itself.
 static void AutoPaceWait(void* ctx, uint32_t frame)
 {
     static XellFrameReport r[64];
-    static double gHist[3]; static int gN = 0, since = 0; static double uncappedMs = 0;
-    static double cpuBase = 1e9, cpuKept = 0; static int queued = 0, waitRun = 0;
-    static double sumSleep = 0, sumSpin = 0, sumFrame = 0, sumLat = 0; static int nCalls = 0, slept = 0, nFrame = 0, nLat = 0;
-    static double lastLeft = 0, lastG = 0, lastCpu = 0, lastWaitMs = 0; static uint32_t lastQ = 0, latTop = 0;
-    static uint64_t lastNs = 0;
-    const double kStartCpuMs = 10, kQueueMs = 4, kCpuFloorMs = 0.5; const int kStartFrames = 90, kQueueFrames = 30;
-    // XeSS-FG's own switch first, XeLL's otherwise; neither seen = off
-    const int fgOn = g_fgState == 1;
-    static int fgSaid = -1;
-    if (fgOn != fgSaid)
-    {
-        fgSaid = fgOn;
-        XLog("low latency: %s (frame generation %s, %s)", fgOn ? "frames are held back in xellSleep" : "no wait", fgOn ? "on" : "off",
-             (const char*) g_fgSource);
-    }
     LARGE_INTEGER now, qf; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&qf);
     const uint64_t nowNs = (uint64_t) (now.QuadPart / qf.QuadPart) * 1000000000ull + (uint64_t) (now.QuadPart % qf.QuadPart) * 1000000000ull / (uint64_t) qf.QuadPart;
-    const double dtMs = lastNs ? (double) (nowNs - lastNs) / 1e6 : 0;   // this frame: from the xellSleep before to this one
-    const double waitedMs = lastWaitMs;                                  // ... and the wait that was in it
-    lastNs = nowNs; lastWaitMs = 0;
-    const auto reset = [&](bool all) { uncappedMs = 0; gN = 0; since = 0; waitRun = 0; cpuBase = 1e9; queued = 0; if (all) cpuKept = 0; g_chk.Reset(all); };
-    if (!fgOn || !g_reports) { reset(true); lastNs = 0; return; }
+    // XeSS-FG's own switch first, XeLL's otherwise; neither seen = off
+    if (!g_pace.Start(nowNs, g_fgState == 1, g_reports != nullptr, (const char*) g_fgSource, XLog)) return;
     memset(r, 0, sizeof(r));
     if (g_reports(ctx, r) != 0) return;
-    uint32_t top = 0, low = 0xFFFFFFFFu; uint64_t topE = 0, topS = 0, lowE = 0; double cpuMin = 1e9;
-    for (int i = 0; i < 64; ++i)
-    {
-        if (!r[i].id || !r[i].prE) continue;   // not finished yet: frames in flight
-        // a report with the submit right after the simulation start (menus, resizes, skipped frames) would set the CPU
-        // time near 0 for 64 frames and make every start wait too long
-        if (r[i].simS && r[i].rsS > r[i].simS)
-        {
-            const double c = (r[i].rsS - r[i].simS) / 1e6;
-            if (c >= kCpuFloorMs && c < 1000 && c < cpuMin) cpuMin = c;
-        }
-        if (r[i].id > top) { top = r[i].id; topE = r[i].prE; topS = r[i].simS; }
-        if (r[i].id < low) { low = r[i].id; lowE = r[i].prE; }
-    }
-    if (!top || top == low || topE <= lowE || frame <= top || frame - top > 16) return;
-    // the latency of the newest finished frame (XeLL's simulation start -> present end), each frame once
-    double latMs = 0;
-    if (top != latTop && topS && topE > topS && topE - topS < 1000000000ull) { latMs = (double) (topE - topS) / 1e6; latTop = top; }
-    const double gMs = (topE - lowE) / 1e6 / (top - low);
-    if (gMs > 150) { reset(false); return; }   // a loading screen
-    if (uncappedMs <= 0)
-    {
-        // learn the frame time before any wait: three intervals 30 frames apart within 3 %
-        if (++since < 30) return;
-        since = 0;
-        gHist[gN++ % 3] = gMs;
-        if (gN < 3) return;
-        const double hi = std::max({gHist[0], gHist[1], gHist[2]}), lo = std::min({gHist[0], gHist[1], gHist[2]});
-        if (hi < lo * 1.03) { uncappedMs = (gHist[0] + gHist[1] + gHist[2]) / 3; XLog("low latency: frame time %.2f ms without a wait, frame %u", uncappedMs, frame); }
-        return;
-    }
-    const bool started = waitRun >= kStartFrames && cpuMin < 1e8;
-    if (started)
-    {
-        // The wait makes the interval longer but never simulation -> submit; a queue does. So the CPU time over its lowest
-        // recent value is the queue. That value rises by 0.2 % of the gap per frame, so a cheap moment (a menu, a cut
-        // scene) is forgotten while a queue, which builds within a second or two, still stands out; frames far over the
-        // frame time (hitches, menus) do not move it.
-        if (gMs < uncappedMs * 1.3) cpuBase = cpuMin < cpuBase ? cpuMin : cpuBase + (cpuMin - cpuBase) * 0.002;
-        // the minimum of all 64 for 30 frames: a short window (8 frames) took the game thread's own variation in
-        // CPU-limited scenes for a queue and cost frame rate
-        if (cpuMin > cpuBase + kQueueMs && gMs > uncappedMs)
-        {
-            if (++queued >= kQueueFrames) { XLog("low latency: a queue of %.1f ms over %.1f, frame time %.2f -> %.2f ms", cpuMin - cpuBase, cpuBase, uncappedMs, gMs); uncappedMs = gMs; queued = 0; }
-        }
-        else queued = 0;
-        if (gMs < uncappedMs) uncappedMs = std::max(gMs, uncappedMs * 0.999);   // a lighter scene
-        cpuKept = cpuMin;
-    }
-    const double g = gMs < uncappedMs ? gMs : uncappedMs;
-    // XeLL's stamps and QPC must be one clock, or the wait would be a constant at its limit
-    if ((double) nowNs - (double) topE > 1e9 || (double) topE - (double) nowNs > 1e9)
-    { static int said = 0; if (said++ < 3) XLog("low latency: newest finished frame %.0f ms from now (a stall, or another clock), no wait", ((double) nowNs - (double) topE) / 1e6); return; }
-    const uint32_t q = frame - top - 1;
-    // the reports are of frames with the wait only kStartFrames frames after it came (back): until then the CPU time
-    // learned before, or kStartCpuMs the first time
-    const double cpuMs = started ? cpuMin : cpuKept > 0 ? cpuKept : kStartCpuMs;
-    const double leftMs = ((double) topE - (double) nowNs) / 1e6 + q * g - cpuMs - g_autoMarginMs - g_chk.shortMs;
-    lastLeft = leftMs; lastG = g; lastQ = q; lastCpu = cpuMs;
-    double sleepMs = leftMs < 0 ? 0 : leftMs > g * 2 ? g * 2 : leftMs;
-    // the check: may this frame wait? (not asked during the very first start: the CPU time is a guess there)
-    if (g_chk.Frame((double) nowNs / 1e9, dtMs, waitedMs, latMs, started || cpuKept > 0, XLog)) ++waitRun;
-    else { sleepMs = 0; waitRun = 0; queued = 0; }
-    if (dtMs > 0 && dtMs < 250) { sumFrame += dtMs; ++nFrame; }
-    if (latMs > 0) { sumLat += latMs; ++nLat; }
+    const double sleepMs = g_pace.Wait(r, frame, XLog);
+#ifdef IGDEXT_DEBUG
+    if (g_logReports) ReportsDump(r, frame, nowNs);
+#endif
+    if (sleepMs < 0) return;
     if (sleepMs > 0)
     {
         // NtDelayExecution in 100 ns units (Sleep takes whole milliseconds, which left 1.5-2.5 ms to spin on a SoC whose
@@ -292,19 +246,9 @@ static void AutoPaceWait(void* ctx, uint32_t frame)
         QueryPerformanceCounter(&t);
         const LONGLONG spinFrom = t.QuadPart;
         while (t.QuadPart < until) { SwitchToThread(); QueryPerformanceCounter(&t); }
-        sumSpin += (t.QuadPart - spinFrom) * 1000.0 / qf.QuadPart;
-        lastWaitMs = (t.QuadPart - now.QuadPart) * 1000.0 / qf.QuadPart;
-        sumSleep += lastWaitMs; ++slept;
+        g_pace.Slept((t.QuadPart - now.QuadPart) * 1000.0 / qf.QuadPart, (t.QuadPart - spinFrom) * 1000.0 / qf.QuadPart);
     }
-    if (++nCalls == 300)
-    {
-        // as the FSR routes' line in ffx_xefg.log: how often and how long the frames waited, the frame time, the latency
-        XLog("low latency: waited in %d of %d frames, %.1f ms each; frame %.2f ms; start -> present end %.1f ms (%d frames); last: %.1f ms left, "
-             "%u in flight, frame %.2f ms (without a wait %.2f), cpu %.1f ms, %.2f ms spun",
-             slept, nCalls, slept ? sumSleep / slept : 0.0, nFrame ? sumFrame / nFrame : 0.0, nLat ? sumLat / nLat : 0.0, nLat, lastLeft, lastQ,
-             lastG, uncappedMs, lastCpu, slept ? sumSpin / slept : 0.0);
-        nCalls = slept = nFrame = nLat = 0; sumSleep = sumSpin = sumFrame = sumLat = 0;
-    }
+    g_pace.Done(XLog);
 }
 
 // XeLL contexts whose caller paces the frame start itself (IgdextXellExternalPacing), looked up on every xellSleep
@@ -429,6 +373,9 @@ void StartXellHook()
 {
     char b[32] = {};
     if (GetEnvironmentVariableA("IGDEXT_XELL_LOG", b, sizeof(b)) > 0) g_log = true;
+#ifdef IGDEXT_DEBUG
+    g_logReports = g_log && atoi(b) >= 2;
+#endif
     char exe[MAX_PATH] = {}; GetModuleFileNameA(nullptr, exe, MAX_PATH);
     g_fixCap = strstr(exe, "Wuthering Waves") != nullptr;
     if (GetEnvironmentVariableA("IGDEXT_XELL_FIXCAP", b, sizeof(b)) > 0 && atoi(b)) g_fixCap = true;
@@ -436,7 +383,7 @@ void StartXellHook()
     const DWORD capLen = GetEnvironmentVariableA("IGDEXT_XELL_CAP", b, sizeof(b));
     if (capLen > 0 && capLen < sizeof(b))
     {
-        if (!strncmp(b, "auto", 4) && (b[4] == 0 || b[4] == ':')) { if (b[4] == ':') g_autoMarginMs = atof(b + 5); }
+        if (!strncmp(b, "auto", 4) && (b[4] == 0 || b[4] == ':')) { if (b[4] == ':') g_pace.marginMs = atof(b + 5); }
         else if (!_stricmp(b, "off") || !strcmp(b, "0")) g_capAuto = false;
         else
         {
@@ -450,13 +397,13 @@ void StartXellHook()
         }
     }
     if (!g_fixCap && !g_log && !g_capUs && !g_capAuto) return;
-    if (GetEnvironmentVariableA("IGDEXT_XELL_CHECK", b, sizeof(b)) > 0 && !atoi(b)) g_chk.on = false;
+    if (GetEnvironmentVariableA("IGDEXT_XELL_CHECK", b, sizeof(b)) > 0 && !atoi(b)) g_pace.chk.on = false;
     if (GetEnvironmentVariableA("IGDEXT_XELL_POLLS", b, sizeof(b)) > 0 && !atoi(b)) g_polls = false;
     if (GetEnvironmentVariableA("IGDEXT_XEFG_ASYNC", b, sizeof(b)) > 0 && atoi(b)) g_xefgAsync = true;
     // the same line as in ffx_xefg.log (the FSR routes)
     XLog("low latency (IGDEXT_XELL_CAP): %s; the game's questions to the swap chain answered %s%s",
          g_capAuto ? "auto, the game's frames are held back in xellSleep" : g_capUs ? "XeLL's fixed cap" : g_capBad ? "off (not off, auto[:ms] or 0..1000000 us)" : "off",
-         g_capAuto && g_polls ? "as of the last Present (no wait)" : "by the swap chain", g_capAuto && !g_chk.on ? "; the wait is not checked" : "");
+         g_capAuto && g_polls ? "as of the last Present (no wait)" : "by the swap chain", g_capAuto && !g_pace.chk.on ? "; the wait is not checked" : "");
     XLog("XellHook start in %s", exe);
     if (!StartModuleRefThread(XellThread)) XLog("XeLL hook thread not started (%lu)", GetLastError());
 }

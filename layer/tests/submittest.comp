@@ -1,0 +1,36 @@
+#version 450
+/* submittest (tests/submittest.c): stores f(round, i) into word i of the buffer; with -DCHECK: reads the words three
+ * ways - as a storage buffer, as a uniform buffer (the first 1024) and as a texel buffer through the sampler - and
+ * stores a verdict per word: 0xc0de0000 | round << 8 | 1 (storage), 2 (uniform), 4 (texel) for each one that is not
+ * f(round, i), or not `fill` if that is not 0 (the buffer was filled with it). */
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint round; uint n; uint fill; } p;
+#ifdef CHECK
+layout(set = 0, binding = 0) readonly buffer X { uint x[]; };
+layout(set = 0, binding = 1) uniform U { uvec4 u[256]; };
+layout(set = 0, binding = 2) uniform usamplerBuffer T;
+layout(set = 0, binding = 3) writeonly buffer R { uint r[]; };
+#else
+layout(set = 0, binding = 0) buffer X { uint x[]; };
+#endif
+
+void main()
+{
+   const uint i = gl_GlobalInvocationID.x;
+   if (i >= p.n)
+      return;
+   const uint f = i * 2654435761u + p.round * 40503u + 1u;
+#ifdef CHECK
+   const uint want = p.fill != 0u ? p.fill : f;
+   uint bad = 0u;
+   if (x[i] != want)
+      bad |= 1u;
+   if (i < 1024u && u[i >> 2][i & 3u] != want)
+      bad |= 2u;
+   if (texelFetch(T, int(i)).x != want)
+      bad |= 4u;
+   r[i] = 0xc0de0000u | ((p.round & 0xffu) << 8) | bad;
+#else
+   x[i] = f;
+#endif
+}

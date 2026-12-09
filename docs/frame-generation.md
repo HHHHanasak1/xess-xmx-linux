@@ -36,8 +36,16 @@ XESS=auto XESS_FG=4 %command%
 
 ### Display Mode and Frame Rate Limiters
 
-* **Keep a frame rate limiter on:** Use the game's built-in limiter or gamescope's limiter regardless of the multiplier. Without a limiter, generated frames reach the screen unevenly.
+* **Keep a frame rate limiter on:** Use the game's built-in limiter or gamescope's limiter regardless of the multiplier. Without a limiter, generated frames reach the screen unevenly, and those above the display's refresh rate are not shown at all ([below](#the-displays-limit)). With gamescope's limiter (SteamOS's frame limiter) or V-Sync in the game, add `XESS_LATENCY_FRAMES=off` for a game's own XeSS frame generation ([section 2](#the-swap-chain-under-frame-generation-xess_latency_frames)); with the game's own limiter that is not needed.
 * **Use windowed or borderless fullscreen:** `libxess_fg.dll` refuses to interpolate when the swap chain is in exclusive fullscreen mode. Under SteamOS and gamescope, borderless fullscreen looks the same as exclusive fullscreen.
+
+### The Display's Limit
+
+A panel shows one image per refresh: 144 a second at 144 Hz. With frame generation a game can present more than that, and a frame counter then reads above the refresh rate, but the panel does not show more. gamescope takes the newest finished image at each refresh; an image that a newer one has replaced by then is never seen.
+
+* **Above the refresh rate, a higher number is not more images on screen.** What it still says is that the game renders more frames, so the image shown at a refresh is a little newer.
+* **A frame rate limiter at or below the refresh rate loses nothing you can see.** It keeps the generated frames evenly spaced and saves power, which is why the advice above stands.
+* **Frame rates above the refresh rate say little about what the GPU saves.** Measured 2026-12-08, Wuthering Waves, XeSS SR + FG 4x, Arc B390, 144 Hz panel, at 150 to 174 presents a second, with three swap chain images and a frame latency of 3: of the GPU time a change saved, 60 to 70% became frame rate by day and 0 to 40% at night, because the swap chain held the game back ([section 2](#the-swap-chain-under-frame-generation-xess_latency_frames); [performance.md](performance.md), section 4). To compare two settings, use a frame rate below the refresh rate, or the GPU time.
 
 ---
 
@@ -59,7 +67,7 @@ The same three things happen on every path:
 
 1. **The wait.** The game is held back until its next frame should start. The wait follows what is measured for each frame. If nothing queues (the game is CPU-limited, at a frame limit, or at the display's limit), there is no wait.
 2. **The answers.** Many games ask the swap chain something every frame (`GetFrameStatistics`, `CheckColorSpaceSupport`). DXVK locks the swap chain for a whole Present, so the question waits while XeSS-FG presents. The game then starts its next frame late, and the GPU idles. So the game gets the answers as of its last Present, without a wait. A game that never asks is not touched.
-3. **The check.** The wait has to prove itself. Now and then it is left out for about 100 frames. It stays only if the frame time with it is within 1% of the frame time without it, and the latency is lower. A wait that costs in two checks in a row is shortened and checked again. A wait that does not help is dropped for a while. The check runs only while the frame time is steady, because a changing scene says nothing about the wait.
+3. **The check.** The wait has to prove itself. Now and then it is left out for about 100 frames. It stays only if the frame time with it is within 1% of the frame time without it, and the latency is lower. A wait that costs in two checks in a row is shortened and checked again: for a game's own XeSS-FG by two and a half times what it cost (1 to 2 ms at a time, 3 ms in all), on the FSR routes by a share of its length. A wait that does not help is dropped for a while. The check runs only while the frame time is steady, because a changing scene says nothing about the wait; for a game's own XeSS-FG it also comes early when the frame time has moved by 5% since the last one.
 
 With `OFLOW_FG`, the frame cap takes the place of the wait. It starts the rendered frames evenly and at the GPU's own rate, so they do not queue. The answers are the same as on the other paths. The check does not apply to the cap, which limits the frame rate on purpose. With the cap off (`FFX_XEFG_CAP=0`), the wait of the FSR routes and its check take over.
 
@@ -110,7 +118,7 @@ Arc B390, SteamOS, 1920x1200, 144 Hz VRR, 2026-11-15. Separate runs, interleaved
 
 XeSS-FG's `Present` shows a rendered frame's images one after another, spaced for even pacing, and returns only then: for most of a frame at 3x. A game that records its next frame only after `Present` returned then leaves the GPU idle meanwhile. With `XESS_ASYNC=1`, the game's `Present` hands the frame to a thread of its own, which calls XeSS-FG's `Present`, and returns at once; the next `Present` waits until that one is done, so one frame at most is in flight. Meanwhile the game is told the back buffer index the swap chain will have after that `Present`, and a resize, a fullscreen change or a colour space change waits for the frame in flight first. The XeLL markers the game sends during that `Present` go out once it has returned, as they would without the option.
 
-It works on every path: the Proton hook sets `FFX_XEFG_ASYNC=1` for the frame generation DLL (the FSR routes, `OFLOW_FG`) and `IGDEXT_XEFG_ASYNC=1` for the shim (a game's own XeSS-FG). It is off by default.
+It works on every path. The frame generation DLL (the FSR routes, `OFLOW_FG`) does it by default since 2026-12; `XESS_ASYNC=0` (the hook sets `FFX_XEFG_ASYNC=0`) turns it off there. For the shim (a game's own XeSS-FG) it stays opt-in: `XESS_ASYNC=1` sets `IGDEXT_XEFG_ASYNC=1`.
 
 Arc B390, SteamOS, 1920x1200, 144 Hz VRR, 3x, 2026-11-19, two runs each, interleaved:
 
@@ -125,6 +133,55 @@ Arc B390, SteamOS, 1920x1200, 144 Hz VRR, 3x, 2026-11-19, two runs each, interle
 * **CONTROL Resonant, Resident Evil Requiem, Cyberpunk 2077** keep the GPU busy all the time (88% and more of its render engine): nothing to gain, and in Cyberpunk 2077, whose `Present` takes only 1–2 ms, the extra thread costs about 1%.
 
 **30 fps after enabling frame generation:** A game can pass a 33.3 ms (30 fps) frame cap to XeLL right after it enables frame generation, and clear it only when the pause menu is opened and closed (Wuthering Waves does). The shim's fix replaces any non-zero cap arriving within 1.5 s of enabling frame generation with the previous interval (`IGDEXT_XELL_LOG=1` logs `frame cap ... keeping` lines when this triggers). It is on by default for Wuthering Waves only; `IGDEXT_XELL_FIXCAP=1` applies it in any game.
+
+### The Swap Chain Under Frame Generation (`XESS_LATENCY_FRAMES`)
+
+With XeSS-FG, vkd3d-proton's swap chain can hold the game back in two places, and the game then renders fewer frames than the GPU could.
+
+**For the display.** vkd3d-proton shows every `Present` through a swap chain of three images. Where XeSS-FG's images come faster than the display takes them (a frame rate with frame generation above the refresh rate), three are not enough: gamescope keeps the image on screen, the one it is about to show and the newest finished one, vkd3d-proton waits for a free one, and every `Present` behind it waits with it.
+
+**For the GPU.** vkd3d-proton lets `Present` return only while fewer than three Presents are unfinished. That is its frame latency: 3 by default, as in DXGI. Without frame generation it lets a game run two frames ahead of the GPU. At 4x a rendered frame is four Presents, none of which can be finished before the GPU has rendered that frame: the third of them waits until it has. XeSS-FG's presentation thread is late from there, the game's next `Present` waits for that thread, and the GPU has nothing to do for a part of each frame.
+
+So for a game's own XeSS-FG, the shim changes both by default. It gives vkd3d-proton's swap chain five images in place of three (`VKD3D_SWAPCHAIN_IMAGES=5`), from the moment XeSS-FG creates its swap chain:
+
+* **For the rest of the game's run.** vkd3d-proton reads the number whenever it makes its Vulkan swap chain, the first time at the first `Present` and again after every change of the window or the display mode, so the variable stays set. Every swap chain the game creates from then on has five images, also one without frame generation. Two images are 9 MB each at 1920x1200.
+* **With V-Sync or a frame limiter the images change nothing:** there the frame latency of 3 holds the game before a fourth image is needed. Without either, a game is no longer held near the refresh rate by the wait for an image; it renders what the GPU can, as it does on any other system.
+* **Not on the FSR routes and not with `OFLOW_FG`:** not measured there. `IGDEXT_XEFG_SWAPCHAIN_IMAGES=5` sets them by hand.
+* **Your own `VKD3D_SWAPCHAIN_IMAGES` decides.** `IGDEXT_XEFG_SWAPCHAIN_IMAGES=off` keeps vkd3d-proton's three.
+
+And it gives the swap chain that XeSS-FG creates a frame latency of the Presents per rendered frame + 2: `4` at 2x, `5` at 3x, `6` at 4x (with one Present per frame the same rule gives vkd3d-proton's own 3). vkd3d-proton reads that number from `VKD3D_SWAPCHAIN_LATENCY_FRAMES` when a swap chain is created; the shim sets the variable inside the game for the moment in which XeSS-FG creates its swap chain and puts it back right after, so no other swap chain of the game gets it.
+
+* **Sized for the highest multiplier.** The number is fixed when the swap chain is created. With `XESS_FG=<n>` it fits that multiplier. Without it, it fits the highest multiplier the game asks XeSS-FG for; a game whose menu is then set lower runs with a number that is larger than that multiplier needs. It also stays while frame generation is switched off in the menu, as long as the game keeps XeSS-FG's swap chain.
+* **Only with the low latency on**, and not on the FSR routes or with `OFLOW_FG`: not measured there. `XESS_LATENCY_FRAMES=<n>` sets a number by hand.
+* **Your own `VKD3D_SWAPCHAIN_LATENCY_FRAMES` decides.** A value other than `3` is left as it is. A `3` counts as not set: SteamOS's Game Mode exports `VKD3D_SWAPCHAIN_LATENCY_FRAMES=3` for every game. `XESS_LATENCY_FRAMES=off` keeps 3.
+* **With V-Sync in the game, or with SteamOS's frame limiter on, turn it off (`XESS_LATENCY_FRAMES=off`).** This follows from the sources of vkd3d-proton and gamescope; it has not been measured. vkd3d-proton then counts a Present as finished only when its image has been shown, so the frame latency is the length of the queue to the display: at 4x up to five images wait there in place of two, three refresh intervals more wherever the frame rate reaches the limit (21 ms at 144 Hz, 50 ms at 60 Hz). By the same reading, a limiter of the game's own leaves the swap chain as it is.
+
+| Launch Option | What It Does | When to Use It |
+|---|---|---|
+| `XESS_LATENCY_FRAMES=off %command%` (or `0`) | vkd3d-proton's frame latency of 3 | V-Sync in the game, or SteamOS's frame limiter; comparing |
+| `XESS_LATENCY_FRAMES=<n> %command%` | That frame latency (`1` to `16`) for the swap chain that XeSS-FG creates, on every path and with the low latency on or off; no other swap chain of the game gets it (unlike `VKD3D_SWAPCHAIN_LATENCY_FRAMES=<n>`, which is for all of them) | Trying another number |
+| `IGDEXT_XEFG_SWAPCHAIN_IMAGES=off %command%` (or `0`) | vkd3d-proton's three images | Comparing |
+| `IGDEXT_XEFG_SWAPCHAIN_IMAGES=<n> %command%` | That many images (`3` to `8`), on every path | The FSR routes or `OFLOW_FG`; a display that still holds the game back with five |
+
+`XESS_LATENCY_FRAMES` is the short name of `IGDEXT_XEFG_LATENCY_FRAMES`, the variable the shim reads: the Proton hook hands it on. On a Proton without the hook, use `IGDEXT_XEFG_LATENCY_FRAMES`; if both names are set, that one decides. `auto` is what both do by default. With `XESS_LOG=1`, `C:\igdext_xefg.log` in the game's prefix has two lines for each swap chain that XeSS-FG creates, `swap chain images: ...` and `swap chain latency: ...`: what was set, or why nothing was.
+
+**Measured 2026-12-08, Wuthering Waves, XeSS SR + FG 4x, Arc B390, 144 Hz panel** (SteamOS, 1920x1200, vkd3d-proton of GE-Proton11-16), at one spot, each row's runs at the same in-game time of day, no frame limiter, 150 to 174 Presents a second. Latency is the shim's figure, simulation start to the return of the game's `Present`.
+
+| Images, frame latency | By day | At night |
+|---|---|---|
+| 3, 3 (vkd3d-proton's own; the release before) | 164.1–164.5 fps, 36–38 ms | 150.4–153.5 fps, 39 ms; vkd3d-proton waits for an image 540–690 ms of every second |
+| 5, 3 | 171.0–173.7 fps, 35–37 ms; it waits for an image 0.0–0.4 ms of every second | 152.6 fps, 37–39 ms, the render engine only 91% busy; 156.8 fps in a second run, which has no log |
+| 3, 6 | 171.8–172.5 fps, 35–37 ms | 156.4 fps, 39–40 ms (with every frame started 2 ms earlier, `XESS_LL=auto:2`; without that 157.5 fps, and the check of the release before took the wait away: 61–68 ms); it waits for an image 300–680 ms of every second |
+| 5, 6, both set by hand | – | 158.8 fps, 38.5–41.6 ms, the render engine 95.6% busy (with every frame started 2 ms earlier, `XESS_LL=auto:2`) |
+| **5, 6, set by the shim (the default now)** | **173.8 and 170.2 fps, 33–37 ms** | **155.1 and 156.5 fps, 38–43 ms** |
+
+Every row but the first also had the three modes of the package's Vulkan layer on, which are on by default too; alone they gave 169.7 fps by day and about 1% at night ([performance.md](performance.md), section 4). Without them, a frame latency of 6 gave 168.3 and 169.7 fps by day.
+
+* **By day the display limited.** Five images, the larger frame latency, and both together end at the same frame rate within the spread of the runs (170 to 174 fps): the frame rate is above the refresh rate there, and the display shows no more than it can ([section 1](#the-displays-limit)). With a frame rate limiter at or below the refresh rate, as [section 1](#display-mode-and-frame-rate-limiters) recommends, the swap chain does not hold the game back in this way.
+* **At night the GPU limited.** Five images alone changed nothing in the run that has a log (the frame took 26.2 ms with the low latency's wait and without it, while the GPU idled 9% of the time); with the larger frame latency the frame rate is 3 to 4% above the first row, about 1% of which is the layer's.
+* **The low latency** keeps its wait in every row. With the larger frame latency `Present` no longer waits for the GPU, and a frame that comes a millisecond late for the render thread then costs frame time; the low latency's check starts such a wait 1 to 2 ms earlier ([point 3 above](#2-low-latency-with-frame-generation)): at night it cut the wait by 1.5 and 2.0 ms about 90 s after the game was entered and kept it from then on. In a third night run it found the wait's cost just under its limit and did not cut (154.4 fps).
+* **Inside vkd3d-proton** (its own queue profile, by day): with 3 images and a frame latency of 3, every second `Present` waited 7 ms for its turn and then stood 7.5 ms in front of the display's swap chain, and XeSS-FG's presentation thread spent 57% of its time waiting. With 5 and 6 no `Present` waited and it stood 0.6 ms there. An image was ready on the GPU 13.6 ms after its `Present` call in the one case and 13.7 ms in the other (13.6 to 13.9 ms in every configuration measured): the wait moved from the image to the GPU, and no queue was added.
+* **Not measured:** 2x, 3x and more than 4x; a frame rate below the display's refresh rate; a lower multiplier in the menu than the swap chain is sized for; V-Sync or a frame limiter with the larger frame latency; the FSR routes and `OFLOW_FG`; other games.
 
 ---
 
@@ -329,7 +386,7 @@ These variables tune what the FSR routes and optical flow hand to XeSS. You can 
 | `FFX_XEFG_HUDLESS=0` | Ignore the game's HUD-less image and leave XeSS-FG UI composition off |
 | `FFX_XEFG_HDR10=1` | Tell XeSS-FG when the game's back buffer is HDR10 (PQ). By default it is not told and interpolates the PQ values as they are. Told, its network works on images in which 350 nits is white and everything brighter is one flat white |
 | `XESS_LL`, `IGDEXT_XELL_CAP` | The low latency's options, the same as for a game's own XeSS-FG ([section 2](#2-low-latency-with-frame-generation)) |
-| `XESS_ASYNC=1`, `FFX_XEFG_ASYNC=1` | XeSS-FG's `Present` on a thread of its own ([section 2](#present-on-a-thread-of-its-own-xess_async)) |
+| `XESS_ASYNC=1`, `FFX_XEFG_ASYNC` (default 1; `XESS_ASYNC=0` sets 0) | XeSS-FG's `Present` on a thread of its own ([section 2](#present-on-a-thread-of-its-own-xess_async)) |
 | `FFX_XEFG_OFLOW_DIV=1..4` | Run optical flow at `1/n` of the display resolution (`1` to `4`, default `1`) |
 | `FFX_XEFG_CAP=auto\|<us>\|0` | Rendered frame interval in microseconds via XeLL: `auto` (default with `OFLOW_FG=1`), `<us>` fixed interval per rendered frame, or `0` (off) |
 | `FFX_XEFG_REFRESH=<Hz>` | Override the display refresh rate for `FFX_XEFG_CAP=auto` when Windows/Wine reports a wrong one (default from `EnumDisplaySettingsA`, or `144` Hz) |

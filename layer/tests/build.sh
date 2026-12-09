@@ -20,6 +20,24 @@ spv plain          -DWX=8 -DWY=8 -DWZ=1 -DA=0u -DB=0u -DPLAIN
 spv other          -DWX=8 -DWY=8 -DWZ=1 -DA=0u -DB=0u
 "${CC[@]}" -o "$O/test_placeholder" "$T/test_placeholder.c" "$T/../src/placeholder.c"
 "$O/test_placeholder" "$O"
+# XMX_LAYER_FSR (src/fsr.c): the rule for a 1x1 shading rate, what the SPIR-V of a stage says (glslang's modules below),
+# the copy of a graphics pipeline create info and the command buffer state against a model of the driver. It needs
+# the Vulkan headers: VULKAN_HEADERS as for build.sh, else the system's.
+INC=(); [ -n "${VULKAN_HEADERS:-}" ] && INC+=(-I"$VULKAN_HEADERS/include")
+for s in prim.vert plain.vert xfb.geom rate.frag; do
+  glslangValidator -V --target-env vulkan1.1 "$T/fsr_$s" -o "$O/fsr_${s/./_}.spv" >/dev/null
+done
+"${CC[@]}" "${INC[@]}" -o "$O/test_fsr" "$T/test_fsr.c" "$T/../src/fsr.c"
+"$O/test_fsr" "$O"
+# XMX_LAYER_FILL (src/fill.c): what a vkCmdFillBuffer becomes against the command's rules, the fill shader's index
+# arithmetic and its shape in the SPIR-V build.sh makes of src/fill.comp, the switch, the line of counters
+glslangValidator -V --target-env vulkan1.1 -S comp "$T/../src/fill.comp" -o "$O/fill.spv" >/dev/null
+"${CC[@]}" "${INC[@]}" -o "$O/test_fill" "$T/test_fill.c" "$T/../src/fill.c"
+"$O/test_fill" "$O"
+# XMX_LAYER_SUBMIT_BARRIER (src/submit.c): the switch, the versions and the kernel driver the mode is for, the barrier's
+# shape, which command buffers of a call are left out against the rule written a second time, the line of counters
+"${CC[@]}" "${INC[@]}" -o "$O/test_submit" "$T/test_submit.c" "$T/../src/submit.c"
+"$O/test_submit" "$O"
 "${CC[@]}" -o "$O/test_cmk" "$T/test_cmk.c" "$T/../src/cmk.c"
 # the offline kernel set (zebins with the cmk_pack.py image of each), if present
 CMK_SET="${CMK_SET:-$HOME/decouple-exp/out/nlpi}"
