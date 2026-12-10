@@ -2202,10 +2202,13 @@ heap_dump(const char *what, const uint8_t *d, size_t n)
    }
 }
 
+static bool heap_sampler_buffer(struct xdevice *d, char *why, size_t whylen);
+
 /* The heap self-test, once per device (after the classic one): the heap template's exported binary round-trips, its
  * bind map is the one the heap prologue needs (anvbin_heap_template: the heap binding mode, the push data address and
- * the heap's surface offset inline, the whole client push data in the push buffer), and a pipeline can be created from
- * a kernel binary written the way replace_heap writes them. false if heap mode cannot be served on this device. */
+ * the heap's surface offset inline, the whole client push data in the push buffer), a pipeline can be created from
+ * a kernel binary written the way replace_heap writes them, and the buffer of the static samplers' states lies where
+ * the sampler pointer needs it. false if heap mode cannot be served on this device. */
 static bool
 heap_self_test(struct xdevice *d)
 {
@@ -2321,6 +2324,12 @@ heap_self_test(struct xdevice *d)
       }
       d->DestroyPipeline(d->handle, tp, NULL);
    }
+   /* the buffer of the static samplers' states (heap_sampler): where the driver puts it decides whether a kernel that
+    * samples can be served, and XeSS' super resolution has one. Checked here, so that on a driver whose address layout
+    * is not the one of layouts.h the shim's self-test stays unanswered in this mode (DP4a from the start), instead of
+    * those kernels being refused, and running as no-op placeholders, after it was answered */
+   if (!heap_sampler_buffer(d, why, sizeof(why)))
+      goto out;
    d->heap_ok = true;
 out:
    if (p)
@@ -2334,16 +2343,17 @@ out:
    return ok;
 }
 
-/* the SAMPLER_STATE pointer (from DynamicStateBaseAddress) of a static sampler, in a buffer of the layer's in the
- * dynamic visible pool, as ANV places a descriptor heap; 0 and why if there is none (d->mtx held) */
-static uint32_t
-heap_sampler(struct xdevice *d, const VkSamplerCreateInfo *sci, char *why, size_t whylen)
+/* The buffer of the layer's SAMPLER_STATEs for static samplers (heap mode), made on first use: a descriptor heap
+ * buffer, which ANV places in the dynamic visible pool. false and why if it cannot be made or does not lie where a
+ * sampler pointer (relative to DynamicStateBaseAddress) can reach it (d->mtx held) */
+static bool
+heap_sampler_buffer(struct xdevice *d, char *why, size_t whylen)
 {
    const VkDeviceSize size = 64 * 16;
    if (!d->WriteSamplerDescriptorsEXT || !d->GetBufferDeviceAddress || !d->inst->GetPhysicalDeviceMemoryProperties ||
        !d->L->dyn_state_base) {
       snprintf(why, whylen, "no vkWriteSamplerDescriptorsEXT or no address layout");
-      return 0;
+      return false;
    }
    if (!d->smp_buf) {
       VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 0, 0, size,
@@ -2352,7 +2362,7 @@ heap_sampler(struct xdevice *d, const VkSamplerCreateInfo *sci, char *why, size_
       VkBuffer b;
       if (d->CreateBuffer(d->handle, &bci, NULL, &b)) {
          snprintf(why, whylen, "sampler buffer");
-         return 0;
+         return false;
       }
       VkMemoryRequirements mr;
       d->GetBufferMemoryRequirements(d->handle, b, &mr);
@@ -2374,7 +2384,7 @@ heap_sampler(struct xdevice *d, const VkSamplerCreateInfo *sci, char *why, size_
          if (mem)
             d->FreeMemory(d->handle, mem, NULL);
          snprintf(why, whylen, "sampler buffer memory");
-         return 0;
+         return false;
       }
       VkBufferDeviceAddressInfo dai = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, 0, b };
       const VkDeviceAddress va = d->GetBufferDeviceAddress(d->handle, &dai);
@@ -2389,8 +2399,18 @@ heap_sampler(struct xdevice *d, const VkSamplerCreateInfo *sci, char *why, size_
    if (d->smp_va < d->L->dyn_visible_base || d->smp_va + size > d->L->dyn_visible_base + (2ull << 30) ||
        d->smp_va - d->L->dyn_state_base > 0xffffffffull) {
       snprintf(why, whylen, "sampler buffer at %#" PRIx64 ", outside the expected pool", (uint64_t)d->smp_va);
-      return 0;
+      return false;
    }
+   return true;
+}
+
+/* the SAMPLER_STATE pointer (from DynamicStateBaseAddress) of a static sampler, in that buffer; 0 and why if there is
+ * none (d->mtx held) */
+static uint32_t
+heap_sampler(struct xdevice *d, const VkSamplerCreateInfo *sci, char *why, size_t whylen)
+{
+   if (!heap_sampler_buffer(d, why, whylen))
+      return 0;
    unsigned i = 0;
    for (; i < d->nsmp; i++) {
       const VkSamplerCreateInfo *o = &d->smp_ci[i];
