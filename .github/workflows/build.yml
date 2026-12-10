@@ -368,13 +368,27 @@ jobs:
       - name: configure
         run: |
           cd mesa
-          meson setup build -Dprefix=/usr -Dsysconfdir=/etc -Dbuildtype=release -Dvulkan-drivers=intel -Dgallium-drivers= \
+          # -Dxmlconfig=disabled: Mesa compiles its driconf defaults (the per-engine and per-game options of this
+          # very version: src/util/00-mesa-defaults.conf and, from 26.2 on, src/intel/vulkan/00-anv-defaults.conf)
+          # into the driver instead of reading <prefix>/share/drirc.d at run time. That folder belongs to the
+          # system's Mesa: SteamOS has 26.1.2's file, and a 26.3.1 driver reading it ran without 26.3.1's own
+          # defaults (docs/dev/building.md)
+          meson setup build -Dprefix=/usr -Dsysconfdir=/etc -Dxmlconfig=disabled -Dbuildtype=release -Dvulkan-drivers=intel -Dgallium-drivers= \
             -Dglx=disabled -Dgbm=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dllvm=enabled \
             -Dintel-rt=enabled -Dvideo-codecs= -Dvulkan-layers= -Dtools= '-Dcpp_link_args=-Wl,-rpath,$ORIGIN/../deps'
       - name: build
         run: ninja -C mesa/build src/intel/vulkan/libvulkan_intel.so
-      - name: the driver reads the system's driconf (/usr/share/drirc.d)
-        run: grep -aq '/usr/share/drirc.d' mesa/build/src/intel/vulkan/libvulkan_intel.so
+      - name: the driver carries its own driconf defaults and reads none of the system's (/usr/share/drirc.d)
+        run: |
+          # src/util/xmlconfig.c is compiled one way or the other. With the defaults compiled in, the driver holds the
+          # table generated from the conf files (driconf_static.h), and with it the engine pattern of Mesa's
+          # vkd3d-proton / DXVK entry. A driver that reads conf files holds their folder (<prefix>/share/drirc.d) and
+          # the name of the variable that replaces the folder instead, and no table
+          so=mesa/build/src/intel/vulkan/libvulkan_intel.so
+          grep -aq 'vkd3d|DXVK' "$so" || { echo "the driver does not hold Mesa's driconf defaults"; exit 1; }
+          if grep -aq -e '/drirc\.d' -e 'DRIRC_CONFIGDIR' "$so"; then
+            echo "the driver still reads driconf files (a drirc.d folder, DRIRC_CONFIGDIR)"; exit 1
+          fi
       - name: dependencies of the driver (glibc / libstdc++ floor, unversioned sonames, run path lib/deps)
         run: |
           objdump -p mesa/build/src/intel/vulkan/libvulkan_intel.so | grep -E "NEEDED|RUNPATH"

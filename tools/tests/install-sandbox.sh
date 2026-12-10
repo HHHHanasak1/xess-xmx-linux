@@ -22,7 +22,7 @@ CALLS="$S/calls.log"
 unset XDG_CACHE_HOME XDG_DATA_HOME STEAM_DIR MESA VK_DRIVER_FILES VK_ICD_FILENAMES VK_ADD_LAYER_PATH \
   VK_LOADER_LAYERS_ENABLE VKD3D_DISABLE_EXTENSIONS XMX_LAYER_HELPER XMX_IGC_DIR XMX_DRIVER XMX_NO_ENV XMX_WAIT_PREFIX \
   XMX_APPID XMX_PREFIX XMX_CONF XMX_GAME XMX_STOCK_ICD XMX_ICD_DIRS XMX_CHECK_LIB XMX_CHECK_ICD force_vk_vendor \
-  INTC_ALT_DRIVER_EXTENSIONS_PATH XESS_HEAP 2>/dev/null
+  INTC_ALT_DRIVER_EXTENSIONS_PATH XESS_HEAP DRIRC_CONFIGDIR XMX_TEST_SYS_MESA 2>/dev/null
 
 checks=0; fails=0
 ok() { # <what> <command...>: the command must succeed
@@ -53,7 +53,8 @@ driver() { # <file> <text>: a shared object that loads and holds the text the sc
 }
 for v in 26.1.2 26.3.1 stock-26.3.1; do
   mkdir -p "$PKG/lib/mesa-$v"
-  driver "$PKG/lib/mesa-$v/libvulkan_intel.so" "Mesa ${v#stock-} /usr/share/drirc.d cmk2-c1" || { echo "install-sandbox: the C compiler failed"; exit 2; }
+  # "vkd3d|DXVK": what a driver with Mesa's driconf defaults compiled in holds (tools/session-check.sh, driver_facts)
+  driver "$PKG/lib/mesa-$v/libvulkan_intel.so" "Mesa ${v#stock-} vkd3d|DXVK cmk2-c1" || { echo "install-sandbox: the C compiler failed"; exit 2; }
 done
 driver "$PKG/lib/libvulkan_intel.so" "xess-xmx: using the Mesa"
 echo 26.3.1 > "$PKG/lib/active"
@@ -70,10 +71,14 @@ cat > "$S/bin/systemctl" <<EOF
 echo "systemctl \$*" >> "$CALLS"
 exit 0
 EOF
+# vulkaninfo: the system's own Intel driver (the session check asks it for the system's Mesa version) answers with
+# XMX_TEST_SYS_MESA when that is set
 cat > "$S/bin/vulkaninfo" <<EOF
 #!/bin/sh
 echo "vulkaninfo \$*" >> "$CALLS"
-printf 'deviceName = Intel(R) Graphics (PTL)\ndriverInfo = Mesa 26.3.1\n'
+v=26.3.1
+case "\$VK_DRIVER_FILES" in /usr/share/vulkan/icd.d/*) v=\${XMX_TEST_SYS_MESA:-26.3.1} ;; esac
+printf 'deviceName = Intel(R) Graphics (PTL)\ndriverInfo = Mesa %s\n' "\$v"
 EOF
 for c in curl pgrep; do printf '#!/bin/sh\necho "%s $*" >> "%s"\nexit 1\n' "$c" "$CALLS" > "$S/bin/$c"; done
 chmod +x "$S/bin"/*
@@ -195,6 +200,33 @@ ok "patched again: the environment file as in the first run" cmp "$O/env1" "$ENV
 : > "$CALLS"
 ok "session check: fine" run "$O/check" bash "$PKG/tools/session-check.sh"
 no "session check: fine, the session is left alone" grep -q "set-environment" "$CALLS"
+# where a driver takes Mesa's driconf defaults from: the package's carry their own (no note); one that reads the
+# system's /usr/share/drirc.d is reported when the system's Mesa is another version or unknown; one without any, always
+STATUS="$HOME/.cache/xess-xmx/driver-status"
+no "driconf: no note for a driver with its own defaults" grep -q "note: this driver" "$STATUS"
+mkdir "$S/drv-system" "$S/drv-none"
+driver "$S/drv-system/libvulkan_intel.so" "Mesa 26.3.1 /usr/share/drirc.d cmk2-c1"
+driver "$S/drv-none/libvulkan_intel.so" "Mesa 26.3.1 /usr/local/share/drirc.d cmk2-c1"
+check_lib() { # <driver> [variable=value ...]: the session check's dry run on that driver
+  local lib=$1; shift
+  rm -f "$HOME/.cache/xess-xmx/system-mesa"   # the system's Mesa version is asked again (XMX_TEST_SYS_MESA)
+  # (not in $S/icd: that is the system's ICD folder of the xmx-stock.sh checks below)
+  printf '{ "ICD": { "api_version": "1.4.348", "library_path": "%s" }, "file_format_version": "1.0.1" }\n' "$lib" > "$S/check-icd.json"
+  env "$@" XMX_CHECK_LIB="$lib" XMX_CHECK_ICD="$S/check-icd.json" bash "$PKG/tools/session-check.sh" --dry-run
+}
+ok "driconf: a driver on the system's files, another Mesa there" run "$O/drirc1" check_lib "$S/drv-system/libvulkan_intel.so" XMX_TEST_SYS_MESA=26.1.2
+ok "driconf: ... is reported with the system's version" has "$STATUS" "takes Mesa's per-game defaults from the system's /usr/share/drirc.d, which belongs to Mesa 26.1.2"
+ok "driconf: a driver on the system's files, the same Mesa there" run "$O/drirc1b" check_lib "$S/drv-system/libvulkan_intel.so" XMX_TEST_SYS_MESA=26.3.1
+no "driconf: ... is not reported" grep -q "note: this driver" "$STATUS"
+ok "driconf: a driver without defaults" run "$O/drirc2" check_lib "$S/drv-none/libvulkan_intel.so"
+ok "driconf: ... is reported" has "$STATUS" "this driver has no driconf defaults"
+ok "driconf: DRIRC_CONFIGDIR in the session" run "$O/drirc3" check_lib "$PKG/lib/mesa-26.3.1/libvulkan_intel.so" DRIRC_CONFIGDIR=/somewhere
+ok "driconf: ... is reported as ignored by a driver with its own defaults" has "$STATUS" "DRIRC_CONFIGDIR is set: this driver ignores it"
+ok "driconf: DRIRC_CONFIGDIR and a driver on the system's files" run "$O/drirc4" check_lib "$S/drv-system/libvulkan_intel.so" DRIRC_CONFIGDIR=/somewhere XMX_TEST_SYS_MESA=26.3.1
+ok "driconf: ... is reported as read by that driver" has "$STATUS" "DRIRC_CONFIGDIR is set: this driver and the system's Mesa drivers read that folder"
+rm -f "$HOME/.cache/xess-xmx/system-mesa"
+ok "driconf: the status of the session's driver again" run "$O/check1b" bash "$PKG/tools/session-check.sh" --dry-run
+no "driconf: ... without a note" grep -q "note: this driver\|DRIRC_CONFIGDIR is set" "$STATUS"
 cp "$PKG/lib/mesa-26.3.1/libvulkan_intel.so" "$S/good.so"
 echo "not a library" > "$PKG/lib/mesa-26.3.1/libvulkan_intel.so"
 no "session check, dry run: the broken driver fails" run "$O/check2" bash "$PKG/tools/session-check.sh" --dry-run

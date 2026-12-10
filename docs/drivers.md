@@ -18,6 +18,8 @@ For initial installation and `xmx-stock.sh` (running a single game on your Linux
 
 On both 26.3.1 drivers, Mesa's new shader compiler backend **Jay** (the default on Xe2 and Xe3) makes the games' own shaders much faster ([performance.md](performance.md)).
 
+Each driver has the per-engine and per-game defaults of its own Mesa version (`driconf`) built in and reads no `drirc` file, so it behaves the same on every distribution. Up to release 20261207 the drivers read the system's `/usr/share/drirc.d` instead, which on SteamOS holds Mesa 26.1.2's file: the 26.3.1 drivers then ran without what Mesa 26.2 and 26.3 added. What this changes for games, and how to set an option for one game, is in [launch-options.md](launch-options.md#mesas-per-game-defaults).
+
 ### Library Requirements
 
 The prebuilt drivers in the archive are compiled on Arch Linux and require **glibc 2.38** and **libwayland-client 1.24** or newer:
@@ -106,7 +108,7 @@ To prevent this, `install.sh` enables the systemd user unit `xess-xmx-check.serv
 
 ### Checking Driver Status
 
-`session-check.sh` writes its result (`ok` or `FAILED`, the driver path, the Mesa version string, and notes if the host's Mesa version differs or if `/usr/share/drirc.d` is not read) to `~/.cache/xess-xmx/driver-status`:
+`session-check.sh` writes its result (`ok` or `FAILED`, the driver path, the Mesa version string, and notes if the host's Mesa version differs, if the driver does not carry Mesa's `driconf` defaults itself, or if `DRIRC_CONFIGDIR` is set for the session) to `~/.cache/xess-xmx/driver-status`:
 
 ```bash
 cat ~/.cache/xess-xmx/driver-status
@@ -130,7 +132,7 @@ If a system update (such as a new SteamOS update) breaks the prebuilt drivers in
 1. Detects your host system's 64-bit Mesa version from `/run/host/usr/lib*/libvulkan_intel.so` or `/usr/lib*/libvulkan_intel.so`, or uses the version you pass as an argument (`26.1.2`, `26.3.1`).
 2. Downloads the official `mesa-<version>.tar.xz` release tarball from `archive.mesa3d.org` into `${XMX_MESA_DIR:-~/.cache/xess-xmx/mesa-src}/<version>` and verifies its SHA-256 checksum.
 3. Applies the matching patch series (`patches/mesa-26.3/` for 26.3, `patches/` otherwise) with `git am`. If the patches do not apply cleanly to that Mesa version, the script aborts without changing anything.
-4. Compiles `libvulkan_intel.so` with Meson and Ninja. The build is configured with `-Dprefix=/usr -Dsysconfdir=/etc` so `/usr/share/drirc.d` game profiles are read. It is also configured with `-Dintel-rt=enabled` for ray tracing and with `RUNPATH` `$ORIGIN/../deps`.
+4. Compiles `libvulkan_intel.so` with Meson and Ninja. The build is configured with `-Dxmlconfig=disabled`, so the driver carries the per-game defaults (`driconf`) of its own Mesa version instead of reading the system Mesa's `/usr/share/drirc.d`. It is also configured with `-Dintel-rt=enabled` for ray tracing and with `RUNPATH` `$ORIGIN/../deps`.
 5. Tests the newly built driver with `tools/session-check.sh --dry-run`.
 6. Installs it into `lib/mesa-<version>/libvulkan_intel.so` (keeping any previous file as `.prev`) and makes it the default patched driver via `tools/switch-driver.sh`.
 
