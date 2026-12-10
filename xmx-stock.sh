@@ -12,8 +12,12 @@
 #   VK_ADD_LAYER_PATH, VK_LOADER_LAYERS_ENABLE   the layer, in front of / added to the values already set
 #   XMX_LAYER_HELPER, XMX_IGC_DIR   the compile script and the compiler bundle; a value set before the wrapper is kept
 #   VKD3D_DISABLE_EXTENSIONS   VK_EXT_descriptor_buffer, VK_EXT_descriptor_heap and VK_KHR_present_wait2 added if
-#                     missing (the layer needs vkd3d-proton's classic descriptor heap, not its descriptor buffer or
-#                     the descriptor heap of vkd3d-proton 3.1+; present wait 2 crashed games with frame generation)
+#                     missing (the layer cannot bind kernels in vkd3d-proton's descriptor buffer mode; its descriptor
+#                     heap mode, which the layer serves as well, stays off unless asked for, as in the package's
+#                     session; present wait 2 crashed games with frame generation). With XESS_HEAP=1 (or on) in front
+#                     of the wrapper (docs/launch-options.md) VK_EXT_descriptor_heap is not added and is taken out of a
+#                     list that has it: the wrapper does this itself, so it also works on a Proton without the launch
+#                     hook (tools/proton-hook.py does the same where it is installed)
 #   force_vk_vendor, INTC_ALT_DRIVER_EXTENSIONS_PATH   install.sh's values, unless already set
 #   ANV_CM_KERNEL_DIR, ANV_CM_HELPER   left as they are: only the patched driver reads them, and the layer prefers
 #                     XMX_LAYER_HELPER
@@ -85,7 +89,24 @@ esac
 export XMX_LAYER_HELPER="${XMX_LAYER_HELPER:-$PKG/tools/cm-compile.sh}"
 export XMX_IGC_DIR="${XMX_IGC_DIR:-$PKG/igc}"
 ext="${VKD3D_DISABLE_EXTENSIONS:-}"
+# XESS_HEAP=1 / on, as the Proton hook reads it; 0 / off or unset: as without it; anything else: ignored, with a line
+heap=0
+case "${XESS_HEAP:-}" in
+  1|[Oo][Nn]) heap=1 ;;
+  ""|0|[Oo][Ff][Ff]) ;;
+  *) say "XESS_HEAP=$XESS_HEAP: unknown value (1, 0); ignored" ;;
+esac
+if [ "$heap" = 1 ]; then
+  # the list without VK_EXT_descriptor_heap (entries separated by , or ; as vkd3d-proton reads them)
+  IFS=',;' read -r -a have <<< "$ext"
+  ext=""
+  for e in "${have[@]}"; do
+    e="${e#"${e%%[![:space:]]*}"}"; e="${e%"${e##*[![:space:]]}"}"
+    [ -n "$e" ] && [ "$e" != VK_EXT_descriptor_heap ] && ext="${ext:+$ext,}$e"
+  done
+fi
 for e in VK_EXT_descriptor_buffer VK_EXT_descriptor_heap VK_KHR_present_wait2; do
+  [ "$heap" = 1 ] && [ "$e" = VK_EXT_descriptor_heap ] && continue
   case ",$ext," in *",$e,"*) ;; *) ext="${ext:+$ext,}$e" ;; esac
 done
 export VKD3D_DISABLE_EXTENSIONS="$ext"
@@ -94,5 +115,6 @@ export INTC_ALT_DRIVER_EXTENSIONS_PATH="${INTC_ALT_DRIVER_EXTENSIONS_PATH:-C:\\w
 
 note=" (no compiler bundle in $XMX_IGC_DIR: kernels cannot be compiled until tools/get-igc.sh has run)"
 for f in "$XMX_IGC_DIR"/neo/bin/ocloc*; do [ -x "$f" ] && { note=""; break; }; done
+[ "$heap" = 1 ] && note="$note; XESS_HEAP=1: vkd3d-proton in its descriptor heap mode"
 say "driver ${stock[0]}${XMX_STOCK_ICD:+ (XMX_STOCK_ICD)}, layer VK_LAYER_XESS_xmx from $LAYER$note"
 exec "$@"
