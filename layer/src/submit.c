@@ -69,15 +69,16 @@ xsub_any_driver(void)
  * of command buffers, a chain ended at a command buffer in simultaneous use (anv_queue_submit_cmd_buffers_locked,
  * anv_batch_chain.c; xe_queue_exec_locked, xe/anv_batch_chain.c) - and what the barrier becomes
  * (anv_pipe_flush_bits_for_access_flags, anv_pipe_invalidate_bits_for_access_flags, genX_cmd_buffer.c). Read in
- * 26.3.1 and in main at 3c83f865bfe; 26.3.0 differs from 26.3.1 in none of it. A release is named by its number: the
- * package's own builds of a release tarball carry a git hash of their own. A development version changes from day to
- * day and is taken only at the commit that was read. To add a version: read those functions in it. */
+ * 26.3.1 and in main at 3c83f865bfe; 26.3.0 and 26.3.2 differ from 26.3.1 in none of it. A release is named by its
+ * number: the package's own builds of a release tarball carry a git hash of their own. A development version changes
+ * from day to day and is taken only at the commit that was read. To add a version: read those functions in it. */
 static const struct {
    const char *text;
    bool exact;   /* the whole driverInfo string; else that text, then the end or a blank */
 } mesa_known[] = {
    { "Mesa 26.3.0", false },
    { "Mesa 26.3.1", false },
+   { "Mesa 26.3.2", false },
    { "Mesa 27.0.0-devel (git-3c83f865bf)", true },
 };
 

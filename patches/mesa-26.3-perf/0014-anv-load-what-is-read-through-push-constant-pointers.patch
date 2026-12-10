@@ -47,10 +47,10 @@ default.
  create mode 100644 src/intel/vulkan/anv_nir_opt_pointer_block_loads.c
 
 diff --git a/src/intel/vulkan/anv_drirc_gen.py b/src/intel/vulkan/anv_drirc_gen.py
-index 9213ec7e7d0..167fb30dcb8 100644
+index 410efc0e..60c58600 100644
 --- a/src/intel/vulkan/anv_drirc_gen.py
 +++ b/src/intel/vulkan/anv_drirc_gen.py
-@@ -205,6 +205,12 @@ def declare_options(android_version):
+@@ -209,6 +209,12 @@ def declare_options(android_version):
          B("anv_push_pointer_keep_threads", False,
            "Promote fewer push constant pointers to push buffers when the registers they take cost the shader EU threads (Xe3+)",
            c_name="push_pointer_keep_threads"),
@@ -64,7 +64,7 @@ index 9213ec7e7d0..167fb30dcb8 100644
            "Whether COMMON_SLICE_CHICKEN3 bit13 should be programmed to enable BTP+BTI RCC keying",
            c_name="state_cache_perf_fix"),
 diff --git a/src/intel/vulkan/anv_nir.h b/src/intel/vulkan/anv_nir.h
-index 539888c9704..0de5447bd5b 100644
+index 2c0b7ca9..638ac5f6 100644
 --- a/src/intel/vulkan/anv_nir.h
 +++ b/src/intel/vulkan/anv_nir.h
 @@ -131,12 +131,21 @@ struct anv_nir_push_layout_info {
@@ -90,7 +90,7 @@ index 539888c9704..0de5447bd5b 100644
                                   const struct anv_physical_device *pdevice,
                                   enum brw_robustness_flags robust_flags,
 diff --git a/src/intel/vulkan/anv_nir_compute_push_layout.c b/src/intel/vulkan/anv_nir_compute_push_layout.c
-index 3b629037826..cc122ffebdc 100644
+index a539096d..2d0884a0 100644
 --- a/src/intel/vulkan/anv_nir_compute_push_layout.c
 +++ b/src/intel/vulkan/anv_nir_compute_push_layout.c
 @@ -802,6 +802,19 @@ anv_nir_compute_push_layout(nir_shader *nir,
@@ -115,7 +115,7 @@ index 3b629037826..cc122ffebdc 100644
        data = gather_push_data(nir, robust_flags, devinfo, push_info, prog_key,
 diff --git a/src/intel/vulkan/anv_nir_opt_pointer_block_loads.c b/src/intel/vulkan/anv_nir_opt_pointer_block_loads.c
 new file mode 100644
-index 00000000000..d86e71a3997
+index 00000000..d86e71a3
 --- /dev/null
 +++ b/src/intel/vulkan/anv_nir_opt_pointer_block_loads.c
 @@ -0,0 +1,269 @@
@@ -389,7 +389,7 @@ index 00000000000..d86e71a3997
 +   return progress;
 +}
 diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
-index 05d2a13a240..920465f5a62 100644
+index e489c42f..b8f1a46d 100644
 --- a/src/intel/vulkan/anv_shader_compile.c
 +++ b/src/intel/vulkan/anv_shader_compile.c
 @@ -349,6 +349,13 @@ anv_shader_init_uuid(struct anv_physical_device *device)
@@ -406,7 +406,7 @@ index 05d2a13a240..920465f5a62 100644
     const uint8_t code_motion = device->drirc.perf.code_motion;
     _mesa_blake3_update(&ctx, &code_motion, sizeof(code_motion));
  
-@@ -1497,23 +1504,39 @@ static void
+@@ -1500,23 +1507,39 @@ static void
  anv_shader_lower_push_layout(struct anv_device *device,
                               struct anv_shader_data *shader_data,
                               nir_shader *nir,
@@ -452,7 +452,7 @@ index 05d2a13a240..920465f5a62 100644
            intel_use_jay(&pdevice->info, nir);
  }
  
-@@ -1677,9 +1700,15 @@ anv_shader_lower_nir(struct anv_device *device,
+@@ -1689,9 +1712,15 @@ anv_shader_lower_nir(struct anv_device *device,
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
              nir_address_format_32bit_offset);
  
@@ -470,7 +470,7 @@ index 05d2a13a240..920465f5a62 100644
        /* Cleanup for the analysis, we don't want any ALU */
        cleanup_nir(nir);
        NIR_PASS(_, nir, anv_nir_realign_cbv,
-@@ -1840,7 +1869,8 @@ anv_shader_lower_nir(struct anv_device *device,
+@@ -1852,7 +1881,8 @@ anv_shader_lower_nir(struct anv_device *device,
        shader_data->push_retry_bind_map = shader_data->bind_map;
     }
  
@@ -480,7 +480,7 @@ index 05d2a13a240..920465f5a62 100644
  }
  
  /* The last part of anv_shader_lower_nir(): everything that depends on what
-@@ -1848,12 +1878,15 @@ anv_shader_lower_nir(struct anv_device *device,
+@@ -1860,12 +1890,15 @@ anv_shader_lower_nir(struct anv_device *device,
   *
   * max_pointer_push_length bounds, in units of 32B, what the ranges promoted
   * from push constant pointers may take (UINT32_MAX for no limit).
@@ -497,7 +497,7 @@ index 05d2a13a240..920465f5a62 100644
  {
     const struct anv_physical_device *pdevice = device->physical;
     struct anv_descriptor_set_layout * const *set_layouts =
-@@ -1879,6 +1912,9 @@ anv_shader_lower_push_layout(struct anv_device *device,
+@@ -1891,6 +1924,9 @@ anv_shader_lower_push_layout(struct anv_device *device,
                                             shader_data->bind_map.surface_to_descriptor[0].set == ANV_DESCRIPTOR_SET_COLOR_ATTACHMENTS &&
                                             shader_data->fs_color_map == NULL,
                    .max_pointer_push_length = max_pointer_push_length,
@@ -507,7 +507,7 @@ index 05d2a13a240..920465f5a62 100644
                 },
                 &shader_data->key.base,
                 &shader_data->prog_data.base,
-@@ -2582,16 +2618,26 @@ anv_shader_attempt_cost(const struct anv_shader_data *shader_data)
+@@ -2595,16 +2631,26 @@ anv_shader_attempt_cost(const struct anv_shader_data *shader_data)
  }
  
  /* Promoting constants to push buffers (see anv_nir_compute_push_layout())
@@ -543,7 +543,7 @@ index 05d2a13a240..920465f5a62 100644
   */
  static bool
  anv_shader_keep_threads(struct anv_device *device,
-@@ -2609,13 +2655,17 @@ anv_shader_keep_threads(struct anv_device *device,
+@@ -2622,13 +2668,17 @@ anv_shader_keep_threads(struct anv_device *device,
     anv_shader_attempt_save(best, shader_data);
     unsigned best_cost = anv_shader_attempt_cost(shader_data);
  
@@ -563,7 +563,7 @@ index 05d2a13a240..920465f5a62 100644
           break;
  
        /* VRT sizes are multiples of 32 registers up to 192, then 256. */
-@@ -2624,29 +2674,41 @@ anv_shader_keep_threads(struct anv_device *device,
+@@ -2637,29 +2687,41 @@ anv_shader_keep_threads(struct anv_device *device,
        if (stats->max_live_registers <= smaller_vrt_size)
           break;
  
@@ -613,7 +613,7 @@ index 05d2a13a240..920465f5a62 100644
        anv_nir_apply_shader_workarounds(nir);
  
        if (!anv_shader_compile_stage(device, mem_ctx, shader_data,
-@@ -2660,10 +2722,6 @@ anv_shader_keep_threads(struct anv_device *device,
+@@ -2673,10 +2735,6 @@ anv_shader_keep_threads(struct anv_device *device,
           anv_shader_attempt_save(best, shader_data);
           best_cost = cost;
        }
@@ -625,7 +625,7 @@ index 05d2a13a240..920465f5a62 100644
  
     anv_shader_attempt_restore(shader_data, best);
 diff --git a/src/intel/vulkan/meson.build b/src/intel/vulkan/meson.build
-index 21725fda1c1..8981c8772b9 100644
+index 21725fda..8981c877 100644
 --- a/src/intel/vulkan/meson.build
 +++ b/src/intel/vulkan/meson.build
 @@ -224,6 +224,7 @@ libanv_files = files(

@@ -1,6 +1,6 @@
-# The Performance Series for Mesa 26.3.1
+# The Performance Series for Mesa 26.3.2
 
-The 25 patches in this folder change how Mesa's Intel Vulkan driver (ANV) and its shader compiler Jay compile the shaders of D3D12 games that run on vkd3d-proton. They are this project's own work and not part of Mesa. CI applies them on top of the unpatched recipe (the `mesa-26.3.1` release tarball and `patches/mesa-26.3/0006` to `0010`) and builds `lib/mesa-perf-26.3.1/libvulkan_intel.so` (job `mesa`, entry `perf-26.3.1`). The build has none of the XMX patches: `VK_LAYER_XESS_xmx` runs XeSS's kernels next to it, as next to the unpatched build.
+The 25 patches in this folder change how Mesa's Intel Vulkan driver (ANV) and its shader compiler Jay compile the shaders of D3D12 games that run on vkd3d-proton. They are this project's own work and not part of Mesa. CI applies them on top of the unpatched recipe (the `mesa-26.3.2` release tarball and `patches/mesa-26.3/0006` to `0010`) and builds `lib/mesa-perf-26.3.2/libvulkan_intel.so` (job `mesa`, entry `perf-26.3.2`). The build has none of the XMX patches: `VK_LAYER_XESS_xmx` runs XeSS's kernels next to it, as next to the unpatched build.
 
 `install.sh` makes this build the session's driver on Xe3 (`perf` mode, [docs/drivers.md](../../docs/drivers.md)). This page is for whoever maintains the series: what is on, the switch of each part, each patch and where it comes from, and how it was checked.
 
@@ -13,13 +13,13 @@ The driver carries its defaults inside the library. The package builds it, as al
 | Code generation | as `INTEL_SHADER_TUNE=all:idx:vrtretry:pack` and `INTEL_JAY_NO_SIMD32_MRT=1` (driconf option `anv_shader_tune_defaults=true`) | the application's engine name is `vkd3d`; Jay compiles the shaders (Xe2, Xe3; not with `INTEL_DEBUG=no-jay` or `anv_disable_jay`); vertex, tessellation, geometry, fragment and compute shaders |
 | Constants | `anv_promote_cbv_to_push_buffers`, `anv_push_pointer_keep_threads`, `anv_push_pointer_optimal_ranges`, `anv_push_pointer_block_loads`, `anv_push_pointer_hoist_loads` = `true` | the same, and the device's VM has a scratch page (`anv_enable_scratch_page`, Mesa's own default), because this part reads memory ahead of the shader |
 
-For every other application (DXVK, native Vulkan, a game's launcher) and on every other GPU generation the build compiles as Mesa 26.3.1 does.
+For every other application (DXVK, native Vulkan, a game's launcher) and on every other GPU generation the build compiles as Mesa 26.3.2 does.
 
 * **`idx`** is `andnot`, `shradd` and `oradd` together: three rewrites of index arithmetic, each exact for every input (0002 to 0004).
 * **`pack`** recognises a quantise-and-pack sequence through signed value ranges and turns it into an xor (0006).
 * **`vrtretry`** compiles a shader that is left with one SIMD variant above 96 registers once more for the next smaller register file. The second compile never spills (it fails instead), and its result is kept only if the compiler's estimate of threads per cycle is higher (0005).
 * **`INTEL_JAY_NO_SIMD32_MRT=1`** makes no 32-wide variant for a fragment shader with more than one colour output (0007).
-* **The constants part** turns on Mesa 26.3's promotion of root constant buffers to push buffers, which Mesa 26.3.1's own defaults turn on for vkd3d-proton as well (so the package's unpatched driver promotes them too), and refines it: fewer constants are promoted where their registers would cost the shader EU threads or a SIMD variant (0012, 0016, 0018), the pushed ranges are the ones that remove the most loads (0017), and what is not promoted is loaded by 64-byte blocks, once, ahead of the branches and loops that read it (0014).
+* **The constants part** turns on Mesa 26.3's promotion of root constant buffers to push buffers, which Mesa 26.3.2's own defaults turn on for vkd3d-proton as well (so the package's unpatched driver promotes them too), and refines it: fewer constants are promoted where their registers would cost the shader EU threads or a SIMD variant (0012, 0016, 0018), the pushed ranges are the ones that remove the most loads (0017), and what is not promoted is loaded by 64-byte blocks, once, ahead of the branches and loops that read it (0014). Mesa 26.3.2 promotes pointers in the push constants to push buffers only with its new driconf option `anv_enable_push_pointer_promotion` (upstream `0d46ecae`), which its own defaults turn on for the engines `vkd3d` and `DXVK`, so for vkd3d-proton nothing changes against 26.3.1. The series follows it: 0017 counts loads through such pointers for its ranges only where the option is on, as Mesa's own choice of ranges does, and the built-in configuration of 0023 turns it on for `vkd3d` with the five options of the Constants row.
 
 ## Switches
 
@@ -27,8 +27,8 @@ Every switch is an environment variable of the game (`<name>=<value> %command%`)
 
 | To turn off | Set |
 |---|---|
-| The whole series, same driver | `anv_shader_tune_defaults=false anv_promote_cbv_to_push_buffers=false` (the build then compiles as the unpatched one does with `anv_promote_cbv_to_push_buffers=false`; by itself the unpatched build promotes the constants, as Mesa 26.3.1 does for vkd3d-proton; checked over the offline suite, see below) |
-| The whole series, by driver | `MESA=stock-26.3.1 %command%`, or `XMX_DRIVER=stock ./install.sh` for the session |
+| The whole series, same driver | `anv_shader_tune_defaults=false anv_promote_cbv_to_push_buffers=false` (the build then compiles as the unpatched one does with `anv_promote_cbv_to_push_buffers=false`; by itself the unpatched build promotes the constants, as Mesa 26.3.2 does for vkd3d-proton; checked over the offline suite on 26.3.1, see below) |
+| The whole series, by driver | `MESA=stock-26.3.2 %command%`, or `XMX_DRIVER=stock ./install.sh` for the session |
 | The code generation part | `anv_shader_tune_defaults=false` |
 | One code generation option | `INTEL_SHADER_TUNE=all:<the options to keep>`: the variable replaces the default list. `all:idx:vrtretry` is without `pack`, `all:idx:pack` without `vrtretry`, `all:vrtretry:pack` without `idx`; `INTEL_SHADER_TUNE=off` is none of them |
 | The rule for several colour outputs | `INTEL_JAY_NO_SIMD32_MRT=0` |
@@ -96,6 +96,8 @@ By default all three are done only where the device's VM has a scratch page, whe
 
 **On a device** (measured 2026-12-08, Wuthering Waves, XeSS SR + FG 4x, Arc B390; the test series with the set in its environment, against the test series without it, which did not promote the constants either): the whole set together with the layer's three modes took 3.2% (at night) to 5.1% (by day) less GPU time per present. The constants part alone: 2.2% less GPU time in the game's graphics pipelines, 5 to 7.6% less per call in the game's largest compute shader, no more frames a second at a spot where the display limited. `pack`: 6.1% less per call in the largest pass of XeSS frame generation that Mesa compiles. The rule for several colour outputs: 6.4% less in the pipelines of that class. `idx` and `vrtretry` were on in every run of the whole set and were not measured by themselves. Against the unpatched driver as it is now, which promotes the constants by itself, only the refinements of the constants part are the series' own; they were not measured by themselves.
 
+**On Mesa 26.3.2** (2026-12-11, Arc B390, two runs each with 26.3.1's in brackets; the checks above were made on 26.3.1): the build with the series rebased gave 148.9 and 150.2 fps in Cyberpunk 2077's benchmark (147.1 and 149.5), 110 and 112 fps in Forza Horizon 6's (110 and 111), 37 and 37 fps in the Black Myth: Wukong benchmark tool (37 and 37), 42.6 and 41.9 real fps in Resident Evil 4 (42.5 and 42.5), 27.2 and 27.5 in Resident Evil Requiem (27.2), and 127.8 fps in Wuthering Waves at night on the second launch (129.5); the layer's self-test passed on it (164 kernels replaced).
+
 **Not measured:** any other game; Xe2 hardware (offline, the same defaults compile for Battlemage and Lunar Lake, where 9 more executables of the suite spill than without the series: `keep_threads` and the SIMD variant rule exist for Xe3 only); task, mesh and ray tracing shaders (the block loads leave them alone; the suite has none); the series on top of the XMX patches (it does not apply there: patch 0012 and the XMX patch 0001 change the same place of `anv_shader_compile.c`).
 
 ## The Layer
@@ -107,10 +109,10 @@ A change to this series that touches `struct anv_push_range`, the bind map or `b
 ## Applying and Rebuilding
 
 ```bash
-tar -xf mesa-26.3.1.tar.xz && cd mesa-26.3.1 && git init -q && git add -A && git commit -qm "mesa 26.3.1"
+tar -xf mesa-26.3.2.tar.xz && cd mesa-26.3.2 && git init -q && git add -A && git commit -qm "mesa 26.3.2"
 git am ../patches/mesa-26.3/0006-anv-cmat-vars-before-jay.patch ../patches/mesa-26.3/0007-jay-avoid-lowering-helper-predication.patch \
   ../patches/mesa-26.3/0008-brw-systolic-vectorize-leftover-matrices.patch ../patches/mesa-26.3/0009-anv-re-engine-games-keep-jay.patch \
   ../patches/mesa-26.3/0010-jay-sendc-for-the-closing-null-rt-write.patch ../patches/mesa-26.3-perf/0*.patch
 ```
 
-Then configure and build as for the other drivers ([docs/dev/building.md](../../docs/dev/building.md)). The patches are `git format-patch` files and apply in order; 0001 to 0020 keep the content of the test series' patches, so a fix there should be a new patch at the end or a change of the one patch it belongs to, not a reordering.
+Then configure and build as for the other drivers ([docs/dev/building.md](../../docs/dev/building.md)). The patches are `git format-patch` files and apply in order; 0001 to 0020 keep the content of the test series' patches (0017 follows 26.3.2's `anv_enable_push_pointer_promotion`, see above), so a fix there should be a new patch at the end or a change of the one patch it belongs to, not a reordering.

@@ -40,10 +40,10 @@ Nothing changes without the option.
  5 files changed, 403 insertions(+), 103 deletions(-)
 
 diff --git a/src/intel/vulkan/anv_drirc_gen.py b/src/intel/vulkan/anv_drirc_gen.py
-index b168f8644c2..9213ec7e7d0 100644
+index bcbbf621..410efc0e 100644
 --- a/src/intel/vulkan/anv_drirc_gen.py
 +++ b/src/intel/vulkan/anv_drirc_gen.py
-@@ -202,6 +202,9 @@ def declare_options(android_version):
+@@ -206,6 +206,9 @@ def declare_options(android_version):
          B("anv_push_pointer_exact_alignment", False,
            "Give the loads through realigned push constant pointers (root CBVs) their real offset inside the 256B alignment instead of 256B/0 for every load",
            c_name="push_pointer_exact_alignment"),
@@ -54,7 +54,7 @@ index b168f8644c2..9213ec7e7d0 100644
            "Whether COMMON_SLICE_CHICKEN3 bit13 should be programmed to enable BTP+BTI RCC keying",
            c_name="state_cache_perf_fix"),
 diff --git a/src/intel/vulkan/anv_nir.h b/src/intel/vulkan/anv_nir.h
-index db318a98370..539888c9704 100644
+index 1a5b2b55..2c0b7ca9 100644
 --- a/src/intel/vulkan/anv_nir.h
 +++ b/src/intel/vulkan/anv_nir.h
 @@ -125,6 +125,12 @@ struct anv_nir_push_layout_info {
@@ -71,7 +71,7 @@ index db318a98370..539888c9704 100644
  
  bool anv_nir_shrink_push_constant_ranges(nir_shader *nir);
 diff --git a/src/intel/vulkan/anv_nir_compute_push_layout.c b/src/intel/vulkan/anv_nir_compute_push_layout.c
-index 82db32fd2dc..3b629037826 100644
+index 47c40927..a539096d 100644
 --- a/src/intel/vulkan/anv_nir_compute_push_layout.c
 +++ b/src/intel/vulkan/anv_nir_compute_push_layout.c
 @@ -718,6 +718,13 @@ anv_nir_compute_push_layout(nir_shader *nir,
@@ -109,7 +109,7 @@ index 82db32fd2dc..3b629037826 100644
           assert(candidate_range->index < MAX_SETS);
           map->pushed_sets |= BITFIELD_BIT(candidate_range->index);
 diff --git a/src/intel/vulkan/anv_shader.h b/src/intel/vulkan/anv_shader.h
-index 7c8b4517c02..d8e00f63047 100644
+index 7c8b4517..d8e00f63 100644
 --- a/src/intel/vulkan/anv_shader.h
 +++ b/src/intel/vulkan/anv_shader.h
 @@ -122,6 +122,15 @@ struct anv_shader_data {
@@ -129,7 +129,7 @@ index 7c8b4517c02..d8e00f63047 100644
  
  VkResult anv_shader_create(struct anv_device *device,
 diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
-index 24ad6023039..05d2a13a240 100644
+index e2c1e456..e489c42f 100644
 --- a/src/intel/vulkan/anv_shader_compile.c
 +++ b/src/intel/vulkan/anv_shader_compile.c
 @@ -346,6 +346,9 @@ anv_shader_init_uuid(struct anv_physical_device *device)
@@ -142,7 +142,7 @@ index 24ad6023039..05d2a13a240 100644
     const uint8_t code_motion = device->drirc.perf.code_motion;
     _mesa_blake3_update(&ctx, &code_motion, sizeof(code_motion));
  
-@@ -1490,6 +1493,30 @@ cleanup_nir(nir_shader *nir)
+@@ -1493,6 +1496,30 @@ cleanup_nir(nir_shader *nir)
     } while (progress);
  }
  
@@ -173,7 +173,7 @@ index 24ad6023039..05d2a13a240 100644
  static void
  anv_shader_lower_nir(struct anv_device *device,
                       void *mem_ctx,
-@@ -1804,6 +1831,35 @@ anv_shader_lower_nir(struct anv_device *device,
+@@ -1816,6 +1843,35 @@ anv_shader_lower_nir(struct anv_device *device,
  
     NIR_PASS(_, nir, anv_nir_shrink_push_constant_ranges);
  
@@ -209,7 +209,7 @@ index 24ad6023039..05d2a13a240 100644
     NIR_PASS(_, nir, anv_nir_compute_push_layout,
                 pdevice, shader_data->key.base.robust_flags,
                 &(struct anv_nir_push_layout_info) {
-@@ -1822,6 +1878,7 @@ anv_shader_lower_nir(struct anv_device *device,
+@@ -1834,6 +1890,7 @@ anv_shader_lower_nir(struct anv_device *device,
                                             shader_data->bind_map.surface_count > 0 &&
                                             shader_data->bind_map.surface_to_descriptor[0].set == ANV_DESCRIPTOR_SET_COLOR_ATTACHMENTS &&
                                             shader_data->fs_color_map == NULL,
@@ -217,7 +217,7 @@ index 24ad6023039..05d2a13a240 100644
                 },
                 &shader_data->key.base,
                 &shader_data->prog_data.base,
-@@ -2321,6 +2378,300 @@ anv_shader_compile_jay(const struct intel_device_info *devinfo, void *mem_ctx,
+@@ -2334,6 +2391,300 @@ anv_shader_compile_jay(const struct intel_device_info *devinfo, void *mem_ctx,
     return main_bin;
  }
  
@@ -518,7 +518,7 @@ index 24ad6023039..05d2a13a240 100644
  static VkResult
  anv_shader_compile(struct vk_device *vk_device,
                     uint32_t shader_count,
-@@ -2535,114 +2886,25 @@ anv_shader_compile(struct vk_device *vk_device,
+@@ -2548,114 +2899,25 @@ anv_shader_compile(struct vk_device *vk_device,
        struct anv_shader_data *shader_data = &shaders_data[s];
        struct anv_shader_data *prev_shader_data =
           s > 0 ? &shaders_data[s - 1] : NULL;

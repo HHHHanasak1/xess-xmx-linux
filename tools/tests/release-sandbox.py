@@ -26,9 +26,9 @@ BINARIES = {
 }
 # the other files whose content the script looks at
 OWN = {"ffxfg/dxgi.dll": b"MZ dxgi_xefg.log", "vkwrap/vulkan-1.dll": b"MZ xess-xmx vkwrap",
-       "lib/libvulkan_intel.so": b"\x7fELF xess-xmx: using the Mesa", "lib/mesa-26.3.1/libvulkan_intel.so": b"\x7fELF",
-       "lib/mesa-perf-26.3.1/libvulkan_intel.so": b"\x7fELF xess-xmx-perf",
-       "lib/mesa-stock-26.3.1/libvulkan_intel.so": b"\x7fELF", "lib/active": b"26.3.1\n"}
+       "lib/libvulkan_intel.so": b"\x7fELF xess-xmx: using the Mesa", "lib/mesa-26.3.2/libvulkan_intel.so": b"\x7fELF",
+       "lib/mesa-perf-26.3.2/libvulkan_intel.so": b"\x7fELF xess-xmx-perf",
+       "lib/mesa-stock-26.3.2/libvulkan_intel.so": b"\x7fELF", "lib/active": b"26.3.2\n"}
 checks = fails = 0
 
 
@@ -134,7 +134,7 @@ def main():
     builds(sb, False)
     foreign = dict(OWN)
     foreign.update({rel: base for rel, (base, mark) in BINARIES.items() if rel != "igdext64.dll"})
-    for rel in ("lib/mesa-26.3.1/libvulkan_intel.so", "lib/mesa-stock-26.3.1/libvulkan_intel.so",
+    for rel in ("lib/mesa-26.3.2/libvulkan_intel.so", "lib/mesa-stock-26.3.2/libvulkan_intel.so",
                 "lib/active"):
         del foreign[rel]   # in a driver only the mark of the performance series is looked for (part 6)
     for rel, data in foreign.items():
@@ -146,10 +146,10 @@ def main():
     check(rc == 0 and z, "the tree no longer makes an archive after part 5 (%s)" % out)
 
     # 6. the drivers that go with the layer
-    perf_so, stock_so = "lib/mesa-perf-26.3.1/libvulkan_intel.so", "lib/mesa-stock-26.3.1/libvulkan_intel.so"
-    for rel, data, what in ((perf_so, b"\x7fELF", "a driver without the mark in lib/mesa-perf-26.3.1/"),
+    perf_so, stock_so = "lib/mesa-perf-26.3.2/libvulkan_intel.so", "lib/mesa-stock-26.3.2/libvulkan_intel.so"
+    for rel, data, what in ((perf_so, b"\x7fELF", "a driver without the mark in lib/mesa-perf-26.3.2/"),
                             (stock_so, b"\x7fELF xess-xmx-perf", "the mark in the unpatched driver"),
-                            ("lib/mesa-26.3.1/libvulkan_intel.so", b"\x7fELF xess-xmx-perf",
+                            ("lib/mesa-26.3.2/libvulkan_intel.so", b"\x7fELF xess-xmx-perf",
                              "the mark in a patched driver")):
         put(sb, rel, data)
         rc, out, z = release(sb, "20270101")
@@ -160,7 +160,7 @@ def main():
     check(rc != 0 and not z and stock_so in out,
           "the driver with the series without the unpatched one: %s" % ("archive written" if z else out))
     put(sb, stock_so, OWN[stock_so])
-    put(sb, "lib/active", b"perf-26.3.1\n")
+    put(sb, "lib/active", b"perf-26.3.2\n")
     rc, out, z = release(sb, "20270101")
     check(rc != 0 and not z and "lib/active" in out,
           "lib/active on the driver with the series: %s" % ("archive written" if z else out))

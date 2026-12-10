@@ -19,8 +19,10 @@ unpatched Mesa compiles.
 
 The driconf options: a built-in configuration
 (driConfigFileParseParams::builtinConfig) sets the five for the engine,
-so they are defaults in driconf's own sense: a configuration file
-overrides them, and so does the environment variable of an option
+and with them anv_enable_push_pointer_promotion (Mesa 26.3.2 promotes
+pointers only with it, 26.3.1 always did), so they are defaults in
+driconf's own sense: a configuration file overrides them, and so does
+the environment variable of an option
 (anv_promote_cbv_to_push_buffers=false turns the constants handling off as
 a whole). The driver cannot rely on 00-anv-defaults.conf for this: it reads
 the files of the system's Mesa, and SteamOS 3.11 has those of 26.1.2. The
@@ -46,7 +48,7 @@ Limits of the defaults, each because nothing else was compiled or run:
 - only where Jay compiles the shaders (Xe2 / Xe3, not with
   INTEL_DEBUG=no-jay or anv_disable_jay): otherwise the built-in
   configuration is not used at all;
-- the five options that add reads through pointers a shader may not have
+- the six options that add reads through pointers a shader may not have
   dereferenced only for a device whose VM has a scratch page
   (anv_enable_scratch_page=false on xe leaves anv_shader_tune_defaults
   alone and the constants handling as the configuration files have it).
@@ -60,20 +62,20 @@ effective INTEL_JAY_NO_SIMD32_MRT; the driconf options as before.
 
 Downstream only (xess-xmx performance series), not for upstream.
 ---
- src/intel/compiler/brw/brw_nir.c       |  16 ++--
+ src/intel/compiler/brw/brw_nir.c       |  16 +--
  src/intel/compiler/jay/jay_from_nir.c  |   7 +-
  src/intel/compiler/jay/jay_nir.c       |   6 +-
  src/intel/dev/intel_debug.c            |  58 ++++++++++-
  src/intel/dev/intel_debug.h            |  42 +++++++-
  src/intel/dev/intel_device_info.py     |   4 +
- src/intel/vulkan/00-anv-defaults.conf  |   9 +-
+ src/intel/vulkan/00-anv-defaults.conf  |  10 +-
  src/intel/vulkan/anv_drirc_gen.py      |   3 +
- src/intel/vulkan/anv_physical_device.c | 128 +++++++++++++++++++++----
+ src/intel/vulkan/anv_physical_device.c | 129 +++++++++++++++++++++----
  src/intel/vulkan/anv_shader_compile.c  |  20 +++-
- 10 files changed, 255 insertions(+), 38 deletions(-)
+ 10 files changed, 257 insertions(+), 38 deletions(-)
 
 diff --git a/src/intel/compiler/brw/brw_nir.c b/src/intel/compiler/brw/brw_nir.c
-index f29f85f9aef..1b31a6b86c3 100644
+index 9c4ecdd1..5b385613 100644
 --- a/src/intel/compiler/brw/brw_nir.c
 +++ b/src/intel/compiler/brw/brw_nir.c
 @@ -2240,13 +2240,17 @@ brw_nir_lower_phis_to_scalar_cb(const nir_instr *instr, const void *_)
@@ -117,10 +119,10 @@ index f29f85f9aef..1b31a6b86c3 100644
     /* Geometry stages run at a fixed SIMD width, and raytracing shaders
      * currently run at that same narrower width (see brw_compile_bs.cpp).
 diff --git a/src/intel/compiler/jay/jay_from_nir.c b/src/intel/compiler/jay/jay_from_nir.c
-index 6ee7e073fe9..3286583b6a5 100644
+index 610cb306..90f4a637 100644
 --- a/src/intel/compiler/jay/jay_from_nir.c
 +++ b/src/intel/compiler/jay/jay_from_nir.c
-@@ -5265,7 +5265,8 @@ jay_compile(const struct intel_device_info *devinfo,
+@@ -5358,7 +5358,8 @@ jay_compile(const struct intel_device_info *devinfo,
      *
      *  - INTEL_SHADER_TUNE=<hash|all>:vrtretry turns it on for a shader;
      *    vrtalways and vrtnogeom there imply it and select the variants of
@@ -130,7 +132,7 @@ index 6ee7e073fe9..3286583b6a5 100644
      *  - JAY_DEBUG=vrtalways or vrtnogeom do the same for every shader.
      *  - JAY_DEBUG=novrtretry turns it off whatever else is set.
      *
-@@ -5276,7 +5277,9 @@ jay_compile(const struct intel_device_info *devinfo,
+@@ -5369,7 +5370,9 @@ jay_compile(const struct intel_device_info *devinfo,
     const unsigned jay_dbg = debug_get_option_jay_debug();
     const struct intel_shader_tune *tune =
        intel_shader_tune_lookup(prog_data->base.source_hash);
@@ -142,10 +144,10 @@ index 6ee7e073fe9..3286583b6a5 100644
                             (jay_dbg & JAY_DBG_VRTALWAYS);
     const bool vrt_nogeom = (tune_flags & INTEL_SHADER_TUNE_VRT_NOGEOM) ||
 diff --git a/src/intel/compiler/jay/jay_nir.c b/src/intel/compiler/jay/jay_nir.c
-index cd148604966..2f10635351a 100644
+index b7143cd4..ff2b21c6 100644
 --- a/src/intel/compiler/jay/jay_nir.c
 +++ b/src/intel/compiler/jay/jay_nir.c
-@@ -1105,8 +1105,10 @@ jay_select_simd(const struct intel_device_info *devinfo, nir_shader *nir)
+@@ -1116,8 +1116,10 @@ jay_select_simd(const struct intel_device_info *devinfo, nir_shader *nir)
        undesirable_modes |= 32;
     }
  
@@ -159,7 +161,7 @@ index cd148604966..2f10635351a 100644
         util_bitcount64(nir->info.outputs_written &
                         BITFIELD64_RANGE(FRAG_RESULT_DATA0, 8)) > 1) {
 diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
-index 570d184b69c..21d1793a210 100644
+index 570d184b..21d1793a 100644
 --- a/src/intel/dev/intel_debug.c
 +++ b/src/intel/dev/intel_debug.c
 @@ -194,13 +194,14 @@ uint32_t intel_debug_bkp_after_dispatch_count = 0;
@@ -262,7 +264,7 @@ index 570d184b69c..21d1793a210 100644
  
  static const struct debug_named_value use_jay_options[] = {
 diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
-index 98053a1b914..521fc539914 100644
+index 98053a1b..521fc539 100644
 --- a/src/intel/dev/intel_debug.h
 +++ b/src/intel/dev/intel_debug.h
 @@ -150,8 +150,10 @@ extern uint64_t intel_shader_dump_filter;
@@ -322,7 +324,7 @@ index 98053a1b914..521fc539914 100644
  
  /* VS, TCS, TES and GS stages are dispatched in one size */
 diff --git a/src/intel/dev/intel_device_info.py b/src/intel/dev/intel_device_info.py
-index ffcc4677d3c..df243bdccb0 100644
+index ffcc4677..df243bdc 100644
 --- a/src/intel/dev/intel_device_info.py
 +++ b/src/intel/dev/intel_device_info.py
 @@ -461,6 +461,10 @@ Struct("intel_device_info",
@@ -337,10 +339,10 @@ index ffcc4677d3c..df243bdccb0 100644
          Member("intel_device_info_pat_desc", "pat"),
  
 diff --git a/src/intel/vulkan/00-anv-defaults.conf b/src/intel/vulkan/00-anv-defaults.conf
-index 192299d0cce..776fd65e499 100644
+index ad85f011..2e6bbe12 100644
 --- a/src/intel/vulkan/00-anv-defaults.conf
 +++ b/src/intel/vulkan/00-anv-defaults.conf
-@@ -91,12 +91,19 @@
+@@ -92,12 +92,20 @@
          </engine>
          <!-- What goes with anv_promote_cbv_to_push_buffers for the root CBVs
               of vkd3d-proton. DXVK has no such pointers and the way its UBO
@@ -348,8 +350,9 @@ index 192299d0cce..776fd65e499 100644
 +             ranges are chosen stays as it was.
 +             anv_shader_tune_defaults: the compiler options that were
 +             measured together with them.
-+             The driver has the same six options, with
-+             anv_promote_cbv_to_push_buffers, as a built-in configuration
++             The driver has the same seven options, with
++             anv_promote_cbv_to_push_buffers and
++             anv_enable_push_pointer_promotion, as a built-in configuration
 +             (anv_physical_device.c), because a build with xmlconfig reads the
 +             files of the system's Mesa, not this one. -->
          <engine engine_name_match="vkd3d">
@@ -362,10 +365,10 @@ index 192299d0cce..776fd65e499 100644
          <!-- Needed to avoid XeSS code paths. -->
          <application name="Marvel's Spider-Man Remastered" executable="Spider-Man.exe">
 diff --git a/src/intel/vulkan/anv_drirc_gen.py b/src/intel/vulkan/anv_drirc_gen.py
-index 2766524fa42..a08e715924c 100644
+index eb64e48e..d48dbbcc 100644
 --- a/src/intel/vulkan/anv_drirc_gen.py
 +++ b/src/intel/vulkan/anv_drirc_gen.py
-@@ -217,6 +217,9 @@ def declare_options(android_version):
+@@ -221,6 +221,9 @@ def declare_options(android_version):
          B("anv_push_pointer_hoist_loads", False,
            "Load each of those blocks once, ahead of the branches and loops that read it (only done with a scratch page)",
            c_name="push_pointer_hoist_loads"),
@@ -376,10 +379,10 @@ index 2766524fa42..a08e715924c 100644
            "Whether COMMON_SLICE_CHICKEN3 bit13 should be programmed to enable BTP+BTI RCC keying",
            c_name="state_cache_perf_fix"),
 diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
-index b9222882982..493c8b1ffcb 100644
+index b9222882..34518769 100644
 --- a/src/intel/vulkan/anv_physical_device.c
 +++ b/src/intel/vulkan/anv_physical_device.c
-@@ -86,6 +86,67 @@ anv_drirc_shader_cb(const void *hash_data,
+@@ -86,6 +86,68 @@ anv_drirc_shader_cb(const void *hash_data,
        UNREACHABLE("invalid shader option");
  }
  
@@ -392,7 +395,7 @@ index b9222882982..493c8b1ffcb 100644
 + * same options, for a build without xmlconfig.
 + *
 + * anv_shader_tune_defaults changes what the compiler makes of a shader and
-+ * adds no read of memory. The other five make the command streamer and, with
++ * adds no read of memory. The other six make the command streamer and, with
 + * anv_push_pointer_hoist_loads, the shader read the constants of root CBVs
 + * through pointers the shader may not have dereferenced
 + * (anv_nir_analyze_push_constants_ranges(),
@@ -414,6 +417,7 @@ index b9222882982..493c8b1ffcb 100644
 +
 +#define ANV_BUILTIN_DRICONF_PUSH                                             \
 +   "<option name=\"anv_promote_cbv_to_push_buffers\" value=\"true\" />\n"     \
++   "<option name=\"anv_enable_push_pointer_promotion\" value=\"true\" />\n"   \
 +   "<option name=\"anv_push_pointer_keep_threads\" value=\"true\" />\n"       \
 +   "<option name=\"anv_push_pointer_optimal_ranges\" value=\"true\" />\n"     \
 +   "<option name=\"anv_push_pointer_block_loads\" value=\"true\" />\n"        \
@@ -447,7 +451,7 @@ index b9222882982..493c8b1ffcb 100644
  static VkResult
  anv_physical_device_init_drirc(struct anv_physical_device *device)
  {
-@@ -93,17 +154,43 @@ anv_physical_device_init_drirc(struct anv_physical_device *device)
+@@ -93,17 +155,43 @@ anv_physical_device_init_drirc(struct anv_physical_device *device)
  
     device->drirc_status = VK_SUCCESS;
  
@@ -502,7 +506,7 @@ index b9222882982..493c8b1ffcb 100644
  
     if (device->drirc_status != VK_SUCCESS) {
        driDestroyOptionCache(&device->drirc.options);
-@@ -3237,19 +3324,24 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+@@ -3237,19 +3325,24 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
     device->always_flush_cache = INTEL_DEBUG(DEBUG_STALL) ||
        device->drirc.debug.always_flush_cache;
  
@@ -535,7 +539,7 @@ index b9222882982..493c8b1ffcb 100644
     if (device->compiler == NULL) {
        result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
 diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
-index f159acfa9fe..3a7d9ee45fb 100644
+index d663d499..953902f5 100644
 --- a/src/intel/vulkan/anv_shader_compile.c
 +++ b/src/intel/vulkan/anv_shader_compile.c
 @@ -385,8 +385,10 @@ anv_shader_init_uuid(struct anv_physical_device *device)
@@ -551,9 +555,9 @@ index f159acfa9fe..3a7d9ee45fb 100644
     _mesa_blake3_update(&ctx, &jay_no_simd32_mrt, sizeof(jay_no_simd32_mrt));
  
     const bool r11g11b10_wa = device->drirc.debug.r11g11b10_atomic_swap_wa;
-@@ -398,10 +400,20 @@ anv_shader_init_uuid(struct anv_physical_device *device)
-    const bool emulate_divergent_barriers = device->drirc.debug.emulate_divergent_barriers;
-    _mesa_blake3_update(&ctx, &emulate_divergent_barriers, sizeof(emulate_divergent_barriers));
+@@ -401,10 +403,20 @@ anv_shader_init_uuid(struct anv_physical_device *device)
+    const bool push_pointer_promote = device->drirc.debug.enable_push_pointer_promotion;
+    _mesa_blake3_update(&ctx, &push_pointer_promote, sizeof(push_pointer_promote));
  
 -   /* INTEL_SHADER_TUNE changes generated code per shader. */
 +   /* INTEL_SHADER_TUNE changes generated code per shader, and so do the

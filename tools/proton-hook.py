@@ -665,8 +665,8 @@ def patched_driver(env):
         return True
     ours = os.path.realpath(os.path.join(PKG, "run", "intel_icd.json"))
     icds = (env.get("VK_DRIVER_FILES") or env.get("VK_ICD_FILENAMES") or "").split(":")
-    # MESA is a version or a prefix of one (icd/xmx-icd.c): "stock" or "perf" names that build as "stock-26.3.1" or
-    # "perf-26.3.1" does
+    # MESA is a version or a prefix of one (icd/xmx-icd.c): "stock" or "perf" names that build as "stock-26.3.2" or
+    # "perf-26.3.2" does
     mesa = env.get("MESA", "")
     unpatched = bool(mesa) and any(mesa.startswith(b) or b.startswith(mesa) for b in ("stock-", "perf-"))
     return any(j and os.path.realpath(j) == ours for j in icds) and not unpatched

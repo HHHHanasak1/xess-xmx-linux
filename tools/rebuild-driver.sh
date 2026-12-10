@@ -22,14 +22,14 @@ if [ -z "$VER" ]; then
     [ -f "$f" ] && VER=$(grep -a -o -m1 'Mesa [0-9]*\.[0-9]*\.[0-9]*' "$f" | head -1 | cut -d' ' -f2) && [ -n "$VER" ] && break
   done
 fi
-[ -n "$VER" ] || { echo "could not detect the system's Mesa version; pass it: $0 26.1.2 (or 26.3.1)"; exit 1; }
-[[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "!! '$VER' is not a Mesa version (26.1.2, 26.3.1)"; exit 1; }
+[ -n "$VER" ] || { echo "could not detect the system's Mesa version; pass it: $0 26.1.2 (or 26.3.2)"; exit 1; }
+[[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "!! '$VER' is not a Mesa version (26.1.2, 26.3.2)"; exit 1; }
 echo "== Mesa $VER"
 # the tarball's sha256: the versions CI builds (.github/workflows/build.yml, mesa job - keep both lists the same);
 # another version needs XMX_MESA_SHA256=<sha256 from Mesa's release notes, docs/relnotes/<version>.rst>
 case "$VER" in
   26.1.2) SHA=bac2bca9121897a2b8162e79636b50ac998fca799c8e6cf914edd85962babdf0 ;;
-  26.3.1) SHA=4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961 ;;
+  26.3.2) SHA=a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d ;;
   *) SHA="" ;;
 esac
 [ -n "${XMX_MESA_SHA256:-}" ] && SHA=$XMX_MESA_SHA256
@@ -78,7 +78,7 @@ fi
 # -Dxmlconfig=disabled: the driver gets the driconf defaults of its own Mesa version compiled in (per-engine and
 # per-game options; without the vkd3d entries Wuthering Waves hangs the GPU with ray tracing on). A driver that reads
 # them from <datadir>/drirc.d at run time gets the file of the system's Mesa, which is another version on most
-# systems (SteamOS: 26.1.2, where a 26.3.1 driver then runs without its own defaults for vkd3d-proton).
+# systems (SteamOS: 26.1.2, where a 26.3.2 driver then runs without its own defaults for vkd3d-proton).
 # -Ddisplay-info=disabled: the driver does not link libdisplay-info, also where the build system has it (Mesa uses it
 # for the EDID of VK_KHR_display outputs only; the Steam Linux Runtime lacks it and the package does not carry it).
 # Run path lib/deps: copies of the host libraries the Steam Linux Runtime does not have (tools/session-check.sh fills it)

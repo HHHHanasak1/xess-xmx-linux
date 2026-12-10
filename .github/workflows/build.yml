@@ -5,9 +5,9 @@ name: build
 #                        amd_fidelityfx_framegeneration_dx12.dll and dxgi.dll (ffxfg/), libxess_dx11.dll
 #                        (dx11bridge/), vulkan-1.dll (vkwrap/); igdext64.dll and libxess_dx11.dll also as the debug
 #                        archive's builds, with the developer switches (artifacts igdext64-debug, libxess_dx11-debug)
-#   libvulkan_intel.so   (Mesa ANV with patches/*.patch applied, Arch Linux toolchain; stock-26.3.1: without the XMX
+#   libvulkan_intel.so   (Mesa ANV with patches/*.patch applied, Arch Linux toolchain; stock-26.3.2: without the XMX
 #                        patches, only 0006 to 0010: four Mesa bug fixes and five per-game entries of Mesa's
-#                        driconf left out; perf-26.3.1: stock-26.3.1 with the performance series,
+#                        driconf left out; perf-26.3.2: stock-26.3.2 with the performance series,
 #                        patches/mesa-26.3-perf/),
 #                        the forwarding ICD (icd/) and the bundled SPIRV-Tools (tools/build-deps.sh)
 #   libVkLayer_xess_xmx.so (layer/, the Vulkan layer for an unpatched ANV)
@@ -319,19 +319,19 @@ jobs:
             mesa_sha256: bac2bca9121897a2b8162e79636b50ac998fca799c8e6cf914edd85962babdf0
             patches: patches
             arch_snapshot: 2026/09/20
-          - name: 26.3.1
-            mesa_sha256: 4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961
+          - name: 26.3.2
+            mesa_sha256: a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d
             patches: patches/mesa-26.3
             arch_snapshot: 2026/10/14
-          # without the XMX patches (lib/mesa-stock-26.3.1/): Xe2's default driver, with the Vulkan layer for the XMX
-          # kernels. It carries only fixes of Mesa 26.3.1 bugs: 0007, upstream's fix for a GPU hang, and 0006 and 0008
+          # without the XMX patches (lib/mesa-stock-26.3.2/): Xe2's default driver, with the Vulkan layer for the XMX
+          # kernels. It carries only fixes of Mesa 26.3.2 bugs: 0007, upstream's fix for a GPU hang, and 0006 and 0008
           # for shaders that reach Jay with variable derefs (undefined behaviour in a release build: whether the game
           # crashes while it compiles such a shader depends on the compiler the driver was built with), 0009, which
           # leaves five RE Engine games on Jay (Mesa's entries for them assume XeSS without a shim), and 0010, which
           # ends a fragment shader thread without a render target write of its own with SENDC (a GPU hang otherwise).
-          - name: stock-26.3.1
-            version: 26.3.1
-            mesa_sha256: 4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961
+          - name: stock-26.3.2
+            version: 26.3.2
+            mesa_sha256: a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d
             patches: >-
               patches/mesa-26.3/0006-anv-cmat-vars-before-jay.patch
               patches/mesa-26.3/0007-jay-avoid-lowering-helper-predication.patch
@@ -339,12 +339,12 @@ jobs:
               patches/mesa-26.3/0009-anv-re-engine-games-keep-jay.patch
               patches/mesa-26.3/0010-jay-sendc-for-the-closing-null-rt-write.patch
             arch_snapshot: 2026/10/14
-          # stock-26.3.1 with the performance series on top (lib/mesa-perf-26.3.1/): Xe3's default driver, with the same
+          # stock-26.3.2 with the performance series on top (lib/mesa-perf-26.3.2/): Xe3's default driver, with the same
           # layer. patches/mesa-26.3-perf/ changes how the shaders of D3D12 games are compiled (its README.md lists the
-          # patches and the switch of each); with its two switches off the driver compiles as stock-26.3.1 does.
-          - name: perf-26.3.1
-            version: 26.3.1
-            mesa_sha256: 4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961
+          # patches and the switch of each); with its two switches off the driver compiles as stock-26.3.2 does.
+          - name: perf-26.3.2
+            version: 26.3.2
+            mesa_sha256: a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d
             patches: >-
               patches/mesa-26.3/0006-anv-cmat-vars-before-jay.patch
               patches/mesa-26.3/0007-jay-avoid-lowering-helper-predication.patch

@@ -26,7 +26,7 @@ JAY_DEBUG, the stock tier knobs and the driconf options.
  1 file changed, 27 insertions(+)
 
 diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
-index ac293455a29..c9c09e14d1f 100644
+index d55918a9..5b854e00 100644
 --- a/src/intel/vulkan/anv_shader_compile.c
 +++ b/src/intel/vulkan/anv_shader_compile.c
 @@ -20,6 +20,8 @@
@@ -38,7 +38,7 @@ index ac293455a29..c9c09e14d1f 100644
  #include "git_sha1.h"
  
  typedef void (*game_wa_callback)(nir_shader *nir);
-@@ -318,6 +320,31 @@ anv_shader_init_uuid(struct anv_physical_device *device)
+@@ -321,6 +323,31 @@ anv_shader_init_uuid(struct anv_physical_device *device)
     if (shader_tune != 0)
        _mesa_blake3_update(&ctx, &shader_tune, sizeof(shader_tune));
  

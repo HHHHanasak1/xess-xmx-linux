@@ -16,12 +16,12 @@ pushed, which was only looked at with vkd3d-proton shaders.
  1 file changed, 9 insertions(+)
 
 diff --git a/src/intel/vulkan/00-anv-defaults.conf b/src/intel/vulkan/00-anv-defaults.conf
-index fc7e76bd392..192299d0cce 100644
+index a7d80377..ad85f011 100644
 --- a/src/intel/vulkan/00-anv-defaults.conf
 +++ b/src/intel/vulkan/00-anv-defaults.conf
-@@ -89,6 +89,15 @@
-             <option name="anv_promote_cbv_to_push_buffers" value="true" />
+@@ -90,6 +90,15 @@
              <option name="anv_fake_image_compression_control_xe2_plus" value="false" />
+             <option name="anv_enable_push_pointer_promotion" value="true" />
          </engine>
 +        <!-- What goes with anv_promote_cbv_to_push_buffers for the root CBVs
 +             of vkd3d-proton. DXVK has no such pointers and the way its UBO

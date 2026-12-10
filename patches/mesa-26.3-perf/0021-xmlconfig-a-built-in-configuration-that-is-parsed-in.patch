@@ -25,7 +25,7 @@ Downstream only (xess-xmx performance series), not for upstream.
  2 files changed, 39 insertions(+)
 
 diff --git a/src/util/xmlconfig.c b/src/util/xmlconfig.c
-index a12770d54ea..67b9e969e12 100644
+index a12770d5..67b9e969 100644
 --- a/src/util/xmlconfig.c
 +++ b/src/util/xmlconfig.c
 @@ -1257,6 +1257,29 @@ parseOneConfigFile(struct OptConfData *data, const char *filename)
@@ -73,7 +73,7 @@ index a12770d54ea..67b9e969e12 100644
     if ((configdir = os_get_option("DRIRC_CONFIGDIR"))) {
        for (size_t len; len = strcspn(configdir, ":"), *configdir; configdir += MAX2(1, len)) {
 diff --git a/src/util/xmlconfig.h b/src/util/xmlconfig.h
-index 8de82ed1ea4..dab049a95d6 100644
+index 8de82ed1..dab049a9 100644
 --- a/src/util/xmlconfig.h
 +++ b/src/util/xmlconfig.h
 @@ -148,6 +148,15 @@ typedef struct {

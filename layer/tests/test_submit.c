@@ -97,6 +97,8 @@ test_versions(void)
       { "Mesa 26.3.1 (git-b83dcdedbf)", true },
       { "Mesa 26.3.0", true },
       { "Mesa 26.3.0 (git-0a6fa60abb)", true },
+      { "Mesa 26.3.2", true },
+      { "Mesa 26.3.2 (git-c81dd8d180) xess-xmx-perf", true },   /* a perf build: its mark after the hash */
       { "Mesa 27.0.0-devel (git-3c83f865bf)", true },
       { "Mesa 27.0.0-devel", false },              /* a development version of another day */
       { "Mesa 27.0.0-devel (git-0123456789)", false },
@@ -104,7 +106,7 @@ test_versions(void)
       { "Mesa 27.0.0", false },
       { "Mesa 26.3.0-rc3", false },
       { "Mesa 26.3.10", false },
-      { "Mesa 26.3.2", false },
+      { "Mesa 26.3.3", false },                    /* a release whose submission path was not read */
       { "Mesa 26.3.1-devel", false },
       { "Mesa 26.3.1(git-a38e2c0fb4)", false },
       { "Mesa 26.3", false },

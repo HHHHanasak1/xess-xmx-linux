@@ -25,10 +25,10 @@ that does not.
  2 files changed, 105 insertions(+), 23 deletions(-)
 
 diff --git a/src/intel/compiler/jay/jay_from_nir.c b/src/intel/compiler/jay/jay_from_nir.c
-index 1bc3a3f4386..6ee7e073fe9 100644
+index 19fed3e6..610cb306 100644
 --- a/src/intel/compiler/jay/jay_from_nir.c
 +++ b/src/intel/compiler/jay/jay_from_nir.c
-@@ -5367,6 +5367,14 @@ jay_compile(const struct intel_device_info *devinfo,
+@@ -5460,6 +5460,14 @@ jay_compile(const struct intel_device_info *devinfo,
        }
     }
  
@@ -43,7 +43,7 @@ index 1bc3a3f4386..6ee7e073fe9 100644
     /* Discard variants with poor VRT occupancy */
     if (devinfo->ver >= 30) {
        bool selected = false;
-@@ -5378,6 +5386,9 @@ jay_compile(const struct intel_device_info *devinfo,
+@@ -5471,6 +5479,9 @@ jay_compile(const struct intel_device_info *devinfo,
           if ((variants[i].bin->stats[0].vrt_size > best_vrt_size &&
                variants[i].bin->stats[0].vrt_size > vrt_threshold) ||
               (orig_nir->info.stage != MESA_SHADER_FRAGMENT && selected)) {
@@ -53,7 +53,7 @@ index 1bc3a3f4386..6ee7e073fe9 100644
              ralloc_free(variants[i].bin);
              variants[i].bin = NULL;
           } else {
-@@ -5510,5 +5521,11 @@ jay_compile(const struct intel_device_info *devinfo,
+@@ -5603,5 +5614,11 @@ jay_compile(const struct intel_device_info *devinfo,
        prog_data->base.const_data_size = orig_nir->constant_data_size;
     }
  
@@ -66,10 +66,10 @@ index 1bc3a3f4386..6ee7e073fe9 100644
     return bin;
  }
 diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
-index 920465f5a62..ae5c60d6a8e 100644
+index b8f1a46d..b56217f9 100644
 --- a/src/intel/vulkan/anv_shader_compile.c
 +++ b/src/intel/vulkan/anv_shader_compile.c
-@@ -2586,6 +2586,16 @@ anv_shader_vrt_stats(const struct anv_shader_data *shader_data)
+@@ -2599,6 +2599,16 @@ anv_shader_vrt_stats(const struct anv_shader_data *shader_data)
     return stats;
  }
  
@@ -86,7 +86,7 @@ index 920465f5a62..ae5c60d6a8e 100644
  /* Size of the ranges promoted from push constant pointers, in units of 32B */
  static unsigned
  anv_shader_pointer_push_length(const struct anv_shader_data *shader_data)
-@@ -2617,27 +2627,44 @@ anv_shader_attempt_cost(const struct anv_shader_data *shader_data)
+@@ -2630,27 +2640,44 @@ anv_shader_attempt_cost(const struct anv_shader_data *shader_data)
     return stats->sends + 1800 / MAX2(stats->vrt_threads, 1) - 180;
  }
  
@@ -140,7 +140,7 @@ index 920465f5a62..ae5c60d6a8e 100644
   */
  static bool
  anv_shader_keep_threads(struct anv_device *device,
-@@ -2651,8 +2678,15 @@ anv_shader_keep_threads(struct anv_device *device,
+@@ -2664,8 +2691,15 @@ anv_shader_keep_threads(struct anv_device *device,
     const unsigned grf_units = devinfo->grf_size / 32;
     const unsigned max_threads = intel_max_vrt_threads(devinfo, 32);
  
@@ -156,7 +156,7 @@ index 920465f5a62..ae5c60d6a8e 100644
     unsigned best_cost = anv_shader_attempt_cost(shader_data);
  
     uint32_t max_pointer_push_length = UINT32_MAX;
-@@ -2663,21 +2697,52 @@ anv_shader_keep_threads(struct anv_device *device,
+@@ -2676,21 +2710,52 @@ anv_shader_keep_threads(struct anv_device *device,
        const struct genisa_stats *stats = anv_shader_vrt_stats(shader_data);
        const unsigned pointer_length =
           anv_shader_pointer_push_length(shader_data);
@@ -220,7 +220,7 @@ index 920465f5a62..ae5c60d6a8e 100644
        } else if (speculate_pointer_loads) {
           speculate_pointer_loads = false;
        } else {
-@@ -2717,10 +2782,10 @@ anv_shader_keep_threads(struct anv_device *device,
+@@ -2730,10 +2795,10 @@ anv_shader_keep_threads(struct anv_device *device,
           break;
        }
  
