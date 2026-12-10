@@ -189,3 +189,16 @@ if [ -n "${EXPORTS:-}" ]; then
 else
   echo "test_anvbin: exports skipped (EXPORTS not set)"
 fi
+# the heap images, the bindless packer, the heap prologue, the driver binaries of every layout, the marker of failed
+# kernels and the placeholder scan, on input the test makes itself: no IGC, kernel set, export or device needed, so
+# this part also runs in CI. Under the address and undefined-behaviour sanitizers where the compiler has them and a
+# program built with them runs: the test hands the code cut and out-of-range input. The sanitizers add false
+# warnings (GCC's manual advises against -Werror with them), so warnings are no errors in that build: the test's
+# own are checked in the line before it, the layer's sources in the tests above
+SAN=("-fsanitize=address,undefined" -fno-sanitize-recover=undefined -Wno-error)
+echo "int main(void) { return 0; }" | "${CC[@]}" "${SAN[@]}" -x c - -o "$O/san_probe" 2>/dev/null &&
+  "$O/san_probe" || SAN=()
+"${CC[@]}" -fsyntax-only "$T/test_synth.c"
+"${CC[@]}" ${SAN[@]+"${SAN[@]}"} "${B3DEF[@]}" -o "$O/test_synth" "$T/test_synth.c" "$T/../src/cmk.c" \
+  "$T/../src/prologue.c" "$T/../src/anvbin.c" "$T/../src/compile.c" "$T/../src/placeholder.c" "${B3SRC[@]}" -lpthread
+"$O/test_synth" "$O"
