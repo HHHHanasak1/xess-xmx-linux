@@ -1,6 +1,6 @@
 # The Performance Series for Mesa 26.3.1
 
-The 25 patches in this folder change how Mesa's Intel Vulkan driver (ANV) and its shader compiler Jay compile the shaders of D3D12 games that run on vkd3d-proton. They are this project's own work and not part of Mesa. CI applies them on top of the unpatched recipe (the `mesa-26.3.1` release tarball and `patches/mesa-26.3/0006` to `0009`) and builds `lib/mesa-perf-26.3.1/libvulkan_intel.so` (job `mesa`, entry `perf-26.3.1`). The build has none of the XMX patches: `VK_LAYER_XESS_xmx` runs XeSS's kernels next to it, as next to the unpatched build.
+The 25 patches in this folder change how Mesa's Intel Vulkan driver (ANV) and its shader compiler Jay compile the shaders of D3D12 games that run on vkd3d-proton. They are this project's own work and not part of Mesa. CI applies them on top of the unpatched recipe (the `mesa-26.3.1` release tarball and `patches/mesa-26.3/0006` to `0010`) and builds `lib/mesa-perf-26.3.1/libvulkan_intel.so` (job `mesa`, entry `perf-26.3.1`). The build has none of the XMX patches: `VK_LAYER_XESS_xmx` runs XeSS's kernels next to it, as next to the unpatched build.
 
 `install.sh` makes this build the session's driver on Xe3 (`perf` mode, [docs/drivers.md](../../docs/drivers.md)). This page is for whoever maintains the series: what is on, the switch of each part, each patch and where it comes from, and how it was checked.
 
@@ -110,7 +110,7 @@ A change to this series that touches `struct anv_push_range`, the bind map or `b
 tar -xf mesa-26.3.1.tar.xz && cd mesa-26.3.1 && git init -q && git add -A && git commit -qm "mesa 26.3.1"
 git am ../patches/mesa-26.3/0006-anv-cmat-vars-before-jay.patch ../patches/mesa-26.3/0007-jay-avoid-lowering-helper-predication.patch \
   ../patches/mesa-26.3/0008-brw-systolic-vectorize-leftover-matrices.patch ../patches/mesa-26.3/0009-anv-re-engine-games-keep-jay.patch \
-  ../patches/mesa-26.3-perf/0*.patch
+  ../patches/mesa-26.3/0010-jay-sendc-for-the-closing-null-rt-write.patch ../patches/mesa-26.3-perf/0*.patch
 ```
 
 Then configure and build as for the other drivers ([docs/dev/building.md](../../docs/dev/building.md)). The patches are `git format-patch` files and apply in order; 0001 to 0020 keep the content of the test series' patches, so a fix there should be a new patch at the end or a change of the one patch it belongs to, not a reordering.
