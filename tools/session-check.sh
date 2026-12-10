@@ -102,9 +102,11 @@ cached() { # <name> <file> <command...>: the command's output, kept in CACHE/<na
 #    system without another 64-bit Mesa Vulkan driver (radeon, nouveau) leaves the package's ANV unloadable in games, and
 #    a system whose SPIRV-Tools has another name (libSPIRV-Tools-shared.so on Void Linux, libSPIRV-Tools-<version>.so
 #    on openSUSE) has no libSPIRV-Tools.so at all. The driver uses only SPIRV-Tools' stable C API, so any of them does.
-#    Refreshed every session, so a system update of either library reaches the copy. A system without the library
-#    (Debian, Ubuntu and Fedora ship libdisplay-info 0.1/0.2; Debian and Ubuntu have no shared SPIRV-Tools) gets the
-#    package's own build from lib/bundled/ (tools/build-deps.sh).
+#    Refreshed every session, so a system update of the library reaches the copy. A system without it (Debian and
+#    Ubuntu have no shared SPIRV-Tools) gets the package's own build from lib/bundled/ (tools/build-deps.sh).
+#    libdisplay-info: the package's drivers do not link it (-Ddisplay-info=disabled) and the package carries no copy.
+#    A driver that does link it (built by hand without that option, or by the tools/rebuild-driver.sh of a release up
+#    to 20261207 on a system that has the library) gets the host's libdisplay-info.so.3 the same way.
 LDCACHE=$({ /sbin/ldconfig -p || ldconfig -p; } 2>/dev/null)   # the host's libraries, once
 hostlib() { # <soname, or an awk regex with -r> -> path of the host's 64-bit library
   local p d
@@ -120,7 +122,8 @@ hostlib() { # <soname, or an awk regex with -r> -> path of the host's 64-bit lib
   done
 }
 driver_facts() { # <driver>: what the deps and the reports need from the file, read once per build of it (cached):
-  #   needed <name>    a library it links that the Steam Linux Runtime lacks (SPIRV-Tools, libdisplay-info)
+  #   needed <name>    a library it links that the Steam Linux Runtime lacks (SPIRV-Tools; libdisplay-info in a driver
+  #                    built without -Ddisplay-info=disabled)
   #   drirc builtin|system|none   Mesa's driconf defaults (per-engine and per-game options): compiled into the driver
   #                    (-Dxmlconfig=disabled: the engine pattern of the vkd3d-proton entry is in the file), read from
   #                    the system's /usr/share/drirc.d (drivers of packages up to 20261207), or from a folder of

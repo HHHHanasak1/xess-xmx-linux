@@ -68,9 +68,8 @@ for dll, mark, release_build, debug_build in (
         sys.exit("%s: the developer switches belong in the debug archive's build only (<version>-debug: %s; any other "
                  "version: %s)" % (dll, debug_build, release_build))
 files += drivers + ["lib/active"]
-# lib/bundled/: SPIRV-Tools and libdisplay-info for systems that lack them, with licenses (tools/build-deps.sh)
-bundled = ["lib/bundled/" + f for f in ("libSPIRV-Tools.so", "libdisplay-info.so.3", "LICENSE.SPIRV-Tools",
-                                         "LICENSE.libdisplay-info", "SOURCES.txt")]
+# lib/bundled/: SPIRV-Tools for systems that lack it, with its license (tools/build-deps.sh)
+bundled = ["lib/bundled/" + f for f in ("libSPIRV-Tools.so", "LICENSE.SPIRV-Tools", "SOURCES.txt")]
 files += bundled
 # layer/: VK_LAYER_XESS_xmx for an unpatched ANV (stock mode, xmx-stock.sh). The release is packed in a fresh clone, so
 # libVkLayer_xess_xmx.so is the CI artifact "xmx-layer" (job "layer", layer/build.sh) copied into layer/, for the debug

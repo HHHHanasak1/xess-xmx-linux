@@ -25,7 +25,7 @@ Each driver has the per-engine and per-game defaults of its own Mesa version (`d
 The prebuilt drivers in the archive are compiled on Arch Linux and require **glibc 2.38** and **libwayland-client 1.24** or newer:
 * Verified to load on SteamOS, Arch Linux, openSUSE Tumbleweed, Void Linux, Fedora 43, and Ubuntu 25.10.
 * Debian 13 and Ubuntu 24.04 ship `libwayland-client` 1.23 (`undefined symbol: wl_fixes_interface`); on those distributions, build a driver against your system's libraries with `tools/rebuild-driver.sh` ([below](#rebuilding-a-driver-after-a-system-update)).
-* `libSPIRV-Tools.so` and `libdisplay-info.so.3` are bundled in `lib/bundled/` for distributions that lack them or name them differently.
+* `libSPIRV-Tools.so` is bundled in `lib/bundled/` for distributions that lack it or name it differently.
 
 ---
 
@@ -95,7 +95,7 @@ To prevent this, `install.sh` enables the systemd user unit `xess-xmx-check.serv
 ### What `session-check.sh` Does
 
 1. **Populates `lib/deps/` for the Steam Linux Runtime:**
-   Proton games run inside the Steam Linux Runtime (`pressure-vessel`) container, which hides the host's `/usr`. The container does not include `libSPIRV-Tools.so` or `libdisplay-info.so.3` unless another host Vulkan driver (such as `radeon` or `nouveau`) pulls them in. Some distributions also name SPIRV-Tools `libSPIRV-Tools-shared.so` (Void Linux) or `libSPIRV-Tools-<version>.so` (openSUSE). Every driver in the package has `RUNPATH` set to `$ORIGIN/../deps`. At each login, `session-check.sh` copies the host's 64-bit `libSPIRV-Tools.so` and `libdisplay-info.so.3` into `lib/deps/`. If the host lacks them, it copies the archive's fallback builds from `lib/bundled/` instead.
+   Proton games run inside the Steam Linux Runtime (`pressure-vessel`) container, which hides the host's `/usr`. The container does not include `libSPIRV-Tools.so` unless another host Vulkan driver (such as `radeon` or `nouveau`) pulls it in. Some distributions also name SPIRV-Tools `libSPIRV-Tools-shared.so` (Void Linux) or `libSPIRV-Tools-<version>.so` (openSUSE). Every driver in the package has `RUNPATH` set to `$ORIGIN/../deps`. At each login, `session-check.sh` copies the host's 64-bit `libSPIRV-Tools.so` into `lib/deps/`. If the host lacks it, it copies the archive's fallback build from `lib/bundled/` instead. The drivers of the archive need no other library the container lacks; a driver built without `-Ddisplay-info=disabled` also needs `libdisplay-info.so.3`, which the check copies from the host the same way (the archive has no copy of it).
 2. **Cleans stale cached `.cmk` kernels:**
    Computes the current compiler toolchain generation hashes for the patched drivers and stores them in `~/.cache/xess-xmx/kernel-gens`. If an update changed the toolchain generation, it removes the patched drivers' old `*_*_<old_gen>.cmk` files from `~/.cache/xess-xmx/kernels/` (the layer's `.cml` files are not removed; new ones get new names).
 3. **Verifies that the driver loads and finds the GPU:**
@@ -132,7 +132,7 @@ If a system update (such as a new SteamOS update) breaks the prebuilt drivers in
 1. Detects your host system's 64-bit Mesa version from `/run/host/usr/lib*/libvulkan_intel.so` or `/usr/lib*/libvulkan_intel.so`, or uses the version you pass as an argument (`26.1.2`, `26.3.1`).
 2. Downloads the official `mesa-<version>.tar.xz` release tarball from `archive.mesa3d.org` into `${XMX_MESA_DIR:-~/.cache/xess-xmx/mesa-src}/<version>` and verifies its SHA-256 checksum.
 3. Applies the matching patch series (`patches/mesa-26.3/` for 26.3, `patches/` otherwise) with `git am`. If the patches do not apply cleanly to that Mesa version, the script aborts without changing anything.
-4. Compiles `libvulkan_intel.so` with Meson and Ninja. The build is configured with `-Dxmlconfig=disabled`, so the driver carries the per-game defaults (`driconf`) of its own Mesa version instead of reading the system Mesa's `/usr/share/drirc.d`. It is also configured with `-Dintel-rt=enabled` for ray tracing and with `RUNPATH` `$ORIGIN/../deps`.
+4. Compiles `libvulkan_intel.so` with Meson and Ninja. The build is configured with `-Dxmlconfig=disabled`, so the driver carries the per-game defaults (`driconf`) of its own Mesa version instead of reading the system Mesa's `/usr/share/drirc.d`. It is also configured with `-Dintel-rt=enabled` for ray tracing, with `-Ddisplay-info=disabled` so that it needs no `libdisplay-info.so.3`, and with `RUNPATH` `$ORIGIN/../deps`.
 5. Tests the newly built driver with `tools/session-check.sh --dry-run`.
 6. Installs it into `lib/mesa-<version>/libvulkan_intel.so` (keeping any previous file as `.prev`) and makes it the default patched driver via `tools/switch-driver.sh`.
 

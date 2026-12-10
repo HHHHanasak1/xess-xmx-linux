@@ -50,7 +50,7 @@ tools/xell-probe.sh           XeLL driver-mode probe, in the debug archive only 
 tools/fsr-trace.py            reads the frame time line a debug build of the frame generation DLL writes (FFX_XEFG_TRACE=1)
 tools/gen_placeholders.py     placeholder templates for run-time kernels; tools/check_placeholders.py consistency check
 tools/split_patch.py          writes patches 0001 / 0002 from the marked source tree
-tools/build-deps.sh           builds the bundled SPIRV-Tools and libdisplay-info (lib/bundled/)
+tools/build-deps.sh           builds the bundled SPIRV-Tools (lib/bundled/)
 tools/make-release.py         builds the release archive and the debug archive (the developer scripts stay out of both)
 tools/tests/install-sandbox.sh  test: the install scripts in a sandbox (CI job install-scripts)
 tools/tests/release-sandbox.py  test: make-release.py on a made-up tree (CI job install-scripts)
@@ -75,7 +75,7 @@ The release archive holds the binaries (`igdext64.dll`, `ControlLib.dll`, the th
 | `vulkan-1.dll` | `vkwrap/` | Windows, MSVC (`cl`, `ml64`), Python 3 | Vulkan loader wrapper providing Intel private interfaces for Vulkan XeSS |
 | `lib/libvulkan_intel.so` | `icd/xmx-icd.c` | Linux, `gcc` | Forwarding Vulkan ICD (installable client driver) that loads the selected Mesa driver |
 | `lib/mesa-<ver>/libvulkan_intel.so` | `patches/` + Mesa tarball | Linux (Arch container), `meson` + `ninja` | Patched (`26.1.2`, `26.3.1`) and unpatched (`stock-26.3.1`) Mesa ANV drivers |
-| `lib/bundled/*` | `tools/build-deps.sh` | Linux (Debian 12 container), CMake + Meson | Bundled `libSPIRV-Tools.so` and `libdisplay-info.so.3` (glibc >= 2.36) for systems that lack them |
+| `lib/bundled/*` | `tools/build-deps.sh` | Linux (Debian 12 container), CMake | Bundled `libSPIRV-Tools.so` (glibc >= 2.36) for systems that lack it |
 | `layer/libVkLayer_xess_xmx.so` | `layer/` | Linux, `gcc`, `glslangValidator`, Python 3 | `VK_LAYER_XESS_xmx` Vulkan layer for unpatched ANV (stock mode, `xmx-stock.sh`) and Vulkan XeSS |
 
 ---
@@ -261,11 +261,13 @@ gcc -O2 -shared -fPIC -fvisibility=hidden -o lib/libvulkan_intel.so icd/xmx-icd.
 
 ### 2. Bundled Dependencies (`lib/bundled/`)
 
-`tools/build-deps.sh` builds the two libraries the release archive bundles in `lib/bundled/` for distributions that lack them or ship older sonames: `libSPIRV-Tools.so` (tag `vulkan-sdk-1.4.350.1`, commit `0539c81f69a3daeb706fd3477dca61435b475156`, with `SPIRV-Headers` commit `ad9184e76a66b1001c29db9b0a3e87f646c64de0`) and `libdisplay-info.so.3` (tag `0.3.0`, commit `47a5590e9c4eb35d67651b8c05a55f1a48259329`). Build them in a Debian 12 (`bookworm`, glibc 2.36) container so they run on any distribution with glibc >= 2.36 (the drivers themselves require glibc >= 2.38):
+`tools/build-deps.sh` builds the library the release archive bundles in `lib/bundled/` for distributions that lack it: `libSPIRV-Tools.so` (tag `vulkan-sdk-1.4.350.1`, commit `0539c81f69a3daeb706fd3477dca61435b475156`, with `SPIRV-Headers` commit `ad9184e76a66b1001c29db9b0a3e87f646c64de0`). Build it in a Debian 12 (`bookworm`, glibc 2.36) container so it runs on any distribution with glibc >= 2.36 (the drivers themselves require glibc >= 2.38):
 
 ```bash
 docker run --rm -v "$PWD":/src -w /src debian:bookworm tools/build-deps.sh lib/bundled
 ```
+
+Releases up to 20261207 bundled `libdisplay-info.so.3` as well. The drivers of release 20261207 did not link it: the CI container has no libdisplay-info, and Mesa then builds without it. The drivers are now built with `-Ddisplay-info=disabled`, so that a build system that has the library cannot change that. Mesa uses libdisplay-info only to read the EDID of a `VK_KHR_display` output (HDR metadata, the display's name and size), which games under gamescope or a desktop compositor do not present to.
 
 ### 3. Rebuilding a Patched Driver (`tools/rebuild-driver.sh`)
 
@@ -296,15 +298,17 @@ git am ../patches/0003-anv-cm-xe2-large-grf.patch             # Xe-HPG, Xe2: nee
 git am ../patches/0005-anv-cm-sampler-descriptor-table.patch  # kernels whose sampler is a descriptor table (FSR 4 on XMX)
 meson setup build -Dprefix=/usr -Dsysconfdir=/etc -Dxmlconfig=disabled -Dbuildtype=release -Dvulkan-drivers=intel -Dgallium-drivers= \
   -Dglx=disabled -Dgbm=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dllvm=enabled \
-  -Dintel-rt=enabled -Dvideo-codecs= -Dvulkan-layers= -Dtools= '-Dcpp_link_args=-Wl,-rpath,$ORIGIN/../deps'
+  -Dintel-rt=enabled -Dvideo-codecs= -Dvulkan-layers= -Dtools= -Ddisplay-info=disabled \
+  '-Dcpp_link_args=-Wl,-rpath,$ORIGIN/../deps'
 ninja -C build src/intel/vulkan/libvulkan_intel.so
 ```
 
-Four of the Meson options are easy to get wrong:
+Five of the Meson options are easy to get wrong:
 
-* `'-Dcpp_link_args=-Wl,-rpath,$ORIGIN/../deps'` (use single quotes so the shell keeps `$ORIGIN`): lets the driver find `libSPIRV-Tools.so` and `libdisplay-info.so.3` in the package's `lib/deps/` inside the Steam Linux Runtime container, where `tools/session-check.sh` places them on systems that lack them. Without this, the driver loads on the host but can fail inside the game's container. Check that `readelf -d libvulkan_intel.so | grep RUNPATH` shows `$ORIGIN/../deps`.
+* `'-Dcpp_link_args=-Wl,-rpath,$ORIGIN/../deps'` (use single quotes so the shell keeps `$ORIGIN`): lets the driver find `libSPIRV-Tools.so` in the package's `lib/deps/` inside the Steam Linux Runtime container, where `tools/session-check.sh` places it. Without this, the driver loads on the host but can fail inside the game's container. Check that `readelf -d libvulkan_intel.so | grep RUNPATH` shows `$ORIGIN/../deps`.
 * `-Dxmlconfig=disabled`: Mesa then compiles its `driconf` defaults (the per-engine and per-game options of `src/util/00-mesa-defaults.conf` and, from Mesa 26.2 on, `src/intel/vulkan/00-anv-defaults.conf`) into the driver. Without this option the driver reads them at run time from `<prefix>/share/drirc.d`, which holds the files of the *system's* Mesa: on SteamOS (Mesa 26.1.2) a 26.3.1 driver then ran without the options Mesa added in 26.2 and 26.3 (`anv_promote_cbv_to_push_buffers` and `anv_enable_fully_covered` for vkd3d-proton, the workarounds for newer games), and with Meson's default `/usr/local` prefix it found no file at all (Wuthering Waves with ray tracing then hangs the GPU within a minute). Check that `grep -aq 'vkd3d|DXVK' libvulkan_intel.so` succeeds and that `grep -aq -e '/drirc\.d' -e DRIRC_CONFIGDIR libvulkan_intel.so` fails. A driver built this way reads no `drirc` file (not the system's, not `/etc/drirc` or `~/.drirc`, not a folder named by `DRIRC_CONFIGDIR`); an option set in the environment still wins over its built-in entry (`anv_disable_jay=false %command%`, [../launch-options.md](../launch-options.md#mesas-per-game-defaults)). The built-in table keeps only the `driver` and `device` attributes of a `<device>` section (`src/util/driconf_static.py`). The 26.1.2 and 26.3.1 files use no other. Mesa main has a section that `device_version_regexp` limits to Xe2 and newer (an option for CONTROL Resonant); a Mesa 27 driver built this way would apply it on Xe-HPG too.
 * `-Dprefix=/usr -Dsysconfdir=/etc`: kept as before; they no longer decide where `driconf` comes from.
+* `-Ddisplay-info=disabled`: without it, a build system that has libdisplay-info gives a driver that needs `libdisplay-info.so.3`. The Steam Linux Runtime container lacks that library and the package does not carry it, so such a driver loads in games only where the host has the library for `tools/session-check.sh` to copy. Check that `objdump -p libvulkan_intel.so | grep NEEDED` does not list it.
 * `-Dintel-rt=enabled`: without it, the driver exposes no Vulkan ray tracing extensions and games hide their ray tracing options.
 
 ---

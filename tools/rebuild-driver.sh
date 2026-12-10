@@ -79,10 +79,12 @@ fi
 # per-game options; without the vkd3d entries Wuthering Waves hangs the GPU with ray tracing on). A driver that reads
 # them from <datadir>/drirc.d at run time gets the file of the system's Mesa, which is another version on most
 # systems (SteamOS: 26.1.2, where a 26.3.1 driver then runs without its own defaults for vkd3d-proton).
+# -Ddisplay-info=disabled: the driver does not link libdisplay-info, also where the build system has it (Mesa uses it
+# for the EDID of VK_KHR_display outputs only; the Steam Linux Runtime lacks it and the package does not carry it).
 # Run path lib/deps: copies of the host libraries the Steam Linux Runtime does not have (tools/session-check.sh fills it)
 OPTS="-Dprefix=/usr -Dsysconfdir=/etc -Dxmlconfig=disabled -Dbuildtype=release -Dvulkan-drivers=intel -Dgallium-drivers= -Dglx=disabled -Dgbm=disabled -Degl=disabled
       -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dllvm=enabled -Dintel-rt=enabled -Dvideo-codecs= -Dvulkan-layers=
-      -Dtools= -Dcpp_link_args=-Wl,-rpath,\$ORIGIN/../deps"
+      -Dtools= -Ddisplay-info=disabled -Dcpp_link_args=-Wl,-rpath,\$ORIGIN/../deps"
 if [ -d build ]; then meson setup --reconfigure build $OPTS >/dev/null; else meson setup build $OPTS >/dev/null; fi
 ninja -C build src/intel/vulkan/libvulkan_intel.so
 NEW="$T/build/src/intel/vulkan/libvulkan_intel.so"
