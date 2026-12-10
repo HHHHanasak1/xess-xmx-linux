@@ -41,7 +41,7 @@ S32="$PFXROOT/drive_c/windows/system32"
 if [ -f "$ROOT/ControlLib.dll" ] && { [ ! -f "$S32/ControlLib.dll" ] || xmx_is_controllib "$S32/ControlLib.dll"; }; then
   cp "$ROOT/ControlLib.dll" "$S32/ControlLib.dll"
 fi
-rm -f "$PFXROOT/drive_c/igdext_kernels/compile_failed.txt"
+rm -f "$PFXROOT/drive_c/igdext_kernels/compile_failed.txt" "$PFXROOT/drive_c/igdext_kernels/compile_failed_heap.txt"
 
 # 2. driver: ICD json with an absolute library path; every non-Intel driver stays visible
 mkdir -p "$ROOT/run" "$ROOT/kernels"
