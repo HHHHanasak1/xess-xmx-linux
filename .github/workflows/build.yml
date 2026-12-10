@@ -9,8 +9,9 @@ name: build
 #                        patches, only the upstream fix 0007),
 #                        the forwarding ICD (icd/) and the bundled libraries (tools/build-deps.sh)
 #   libVkLayer_xess_xmx.so (layer/, the Vulkan layer for an unpatched ANV)
-# plus syntax checks of the scripts, a run of the install scripts and of the Proton hook in a sandbox
-# (tools/tests/install-sandbox.sh, tools/tests/hook-sandbox.py), and the shim's stand-alone tests (shim/test/).
+# plus syntax checks of the scripts, a run of the install scripts, of the Proton hook and of the release script in a
+# sandbox (tools/tests/install-sandbox.sh, tools/tests/hook-sandbox.py, tools/tests/release-sandbox.py), and the shim's
+# stand-alone tests (shim/test/).
 # Release archives are made from these artifacts (tools/make-release.py, see docs/dev/building.md); they also show that
 # the tree builds and give Mesa ABI mismatches a place to surface.
 
@@ -57,6 +58,8 @@ jobs:
   # stub systemctl / vulkaninfo. No network, GPU or root; the Steam libraries must end as if nothing had been installed.
   # tools/proton-hook.py, run as Proton runs it on made-up game folders: every launch line swaps what it swapped
   # before XESS=auto, XESS=auto swaps what the old line for that kind of game swaps, and the folders end as they were
+  # tools/make-release.py on a made-up tree: each archive takes its own builds (regular or debug) only, and a binary of
+  # the other kind, a missing one or another file under one of the borrowed names is refused
   install-scripts:
     runs-on: ubuntu-latest
     steps:
@@ -65,6 +68,8 @@ jobs:
         run: bash tools/tests/install-sandbox.sh
       - name: the Proton hook's launch options in a sandbox
         run: python3 tools/tests/hook-sandbox.py
+      - name: the release script takes each archive's own builds only (stand-ins for the binaries, in a sandbox)
+        run: python3 tools/tests/release-sandbox.py
 
   icd:
     runs-on: ubuntu-latest

@@ -52,12 +52,13 @@ tools/split_patch.py          writes patches 0001 / 0002 from the marked source 
 tools/build-deps.sh           builds the bundled SPIRV-Tools and libdisplay-info (lib/bundled/)
 tools/make-release.py         builds the release archive and the debug archive (the developer scripts stay out of both)
 tools/tests/install-sandbox.sh  test: the install scripts in a sandbox (CI job install-scripts)
+tools/tests/release-sandbox.py  test: make-release.py on a made-up tree (CI job install-scripts)
 docs/                         user guides (install, drivers, games, frame generation, launch options, performance, troubleshooting)
 docs/dev/                     developer documents (how it works, building, debugging)
 .clang-format                 in each source directory: how its code is written, for clang-format ("Code Style" below)
 .github/workflows/build.yml   CI: builds the shim, ControlLib.dll, the FSR DLLs, the D3D11/Vulkan DLLs, the ICD,
                               both patched drivers, the unpatched driver, the bundled libraries (lib/bundled) and the layer, checks the scripts
-                              and runs the install scripts in a sandbox
+                              and runs the install scripts, the Proton hook and the release script in sandboxes
 ```
 
 The release archive holds the binaries (`igdext64.dll`, `ControlLib.dll`, the three DLLs in `ffxfg/`, `dx11bridge/libxess_dx11.dll`, `vkwrap/vulkan-1.dll`, the patched drivers in `lib/mesa-<version>/`, the unpatched driver in `lib/mesa-stock-26.3.1/`, the ICD `lib/libvulkan_intel.so`, `lib/bundled/`, and the layer `layer/libVkLayer_xess_xmx.so` with `layer/VkLayer_xess_xmx.json`) and the scripts. It contains no Intel kernels; they are compiled on the user's machine from the SPIR-V inside the game's XeSS libraries.
@@ -414,3 +415,9 @@ python3 tools/make-release.py <version>-debug [out dir]   # the debug archive, w
 ```
 
 `tools/make-release.py` checks that every required file exists and verifies signature strings inside each binary (preventing stock or third-party DLLs from being packed by mistake), excludes developer-only scripts (`gen_placeholders.py`, `check_placeholders.py`, `build-deps.sh`, `split_patch.py`, `fsr-trace.py`), sets executable permissions (`0755`) on `.sh` and `.py` files, and writes `release/xess-xmx-linux-<version>.zip` (the debug archive as described above). Besides the binaries, scripts, patches, and `docs/`, the archive gets `layer/README.md` (the user guides link to it) and the license texts that go with the binaries: `shim/LICENSE.md` and `shim/dxvk-igdext_third-party-programs.md` for `igdext64.dll`, `patches/mesa-license/` for the drivers in `lib/mesa-*/`, and those in `lib/bundled/`, `ffxfg/`, and `layer/third_party/blake3/`.
+
+```bash
+python3 tools/tests/release-sandbox.py     # KEEP=1 keeps the sandbox and prints its path
+```
+
+The test runs `tools/make-release.py` on a made-up tree in a temporary folder: stand-ins for the five binaries that exist as a regular and a debug build (`igdext64.dll`, `dx11bridge/libxess_dx11.dll`, the two FSR DLLs, the layer), each with or without the text the script takes for a developer switch, and empty files for the rest of the archive (their names come from the script's own `missing:` answer). It checks that the regular builds make a regular archive and the debug builds a debug archive (`tools/xell-probe.sh` only there, the executable bit exactly on the scripts); that one binary of the other kind, any of the five, is refused in either archive; that a version which only looks like a debug one (`-debug2`, `-DEBUG`) makes a regular archive; that a missing binary is refused as missing; and that another file under one of the borrowed names is refused. CI runs it in the `install-scripts` job.
