@@ -11,9 +11,10 @@ install.sh, uninstall.sh      system-wide install / removal
 enable.sh, disable.sh         per-prefix install / removal; xmx-launch.sh: Steam launch wrapper
 patches/                      Mesa 26.1.2 ANV: 0001 kernel injection and run-time compilation, 0002 debug tools,
                               0003 Large GRF (Xe-HPG, Xe2), 0005 sampler descriptor tables (FSR 4 on XMX);
-                              patches/mesa-26.3/: the same for Mesa 26.3, plus 0006, a Jay crash fix for
-                              cooperative matrix shaders, and 0007, an upstream Jay fix for a GPU hang (the
-                              unpatched driver carries 0007 too); patches/mesa-license/: Mesa's license statement and
+                              patches/mesa-26.3/: the same for Mesa 26.3, plus three Mesa bug fixes that the
+                              unpatched driver carries too: 0006 and 0008, Jay crash fixes (cooperative matrix and
+                              dot product shaders), and 0007, an upstream Jay fix for a GPU hang;
+                              patches/mesa-license/: Mesa's license statement and
                               MIT text, which the release archive carries for the drivers
 layer/, xmx-stock.sh          VK_LAYER_XESS_xmx: the XMX kernels on an unpatched ANV (Xe3's and Xe2's session default; xmx-stock.sh:
                               the system's own, per game) and XeSS's Vulkan path (Xe3: every driver of the package; Xe2: unpatched)
@@ -284,7 +285,7 @@ distrobox enter <box> -- /path/to/package/tools/rebuild-driver.sh 26.3.1      # 
 
 There are two patch series: `patches/` for Mesa `26.1.2` and `patches/mesa-26.3/` for Mesa `26.3.1` (first contributed in [#19](https://github.com/HHHHanasak1/xess-xmx-linux/issues/19) for rc1); other versions require rebasing. Both build from the release tarballs on `archive.mesa3d.org` rather than git tags, because upstream deleted the `mesa-26.3.0-rc1` tag and its commit when `staging/26.3` was re-branched.
 
-To build patched Mesa `26.1.2` by hand (for `26.3.1`, use `mesa-26.3.1.tar.xz` and `../patches/mesa-26.3/0*.patch` with the same Meson options; the unpatched `lib/mesa-stock-26.3.1/` driver is the same `26.3.1` tarball built with the same Meson options and only `../patches/mesa-26.3/0007-jay-avoid-lowering-helper-predication.patch`, an upstream fix):
+To build patched Mesa `26.1.2` by hand (for `26.3.1`, use `mesa-26.3.1.tar.xz` and `../patches/mesa-26.3/0*.patch` with the same Meson options; the unpatched `lib/mesa-stock-26.3.1/` driver is the same `26.3.1` tarball built with the same Meson options and only the three Mesa bug fixes `../patches/mesa-26.3/0006-anv-cmat-vars-before-jay.patch`, `0007-jay-avoid-lowering-helper-predication.patch` and `0008-brw-systolic-vectorize-leftover-matrices.patch`):
 
 ```bash
 mkdir mesa && curl -sfL https://archive.mesa3d.org/mesa-26.1.2.tar.xz | tar -xJ -C mesa --strip-components=1
@@ -344,13 +345,17 @@ Contributed in [#16](https://github.com/HHHHanasak1/xess-xmx-linux/issues/16) fo
 
 Handles CM kernels whose sampler is passed in a D3D12 descriptor table rather than as a static sampler, as used by the FSR 4 on XMX plugin ([../games.md](../games.md)). vkd3d-proton puts one push-constant dword per descriptor table at the end of the push constants, and that sampler table is the last root parameter, so the surface tables end one dword earlier; the sampler state is copied from vkd3d-proton's sampler heap at dispatch time. XeSS uses static samplers and does not take this path.
 
-### `0006-anv-cmat-vars-before-jay.patch` (26.3.1 only)
+### `0006-anv-cmat-vars-before-jay.patch` (26.3.1, also in the unpatched driver)
 
 Fixes an upstream Mesa 26.3 bug (not part of the XMX feature). Cooperative matrix lowering (`brw_nir_lower_cmat`) leaves `function_temp` variables behind (in a compute shader of Cyberpunk 2077, dead stores into `ivec8` vectors) and runs no variable-to-SSA or dead-variable pass afterward. When those derefs reach Jay, `jay_emit_instr` hits `UNREACHABLE("All derefs should've been lowered")`. In a release build (`__builtin_unreachable`), execution jumps into whatever function the compiler placed next (`jay_emit_fb_write` when built with GCC 15; GCC 16 happened not to crash), crashing the game while compiling the shader. Patch `0006` runs `nir_lower_vars_to_ssa`, `nir_opt_dead_write_vars`, `nir_remove_dead_variables`, and `nir_opt_dce` right after `brw_nir_lower_cmat`.
 
 ### `0007-jay-avoid-lowering-helper-predication.patch` (26.3.1, also in the unpatched driver)
 
-Fixes an upstream Mesa 26.3.1 GPU hang (not part of the XMX feature). With Jay, some fragment shaders hang the render engine: the game freezes, the kernel log shows `Engine reset: engine_class=rcs` and `Timedout job ... in <game>`, and the game then reports `E_OUTOFMEMORY` from `CommandList->Close()` while its memory use keeps growing. In Wuthering Waves this happens about 15 s after a loading screen ends in some areas, in every run. 26.3.1 carries upstream's "jay: Lower demote to terminate unless the shader uses derivatives" (`64141f32c75`, main `d445f7168f2`) without the commit that follows it in the same merge request, "jay: Avoid lowering helper predication in more cases" (main `b3b7c5e4974`); `0007` is that commit, backported to 26.3.1. A git bisect from 26.3.0 to 26.3.1 ended at `64141f32c75`, and on main the hang is gone from `b3b7c5e4974` on (its parent still hangs). Adapted to 26.3: `setup_exit_block()` in `jay_lower_helpers.c` keeps the 26.3.1 code, whose first branch is the case main now asserts, and `jay_alloc_def()` takes no bit size argument on 26.3. `0006` and `0007` are independent of each other and of the XMX patches. Drop `0007` once a 26.3.x release includes the fix.
+Fixes an upstream Mesa 26.3.1 GPU hang (not part of the XMX feature). With Jay, some fragment shaders hang the render engine: the game freezes, the kernel log shows `Engine reset: engine_class=rcs` and `Timedout job ... in <game>`, and the game then reports `E_OUTOFMEMORY` from `CommandList->Close()` while its memory use keeps growing. In Wuthering Waves this happens about 15 s after a loading screen ends in some areas, in every run. 26.3.1 carries upstream's "jay: Lower demote to terminate unless the shader uses derivatives" (`64141f32c75`, main `d445f7168f2`) without the commit that follows it in the same merge request, "jay: Avoid lowering helper predication in more cases" (main `b3b7c5e4974`); `0007` is that commit, backported to 26.3.1. A git bisect from 26.3.0 to 26.3.1 ended at `64141f32c75`, and on main the hang is gone from `b3b7c5e4974` on (its parent still hangs). Adapted to 26.3: `setup_exit_block()` in `jay_lower_helpers.c` keeps the 26.3.1 code, whose first branch is the case main now asserts, and `jay_alloc_def()` takes no bit size argument on 26.3. `0006`, `0007` and `0008` are independent of each other and of the XMX patches. Drop `0007` once a 26.3.x release includes the fix.
+
+### `0008-brw-systolic-vectorize-leftover-matrices.patch` (26.3.1, also in the unpatched driver)
+
+Fixes an upstream Mesa bug (26.2 and later, not part of the XMX feature) with the same symptom as `0006` and another cause. On Xe2 and Xe3, `brw_nir_opt_systolic_vectorize` turns chains of 4x8-bit integer dot products (XeSS's DP4a network through vkd3d-proton) into DPAS matrix products. It builds the accumulator matrix, then the A matrix, then the B matrix, each in a `function_temp` variable, and can give up after the first ones are built; their stores stay in the shader, and when no chain of the shader is vectorized nothing lowers them. They reach Jay's `UNREACHABLE("All derefs should've been lowered")`: an assertion in a build with assertions, undefined behaviour in a release build. A driver built with GCC 15.2 dies with `SIGSEGV` while Wuthering Waves compiles one of XeSS's DP4a kernels; the release's GCC 16.2.1 build happens to carry on (and generates the same code as with the fix). `0006` does not cover it: its cleanup runs after `brw_nir_lower_cmat`, only for shaders that use cooperative matrices. `0008` makes the pass remove the matrices it built when it gives up on a chain. Mesa main (`3c83f865bfe`) still has the bug.
 
 ---
 

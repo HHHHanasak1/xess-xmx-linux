@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx <noreply@example.invalid>
+Date: Mon, 7 Dec 2026 21:33:19 +0900
+Subject: [PATCH] brw: remove the matrices of a dot product sequence the
+ systolic vectorizer gives up on
+
+brw_nir_opt_systolic_vectorize() turns chains of sdot_4x8_iadd into a DPAS
+matrix product (Xe2 and later). emit_dpas() builds the accumulator matrix,
+then the A matrix, then the B matrix, each with build_matrix(): a
+function_temp variable and a store_deref. build_a_matrix() and
+build_b_matrix() can still fail after the earlier matrices were built, and
+emit_dpas() then returns false with their stores left in the shader. When
+no sequence of the shader is vectorized the pass reports no progress, so
+brw_postprocess_nir_opts() does not run nir_lower_vars_to_ssa and the
+derefs reach the backend.
+
+Jay has UNREACHABLE("All derefs should've been lowered") for a deref
+instruction (jay_emit_instr): an assertion failure in a build with
+assertions and __builtin_unreachable() in a release build, where what
+happens depends on the code the compiler laid out next. Built with GCC 15.2
+the driver dies with SIGSEGV while the game compiles the shader; built with
+the GCC 16.2.1 of the release's Arch snapshot it happens to carry on, and
+the code it generates is the same as with this fix.
+
+Seen with a compute shader of Wuthering Waves on Panther Lake (XeSS's DP4a
+network through vkd3d-proton): eight dead stores to "mat_d" ivec8
+temporaries. 0006-anv-cmat-vars-before-jay.patch does not cover it: that
+one cleans up after brw_nir_lower_cmat, for shaders that use cooperative
+matrices, earlier in the pipeline.
+
+Remove the matrices that were built when a later step fails. The rest of
+what was emitted for them (a vec, address arithmetic, the vectorized load)
+has no side effects; the nir_opt_dce that follows in
+brw_postprocess_nir_opts() removes it.
+---
+ .../brw/brw_nir_opt_systolic_vectorize.c      | 26 +++++++++++++++++--
+ 1 file changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/compiler/brw/brw_nir_opt_systolic_vectorize.c b/src/intel/compiler/brw/brw_nir_opt_systolic_vectorize.c
+index 5caa60fa854..6c4664704ea 100644
+--- a/src/intel/compiler/brw/brw_nir_opt_systolic_vectorize.c
++++ b/src/intel/compiler/brw/brw_nir_opt_systolic_vectorize.c
+@@ -347,6 +347,23 @@ build_matrix(nir_builder *b, nir_def *rows, unsigned n, const char *name)
+    return deref;
+ }
+ 
++/**
++ * Remove a matrix created by build_matrix() that ends up unused: its
++ * store, its deref and its variable.  Without this a sequence that is
++ * given up after some of its matrices were built would leave stores to
++ * function_temp variables behind, and nothing lowers them when the
++ * pass makes no progress.
++ */
++static void
++discard_matrix(nir_deref_instr *deref)
++{
++   nir_foreach_use_safe(src, &deref->def)
++      nir_instr_remove(nir_src_use_instr(src));
++
++   nir_instr_remove(&deref->instr);
++   exec_node_remove(&deref->var->node);
++}
++
+ /**
+  * Create and store the left (A) matrix operand.
+  *
+@@ -574,13 +591,18 @@ emit_dpas(const struct intel_device_info *devinfo,
+ 
+    /* Construct the A matrix. */
+    nir_deref_instr *deref_a = build_a_matrix(&b, ent0, loc, n, devinfo);
+-   if (!deref_a)
++   if (!deref_a) {
++      discard_matrix(deref_d);
+       return false;
++   }
+ 
+    /* Construct the B matrix. */
+    nir_deref_instr *deref_b = build_b_matrix(&b, ent0, loc, m);
+-   if (!deref_b)
++   if (!deref_b) {
++      discard_matrix(deref_a);
++      discard_matrix(deref_d);
+       return false;
++   }
+ 
+    /* Emit the DPAS instruction that multiplies matrices A and B and
+     * adds them to D.
+-- 
+2.53.0
+

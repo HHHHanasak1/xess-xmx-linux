@@ -6,7 +6,7 @@ name: build
 #                        (dx11bridge/), vulkan-1.dll (vkwrap/); igdext64.dll and libxess_dx11.dll also as the debug
 #                        archive's builds, with the developer switches (artifacts igdext64-debug, libxess_dx11-debug)
 #   libvulkan_intel.so   (Mesa ANV with patches/*.patch applied, Arch Linux toolchain; stock-26.3.1: without the XMX
-#                        patches, only the upstream fix 0007),
+#                        patches, only the Mesa bug fixes 0006, 0007 and 0008),
 #                        the forwarding ICD (icd/) and the bundled libraries (tools/build-deps.sh)
 #   libVkLayer_xess_xmx.so (layer/, the Vulkan layer for an unpatched ANV)
 # plus syntax checks of the scripts, a run of the install scripts, of the Proton hook and of the release script in a
@@ -323,11 +323,16 @@ jobs:
             patches: patches/mesa-26.3
             arch_snapshot: 2026/10/14
           # without the XMX patches (lib/mesa-stock-26.3.1/): Xe3's and Xe2's default driver, with the Vulkan layer for
-          # the XMX kernels. It carries only 0007, an upstream Mesa fix for a GPU hang that 26.3.1 lacks.
+          # the XMX kernels. It carries only fixes of Mesa 26.3.1 bugs: 0007, upstream's fix for a GPU hang, and
+          # 0006 and 0008 for shaders that reach Jay with variable derefs (undefined behaviour in a release build:
+          # whether the game crashes while it compiles such a shader depends on the compiler the driver was built with).
           - name: stock-26.3.1
             version: 26.3.1
             mesa_sha256: 4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961
-            patches: patches/mesa-26.3/0007-jay-avoid-lowering-helper-predication.patch
+            patches: >-
+              patches/mesa-26.3/0006-anv-cmat-vars-before-jay.patch
+              patches/mesa-26.3/0007-jay-avoid-lowering-helper-predication.patch
+              patches/mesa-26.3/0008-brw-systolic-vectorize-leftover-matrices.patch
             arch_snapshot: 2026/10/14
     env:
       MESA_VERSION: ${{ matrix.version || matrix.name }}
@@ -362,8 +367,8 @@ jobs:
       - name: apply patches
         run: |
           cd mesa
-          # PATCHES: a folder (every 0*.patch in it) or a single patch file
-          if [ -d "../$PATCHES" ]; then set -- ../$PATCHES/0*.patch; else set -- "../$PATCHES"; fi
+          # PATCHES: a folder (every 0*.patch in it) or patch files, separated by spaces
+          if [ -d "../$PATCHES" ]; then set -- ../$PATCHES/0*.patch; else set --; for p in $PATCHES; do set -- "$@" "../$p"; done; fi
           [ -z "$PATCHES" ] || git -c user.name=ci -c user.email=ci@localhost am "$@"
       - name: configure
         run: |
