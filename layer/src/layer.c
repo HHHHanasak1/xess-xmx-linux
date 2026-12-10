@@ -4949,8 +4949,8 @@ phys_has_ext(struct xinstance *in, VkPhysicalDevice phys, const char *name)
    return r;
 }
 
-/* a layer built without the developer tools (the default, tools.h) ignores their variables: one line in the log, the
- * first time a device is created with one of them set */
+/* a layer built without the developer tools (the default, tools.h) ignores their variables: one line in the log that
+ * names the ones that are set, the first time a device is created with one of them set */
 static void
 tools_hint(void)
 {
@@ -4964,15 +4964,15 @@ tools_hint(void)
    static atomic_flag said = ATOMIC_FLAG_INIT;
    if (XMX_LAYER_TOOLS)
       return;
+   char set[512] = "";   /* all 18 names and their separators are 388 characters */
    for (size_t i = 0; i < sizeof(vars) / sizeof(vars[0]); i++) {
       const char *e = getenv(vars[i]);
-      if (e && *e && strcmp(e, "0")) {
-         if (!atomic_flag_test_and_set(&said))
-            xlog("%s ignored: the developer tools are only in the layer of the debug package (or one built with "
-                 "XMX_LAYER_TOOLS=1)", vars[i]);
-         return;
-      }
+      if (e && *e && strcmp(e, "0"))
+         snprintf(set + strlen(set), sizeof(set) - strlen(set), "%s%s", set[0] ? ", " : "", vars[i]);
    }
+   if (set[0] && !atomic_flag_test_and_set(&said))
+      xlog("%s ignored: the developer tools are only in the layer of the debug package (or one built with "
+           "XMX_LAYER_TOOLS=1)", set);
 }
 
 /* For the log lines of XMX_LAYER_FSR and XMX_LAYER_FILL while the variable is unset: what the default is for this
