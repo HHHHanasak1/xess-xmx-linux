@@ -23,11 +23,36 @@ void xmx_cache_path(const struct xmx_dev_info *dev, const char *hash, char *dir,
 
 /* The CML1 image of a kernel, compiled from <sdir>/<name>.spv + .opt on a cache miss (name: the hash, or dyn_<id> of
  * an older shim with id >= 0). malloc'd image in *img; false if it cannot be had - then <sdir>/compile_failed.txt
- * gets the line "<id> <hash>" as with the driver, and the kernel is not tried again in this process. A miss of a kernel
+ * gets the line "<id> <hash>" as with the driver ("<id> <hash> heap" for a bindless compile, see below), and the
+ * kernel is not tried again in this process. A miss of a kernel
  * named by its hash (id < 0) also queues every other kernel of sdir without a cache file for background compiles
  * (XMX_LAYER_COMPILE_JOBS at a time, the calling thread included; see compile.c). Thread-safe. */
 bool xmx_kernel_get(const struct xmx_dev_info *dev, const char *sdir, int id, const char *name, const char *hash,
                     uint8_t **img, size_t *n);
+
+/* ---- compile_failed.txt, the marker of a kernel folder sdir: while it exists, the shim keeps XeSS off XMX ----
+ * One line per kernel, "<id> <hash>" (id -1 for a kernel named by its hash), then a word that says what failed:
+ * none - its compile (the patched driver's retry compiles it again); "layer" - the layer could not bind it on
+ * vkd3d-proton's classic heap (the retry keeps the line); "heap" - the layer could not bind it, or compile it
+ * bindless, in vkd3d-proton's VK_EXT_descriptor_heap mode. A "heap" line says nothing about the classic heap or about
+ * the patched driver, but the shim only looks whether the file exists. So a marker in which every kernel is a "heap"
+ * line is set aside as XMX_FAILED_HEAP_FILE while the game runs on the classic heap, and is put back when it runs in
+ * heap mode again, where it still holds. Thread-safe; two processes of one prefix are not serialized (compile.c). */
+#define XMX_FAILED_FILE "compile_failed.txt"
+#define XMX_FAILED_HEAP_FILE "compile_failed_heap.txt"
+
+/* appends "<id> <hash>[ <word>]" to the marker (word: NULL, "layer" or "heap") */
+void xmx_failed_mark(const char *sdir, int id, const char *hash, const char *word);
+
+/* A device on the classic heap: a marker of "heap" lines alone is renamed to XMX_FAILED_HEAP_FILE. Returns the number
+ * of kernels set aside; 0 if there is no marker or it lists a kernel of another kind (it stays as it is); -errno if
+ * it could not be renamed. */
+int xmx_failed_heap_aside(const char *sdir);
+
+/* Heap mode: the lines of a marker that was set aside go back into the marker (which keeps the time of its newest
+ * failure, for the shim's and the driver's comparisons), and the file set aside is removed. Returns the number of
+ * kernels it listed, 0 if nothing was set aside. */
+unsigned xmx_failed_heap_back(const char *sdir);
 
 /* Generation of the toolchain (IGC/ocloc file names, the helper scripts, the layer's packer version, CM_DEVICE). */
 uint32_t xmx_toolchain_gen(void);
