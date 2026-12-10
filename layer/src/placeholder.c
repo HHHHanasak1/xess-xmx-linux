@@ -86,11 +86,13 @@ xmx_spv_scan(const uint32_t *w, size_t n, struct xmx_spv_info *out)
          break;
       case OP_TYPE_INT:
       case OP_TYPE_FLOAT:
-         if (a[0] < ID_BOUND && (a[1] == 32 || a[1] == 64))
+         if (wc >= 3 && a[0] < ID_BOUND && (a[1] == 32 || a[1] == 64))
             width_of_type[a[0]] = (uint8_t)a[1];
          break;
       case OP_CONSTANT:
       case OP_SPEC_CONSTANT: {
+         if (wc < 3)   /* an instruction cut short at the end of the module: its operands are past it */
+            break;
          const uint32_t type = a[0], id = a[1];
          const unsigned width = type < ID_BOUND ? width_of_type[type] : 0;
          if (width == 32 && wc >= 4) {
@@ -110,7 +112,7 @@ xmx_spv_scan(const uint32_t *w, size_t n, struct xmx_spv_info *out)
       case OP_CONSTANT_COMPOSITE:
       case OP_SPEC_CONSTANT_COMPOSITE:
          /* the WorkgroupSize builtin (older modules): components are scalar constant ids */
-         if (wg_builtin && a[1] == wg_builtin && wc >= 6) {
+         if (wc >= 6 && wg_builtin && a[1] == wg_builtin) {
             for (int c = 0; c < 3; c++)
                if (a[2 + c] < ID_BOUND && is_scalar[a[2 + c]])
                   out->wg[c] = scalar[a[2 + c]];
