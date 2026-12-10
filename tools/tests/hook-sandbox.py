@@ -9,6 +9,7 @@
 #   3. XESS_LL, XESS_ASYNC, XESS_LATENCY_FRAMES, XESS_LOG, the hook's own log
 #   4. a run that is killed outright, and a second run of a game whose first run is still alive
 #   5. VKD3D_DISABLE_EXTENSIONS in stock and patched mode, with lists and MESA of the launch options, and XESS_HEAP=1
+#   6. no_staggered_submit in VKD3D_CONFIG in stock and patched mode, and with a value of the launch options
 # The sandbox is a temporary folder with a package made of this tree's hook plus stand-ins for the binaries, a HOME
 # and a prefix: nothing outside it is touched, and no Proton, Steam, GPU or network is needed.
 # Run: python3 tools/tests/hook-sandbox.py     (KEEP=1 keeps the sandbox and prints its path)
@@ -503,10 +504,32 @@ def main():
             ("XESS_HEAP=2: refused, the list as it is", stock, "XESS_HEAP=2", "", "unknown value"),
             ("not installed, XESS_HEAP=1: nothing", {}, "XESS_HEAP=1", "", "nothing to do")):
         r = run("neither", line, session=session)
-        exp = " | VKD3D_DISABLE_EXTENSIONS=" + want if want else ""
+        names = (["VKD3D_CONFIG=no_staggered_submit"] if session else []) + (["VKD3D_DISABLE_EXTENSIONS=" + want] if want else [])
+        exp = " | " + " ".join(names) if names else ""
         ok("VKD3D_DISABLE_EXTENSIONS, " + what,
            r["out"] == exp and (said is None or any(said in l for l in r["log"])),
            "[%s], want [%s]; %s" % (r["out"], exp, "; ".join(r["log"])))
+
+    # ---- 6. no_staggered_submit in VKD3D_CONFIG while the package's driver or layer is on (vkd3d-proton then does not
+    # submit the game's command lists one at a time next to XeSS-FG's own queue); added to a value of the launch
+    # options, an empty one turns it off
+    flag = "VKD3D_CONFIG=no_staggered_submit"
+    for what, session, line, want, said in (
+            ("stock mode: set", stock, "", " | " + flag, None),
+            ("patched mode: set", patched, "", " | " + flag, None),
+            ("xmx-stock.sh: set", wrapper, "", " | " + flag, None),
+            ("with XESS=auto as well", stock, "XESS=auto", None, None),
+            ("a value of the launch options: added to it, and said so", stock, "VKD3D_CONFIG=dxr,",
+             " | VKD3D_CONFIG=dxr,no_staggered_submit", "added"),
+            ("a value of the launch options that has it: as it is", stock, "VKD3D_CONFIG=dxr;no_staggered_submit", "", None),
+            ("an empty value of the launch options turns it off", stock, "VKD3D_CONFIG=", "", None),
+            ("not installed: nothing", {}, "", "", None)):
+        r = run("neither", line, session=session)
+        if want is None:   # the route's own variables next to it: only that this one is among them
+            good = flag in r["out"].split(" | ")[-1].split()
+        else:
+            good = r["out"] == want and (said is None or any(said in l for l in r["log"]))
+        ok("VKD3D_CONFIG, " + what, good, "[%s], want [%s]; %s" % (r["out"], want, "; ".join(r["log"])))
 
     if not os.environ.get("KEEP"):
         shutil.rmtree(sb, ignore_errors=True)
