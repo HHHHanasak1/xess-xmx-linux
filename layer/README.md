@@ -27,6 +27,8 @@ To run one game on your distribution's unpatched ANV driver with the release arc
 
 `xmx-stock.sh` sets the environment variables below before Steam's runtime container (`pressure-vessel`) starts and installs nothing on your system (see [../docs/install.md](../docs/install.md) and [../docs/launch-options.md](../docs/launch-options.md)). The game's prefix needs the shim (`install.sh`, or `enable.sh` for that game) and `<package>/igc` needs the compiler bundle (`tools/get-igc.sh`).
 
+With a distribution's Mesa 26.3 or newer, put `XMX_LAYER_FSR=app` before `xmx-stock.sh`: such a Mesa lacks the package's fix for a GPU hang that the per-pixel shading rate, the default of `XMX_LAYER_FSR` for vkd3d-proton, can set off ([../docs/install.md](../docs/install.md#using-the-systems-own-driver-for-one-game-xmx-stocksh)).
+
 To run a game with the layer by hand outside Steam's container:
 
 ```sh
