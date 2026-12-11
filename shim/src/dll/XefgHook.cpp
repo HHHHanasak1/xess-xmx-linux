@@ -467,7 +467,8 @@ void StartXefgHook()
 {
     // the log (IGDEXT_XEFG_LOG=1), the frame generation override (XESS_FG), the low latency (its on/off source, after
     // StartXellHook set g_capAuto; the swap chain's frame latency goes by itself only with it), a frame latency that
-    // IGDEXT_XEFG_LATENCY_FRAMES sets or the swap chain's images (IGDEXT_XEFG_SWAPCHAIN_IMAGES) need the hooks
+    // IGDEXT_XEFG_LATENCY_FRAMES sets, the swap chain's images (IGDEXT_XEFG_SWAPCHAIN_IMAGES) or XeSS-FG's Present on
+    // a thread of the shim (IGDEXT_XEFG_ASYNC, also read by StartXellHook) need the hooks
     char b[8];
     g_fgLog = GetEnvironmentVariableA("IGDEXT_XEFG_LOG", b, sizeof(b)) > 0 && atoi(b);
     bool raise = GetEnvironmentVariableA("XESS_FG", b, sizeof(b)) > 0 && atoi(b) >= 2;   // also 2..4: the game's own number
@@ -475,7 +476,9 @@ void StartXefgHook()
     g_imgSwitch = fglat::ReadImagesSwitch();
     if (g_latSwitch.bad) FLog("%s is none of auto, off and 1 to %d: ignored", fglat::kLatencySwitch, fglat::kVkd3dLatencyMax);
     if (g_imgSwitch.bad) FLog("%s is none of auto, off and %d to %d: ignored", fglat::kImagesSwitch, fglat::kImagesMin, fglat::kImagesMax);
-    if (!g_fgLog && !raise && !g_capAuto && g_latSwitch.mode != fglat::Fixed && g_imgSwitch.mode == fglat::Off) return;
+    if (!g_fgLog && !raise && !g_capAuto && !g_xefgAsync && g_latSwitch.mode != fglat::Fixed &&
+        g_imgSwitch.mode == fglat::Off)
+        return;
     g_fgWanted = true;
     if (XefgInstallHooks()) return;   // already loaded (it loaded the shim): hook now, not later
     if (!StartModuleRefThread(XefgThread)) FLog("XeFG hook thread not started (%lu)", GetLastError());

@@ -396,10 +396,13 @@ void StartXellHook()
             else g_capUs = 0, g_capBad = true;
         }
     }
+    // XeSS-FG's Present on a thread of the shim (XefgAnswers.cpp) is not part of the low latency: it is read before the
+    // return below, which leaves the XeLL hooks out while the low latency is off (it needs XeSS-FG's hooks only,
+    // StartXefgHook)
+    if (GetEnvironmentVariableA("IGDEXT_XEFG_ASYNC", b, sizeof(b)) > 0 && atoi(b)) g_xefgAsync = true;
     if (!g_fixCap && !g_log && !g_capUs && !g_capAuto) return;
     if (GetEnvironmentVariableA("IGDEXT_XELL_CHECK", b, sizeof(b)) > 0 && !atoi(b)) g_pace.chk.on = false;
     if (GetEnvironmentVariableA("IGDEXT_XELL_POLLS", b, sizeof(b)) > 0 && !atoi(b)) g_polls = false;
-    if (GetEnvironmentVariableA("IGDEXT_XEFG_ASYNC", b, sizeof(b)) > 0 && atoi(b)) g_xefgAsync = true;
     // the same line as in ffx_xefg.log (the FSR routes)
     XLog("low latency (IGDEXT_XELL_CAP): %s; the game's questions to the swap chain answered %s%s",
          g_capAuto ? "auto, the game's frames are held back in xellSleep" : g_capUs ? "XeLL's fixed cap" : g_capBad ? "off (not off, auto[:ms] or 0..1000000 us)" : "off",
