@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Fri, 11 Dec 2026 09:05:19 +0900
+Subject: [PATCH] anv: the built-in defaults keep their conditions in a build
+ without xmlconfig
+
+The built-in configuration of the series holds only where Jay compiles the
+shaders, and its constants part only for a device whose VM has a scratch
+page (anv_physical_device_init_drirc() parses the options a second time
+with what holds). A build without xmlconfig does not use that
+configuration: its defaults for vkd3d are the entries of
+00-anv-defaults.conf, compiled in, and those held on every device, so in
+such a build (the xess-xmx package's, -Dxmlconfig=disabled) neither
+condition did anything. ANV_PERF_LOG=1 for the engine vkd3d on an Arc
+B390:
+
+  INTEL_DEBUG=no-jay or anv_disable_jay=true: jay=false and the whole set
+  on, so the brw compiler got what was only ever compiled and run with Jay
+  (Mesa's own entries set anv_disable_jay for Monster Hunter Stories 3);
+  anv_enable_scratch_page=false: scratch_page=false and the four
+  anv_push_pointer_* options on.
+
+Such a build now leaves out what the built-in configuration leaves out:
+each of those options gets the value it has without any configuration,
+that of its environment variable when that is set. Mesa's own entries for
+the promotion (anv_promote_cbv_to_push_buffers and
+anv_enable_push_pointer_promotion for the engines vkd3d and DXVK) stay, as
+the files do in a build that reads them. anv gets WITH_XMLCONFIG from
+Meson for this.
+
+Where Jay compiles the shaders and the VM has a scratch page nothing
+changes; that is the default on Xe2 and Xe3 (anv_enable_scratch_page is
+true unless it is set otherwise).
+
+Downstream only (xess-xmx performance series), not for upstream.
+---
+ src/intel/vulkan/00-anv-defaults.conf  |  6 +++++-
+ src/intel/vulkan/anv_physical_device.c | 28 +++++++++++++++++++++++++-
+ src/intel/vulkan/meson.build           |  1 +
+ 3 files changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/vulkan/00-anv-defaults.conf b/src/intel/vulkan/00-anv-defaults.conf
+index 2e6bbe12..fa5a6256 100644
+--- a/src/intel/vulkan/00-anv-defaults.conf
++++ b/src/intel/vulkan/00-anv-defaults.conf
+@@ -99,7 +99,11 @@
+              anv_promote_cbv_to_push_buffers and
+              anv_enable_push_pointer_promotion, as a built-in configuration
+              (anv_physical_device.c), because a build with xmlconfig reads the
+-             files of the system's Mesa, not this one. -->
++             files of the system's Mesa, not this one. A build without
++             xmlconfig compiles these entries in and holds them to the
++             conditions of the built-in configuration: none of them where
++             Jay does not compile the shaders, and only
++             anv_shader_tune_defaults without a scratch page. -->
+         <engine engine_name_match="vkd3d">
+             <option name="anv_push_pointer_keep_threads" value="true" />
+             <option name="anv_push_pointer_optimal_ranges" value="true" />
+diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+index 37ef0a3b..266f4f58 100644
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -92,7 +92,8 @@ anv_drirc_shader_cb(const void *hash_data,
+  * configuration file and the environment variable of an option override
+  * them. They cannot be left to 00-anv-defaults.conf: the driver reads the
+  * files of the system's Mesa, which need not be this one. That file has the
+- * same options, for a build without xmlconfig.
++ * same options, for a build without xmlconfig, which compiles it in and
++ * holds its entries to the same conditions (anv_physical_device_init_drirc()).
+  *
+  * anv_shader_tune_defaults changes what the compiler makes of a shader and
+  * adds no read of memory. The other six make the command streamer and, with
+@@ -187,10 +188,35 @@ anv_physical_device_init_drirc(struct anv_physical_device *device)
+       !anv_physical_device_wants_scratch_page(device) ? builtin_tune :
+       builtin_all;
+    if (device->drirc_status == VK_SUCCESS && builtin != builtin_all) {
++#if WITH_XMLCONFIG
+       driDestroyOptionCache(&device->drirc.options);
+       driDestroyOptionInfo(&device->drirc.available_options);
+       params.builtinConfig = builtin;
+       anv_parse_dri_options(&device->drirc, &params);
++#else
++      /* A build without xmlconfig does not use the built-in configuration:
++       * its defaults are the entries of 00-anv-defaults.conf, compiled in,
++       * and those hold on every device. Leave out what the built-in
++       * configuration leaves out here: such an option gets the value it has
++       * without any configuration, that of its environment variable when
++       * that is set. Mesa's own entries for the promotion
++       * (anv_promote_cbv_to_push_buffers, anv_enable_push_pointer_promotion)
++       * stay, as the files of a build that reads them do.
++       */
++      const driOptionCache *unconfigured = &device->drirc.available_options;
++      device->drirc.perf.push_pointer_keep_threads =
++         driQueryOptionb(unconfigured, "anv_push_pointer_keep_threads");
++      device->drirc.perf.push_pointer_optimal_ranges =
++         driQueryOptionb(unconfigured, "anv_push_pointer_optimal_ranges");
++      device->drirc.perf.push_pointer_block_loads =
++         driQueryOptionb(unconfigured, "anv_push_pointer_block_loads");
++      device->drirc.perf.push_pointer_hoist_loads =
++         driQueryOptionb(unconfigured, "anv_push_pointer_hoist_loads");
++      if (builtin == NULL) {
++         device->drirc.perf.shader_tune_defaults =
++            driQueryOptionb(unconfigured, "anv_shader_tune_defaults");
++      }
++#endif
+    }
+ 
+    if (device->drirc_status != VK_SUCCESS) {
+diff --git a/src/intel/vulkan/meson.build b/src/intel/vulkan/meson.build
+index 8981c877..3a651c31 100644
+--- a/src/intel/vulkan/meson.build
++++ b/src/intel/vulkan/meson.build
+@@ -7,6 +7,7 @@ anv_flags = [
+   no_override_init_args,
+   sse2_args,
+   soong_compat_c_args,
++  c_xmlconfig_arg,
+ ]
+ 
+ anv_cpp_flags = [
+-- 
+2.53.0
+
