@@ -353,6 +353,9 @@ ok "launch: the package's ICD first" grep -q "^VK_DRIVER_FILES=$PKG/run/intel_ic
 ok "launch: kernel folder (a path with a space)" line "$O/launch" "ANV_CM_KERNEL_DIR=$PKG/kernels"
 ok "launch: compile script" line "$O/launch" "ANV_CM_HELPER=$PKG/tools/cm-compile.sh"
 ok "launch: the shim's folder" line "$O/launch" 'INTC_ALT_DRIVER_EXTENSIONS_PATH=C:\windows\system32\driverstore\filerepository\igd_faux.inf_1'
+ok "launch: the Intel vendor id" line "$O/launch" "force_vk_vendor=0"
+ok "xmx-launch.sh after force_vk_vendor=-1" run "$O/launch2" env XMX_CONF="$CONF" force_vk_vendor=-1 bash "$PKG/xmx-launch.sh" env
+ok "launch: a force_vk_vendor given before the wrapper wins over the block" line "$O/launch2" "force_vk_vendor=-1"
 no "enable.sh without a game" run "$O/enable2" bash "$PKG/enable.sh"
 ok "disable.sh" run "$O/disable" env XMX_PREFIX="$OTHER" XMX_CONF="$CONF" bash "$PKG/disable.sh"
 ok "disable: shim gone" test ! -e "$OTHER/$FAUX/igdext64.dll"
