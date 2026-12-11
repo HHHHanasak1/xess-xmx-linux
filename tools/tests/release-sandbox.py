@@ -18,7 +18,7 @@ import os, shutil, subprocess, sys, tempfile, zipfile
 TREE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # binary -> (what every build of it has, what only its debug build has)
 BINARIES = {
-    "igdext64.dll": (b"MZ igdext", b"IGDEXT_XELL_PROBE"),
+    "igdext64.dll": (b"MZ C:\\igdext_trace.log", b"IGDEXT_XELL_PROBE"),
     "dx11bridge/libxess_dx11.dll": (b"MZ [xess-dx11]", b"XESS_DX11_DUMP"),
     "ffxfg/amd_fidelityfx_framegeneration_dx12.dll": (b"MZ ffx_xefg start", b"FFX_XEFG_TRACE"),
     "ffxfg/amd_fidelityfx_upscaler_dx12.dll": (b"MZ ffx_xess start", b"FFX_XESS_JITTER"),
@@ -133,7 +133,7 @@ def main():
     # 5. another file under a borrowed name
     builds(sb, False)
     foreign = dict(OWN)
-    foreign.update({rel: base for rel, (base, mark) in BINARIES.items() if rel != "igdext64.dll"})
+    foreign.update({rel: base for rel, (base, mark) in BINARIES.items()})
     for rel in ("lib/mesa-26.3.2/libvulkan_intel.so", "lib/mesa-stock-26.3.2/libvulkan_intel.so",
                 "lib/active"):
         del foreign[rel]   # in a driver only the mark of the performance series is looked for (part 6)
