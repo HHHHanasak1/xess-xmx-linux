@@ -189,7 +189,7 @@ static void STDMETHODCALLTYPE HookEcl(ID3D12CommandQueue* q, UINT n, ID3D12Comma
         }
     } traceEcl{tr::g_on ? Qpc() : 0, q, n};
 #endif
-    if (!t_ownSubmit && q == g_timedQueue.load() && g_wantFrameStart.exchange(false)) {
+    if (!t_ownSubmit && !t_eclSpan && q == g_timedQueue.load() && g_wantFrameStart.exchange(false)) {
         std::lock_guard<std::mutex> tl(g_timedLock);
         ScState* st = g_timedSc.load();
         if (st) {
@@ -328,9 +328,10 @@ uint32_t BeforePresent(ScState* st)
 
 // `id` is what BeforePresent returned: a prepare for the next frame may have changed st->frameId during the present.
 // `tEnd`: when the proxy's Present returned; `blockMs`: how long the frame was held up in front of it, `first`: when
-// its first work was submitted (LatHold).
+// its first work was submitted, `start`: when the frame started (LatHold). `handedOver`: on our thread
+// (FFX_XEFG_ASYNC), where the game's Present already noted the start of its next frame (FrameStarts).
 void AfterPresent(ScState* st, uint32_t id, HRESULT hr, UINT sync, UINT flags, uint64_t tEnd, float blockMs,
-                         uint64_t first)
+                  uint64_t first, uint64_t start, bool handedOver)
 {
     uint32_t next;
     uint64_t presents;
@@ -364,12 +365,12 @@ void AfterPresent(ScState* st, uint32_t id, HRESULT hr, UINT sync, UINT flags, u
             st->capFreqN++;
         }
     }
-    if (g_capAuto && g_timedQueue.load() == st->queue)
+    if (!handedOver && g_capAuto && g_timedQueue.load() == st->queue)
         g_wantFrameStart = true;   // the game's next submission starts the next frame on the GPU (HookEcl)
     // The low latency: the game stays here until its next frame should start. Then the frame latency waitable object
     // is released (a game that waits on it starts there) and the frame starts for XeLL: its sleep (XeLL's own
     // interval, if one is set) and SIMULATION_START.
-    const float held = LatHold(st, tEnd, blockMs, first, SUCCEEDED(hr));
+    const float held = LatHold(st, tEnd, blockMs, first, start, SUCCEEDED(hr));
     FrameDone(st, hr);
     uint64_t t0 = Qpc();
     XellStartFrame(st, next);
@@ -410,7 +411,22 @@ void AfterPresent(ScState* st, uint32_t id, HRESULT hr, UINT sync, UINT flags, u
         if (st->tFrame.size() >= 300)
             TimesReport(st);
     }
+    if (!handedOver)
+        FrameStarts(st, false);   // the game's next frame starts when this returns
+}
+
+// The game's next frame starts: its first submission is the next one noted (LatHold) and its start is now; with
+// `gpuToo` its next submission also starts the frame on the GPU (FFX_XEFG_CAP=auto, HookEcl), which AfterPresent
+// arranges itself before the low latency's wait. With FFX_XEFG_ASYNC the game's Present calls it when it hands the
+// frame over to our thread (FgSwapChain::DoPresent): the game records its next frame from there on, so a start noted
+// when our thread is through would come late and lose the frame's first submission. (A game that waited on our
+// waitable object there would start when our thread releases it, in FrameDone; Resident Evil 4 asks for the object but
+// does not wait on it.)
+void FrameStarts(ScState* st, bool gpuToo)
+{
+    if (gpuToo && g_capAuto && g_timedQueue.load() == st->queue)
+        g_wantFrameStart = true;
     if (g_latQueue.load() == st->queue)
         g_latFirstSubmit = 0;
-    st->frameStart = Qpc();   // the game's next frame starts when this returns
+    st->frameStart = Qpc();
 }

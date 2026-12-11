@@ -313,8 +313,8 @@ struct ScState {
         std::atomic<uint64_t> signalled{0};
         std::atomic<uint64_t> doneAt[16];   // when the GPU reached value v (QPC), at [v % 16]; 0 = not yet
     } latGpu;
-    // when the game's frame began: the last return of Present to the game, or of a call of the game into the swap
-    // chain that waited there
+    // when the game's frame began: the last return of Present to the game (with FFX_XEFG_ASYNC: where it handed the
+    // frame over), or of a call of the game into the swap chain that waited there
     std::atomic<uint64_t> frameStart{0};
     // What the game asks of the swap chain every frame, answered as of its last Present call (IGDEXT_XELL_POLLS, see
     // "Low latency" in ffx_xefg_lowlat.cpp): the frame statistics, and the support of the color spaces it asked about
@@ -420,7 +420,8 @@ void OflowTag(ScState* st, uint32_t id, bool reset, float frameTimeMs);
 bool HookEclVt(ID3D12CommandQueue* queue);
 uint32_t BeforePresent(ScState* st);
 void AfterPresent(ScState* st, uint32_t id, HRESULT hr, UINT sync, UINT flags, uint64_t tEnd, float blockMs,
-                  uint64_t first);
+                  uint64_t first, uint64_t start, bool handedOver);
+void FrameStarts(ScState* st, bool gpuToo);
 // ffx_xefg_cap.cpp
 int GpuFreqMhz();
 void CapAdjust(ScState* st);
@@ -431,7 +432,7 @@ bool PaceStop(ScState* st);
 void LatGpuStart(ScState* st);
 bool LatGpuStop(ScState* st);
 void LatGpuSignal(ScState* st);
-float LatHold(ScState* st, uint64_t tEnd, float blockMs, uint64_t first, bool ok);
+float LatHold(ScState* st, uint64_t tEnd, float blockMs, uint64_t first, uint64_t start, bool ok);
 // ffx_xefg_shown.cpp
 void HookFactory();
 #ifdef FFXFG_DEBUG
@@ -464,7 +465,7 @@ struct FgSwapChain final : IDXGISwapChain4 {
         DXGI_PRESENT_PARAMETERS pp = {};
         uint32_t id = 0;
         float blockMs = 0;
-        uint64_t first = 0, n = 0;
+        uint64_t first = 0, start = 0, n = 0;
     };
     std::thread asyncThread;
     std::mutex asyncLock;
@@ -482,7 +483,7 @@ struct FgSwapChain final : IDXGISwapChain4 {
     void AsyncStop();
     void AsyncRun();
     HRESULT PresentNow(UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* pp, bool one, uint32_t id, float blockMs,
-                       uint64_t first, uint64_t n);
+                       uint64_t first, uint64_t start, uint64_t n);
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override;

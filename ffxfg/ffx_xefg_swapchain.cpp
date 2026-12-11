@@ -111,6 +111,7 @@ HRESULT FgSwapChain::DoPresent(UINT sync, UINT flags, const DXGI_PRESENT_PARAMET
     // XeSS-FG's presentation thread is inside a Present of the real swap chain this waits for it, as the proxy's
     // Present below would: a frame held up in front of its present, as far as the low latency is concerned.
     const uint64_t first = g_latQueue.load() == st->queue ? g_latFirstSubmit.load() : 0;
+    const uint64_t start = st->frameStart.load();   // this frame's start (LatHold), before the next one's is noted
     float blockMs = 0;
     if (g_pollCache && st->xefgEnabled && st->lat.abTurn != 0)
         blockMs = PollAnswers();
@@ -153,13 +154,18 @@ HRESULT FgSwapChain::DoPresent(UINT sync, UINT flags, const DXGI_PRESENT_PARAMET
             }
             Log("FFX_XEFG_ASYNC (ms): game waited %s | game frame %s | proxy Present %s", s[0], s[1], s[2]);
         }
-        asyncJob = AsyncJob{sync, flags, one, pp != nullptr, pp ? *pp : DXGI_PRESENT_PARAMETERS{}, id, blockMs, first, n};
+        asyncJob = AsyncJob{sync, flags, one, pp != nullptr, pp ? *pp : DXGI_PRESENT_PARAMETERS{}, id, blockMs, first,
+                            start, n};
         asyncIndex = (cur + 1) % asyncBuffers;
         asyncIndexValid = true;
         asyncHave = asyncBusy = true;
         if (!asyncThread.joinable())
             asyncThread = std::thread([this] { AsyncRun(); });
         asyncCv.notify_all();
+        // The game goes on with its next frame from here, while our thread is still in the proxy's Present: that
+        // frame's start, its first submission and the start of its GPU time are noted from now (FrameStarts), not
+        // when our thread is through (AfterPresent)
+        FrameStarts(st, true);
         TR(tr::g_presRet = Qpc());   // the stack sampler: the game's frame starts here
         return asyncHr;   // the last present's result: an error shows one frame late
     }
@@ -167,12 +173,12 @@ HRESULT FgSwapChain::DoPresent(UINT sync, UINT flags, const DXGI_PRESENT_PARAMET
         std::lock_guard<std::mutex> lk(asyncLock);
         asyncIndexValid = false;
     }
-    return PresentNow(sync, flags, pp, one, id, blockMs, first, n);
+    return PresentNow(sync, flags, pp, one, id, blockMs, first, start, n);
 }
 
 // The proxy's Present and what follows it: on the game's thread, or on ours (FFX_XEFG_ASYNC)
 HRESULT FgSwapChain::PresentNow(UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* pp, bool one, uint32_t id,
-                                float blockMs, uint64_t first, uint64_t n)
+                                float blockMs, uint64_t first, uint64_t start, uint64_t n)
 {
     (void)n;
     TR(tr::GpuMarkSignal(st->gpu1, st->queue, n); tr::Put(tr::PX_CALL, id, n));
@@ -207,7 +213,7 @@ HRESULT FgSwapChain::PresentNow(UINT sync, UINT flags, const DXGI_PRESENT_PARAME
         blockMs += std::max(0.0f, QpcMs(span[0], span[1]) - kLatSpanMs);
     else
         blockMs += std::max(0.0f, QpcMs(st->tStart, tEnd) - kLatPresentMs);
-    AfterPresent(st, id, hr, sync, flags, tEnd, blockMs, first);
+    AfterPresent(st, id, hr, sync, flags, tEnd, blockMs, first, start, onWorker);
 #ifdef FFXFG_DEBUG
     tr::g_seq++;
     tr::Put(tr::GP_RET, (uint64_t)(QpcMs(tEnd, Qpc()) * 1000.0f), n, (uint16_t)std::min(blockMs * 100.0f, 65535.0f));
@@ -258,7 +264,8 @@ void FgSwapChain::AsyncRun()
             asyncHave = false;
         }
         const uint64_t p0 = Qpc();
-        const HRESULT hr = PresentNow(j.sync, j.flags, j.havePp ? &j.pp : nullptr, j.one, j.id, j.blockMs, j.first, j.n);
+        const HRESULT hr = PresentNow(j.sync, j.flags, j.havePp ? &j.pp : nullptr, j.one, j.id, j.blockMs, j.first,
+                                      j.start, j.n);
         const float pms = QpcMs(p0, Qpc());
         const UINT now = sc->GetCurrentBackBufferIndex();
         {
