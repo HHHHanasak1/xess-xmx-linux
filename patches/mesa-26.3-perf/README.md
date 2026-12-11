@@ -11,13 +11,13 @@ The driver carries its defaults inside the library. The package builds it, as al
 | Part | Default | Holds when |
 |---|---|---|
 | Code generation | as `INTEL_SHADER_TUNE=all:idx:vrtretry:pack` and `INTEL_JAY_NO_SIMD32_MRT=1` (driconf option `anv_shader_tune_defaults=true`) | the application's engine name is `vkd3d`; Jay compiles the shaders (Xe2, Xe3; not with `INTEL_DEBUG=no-jay` or `anv_disable_jay`); vertex, tessellation, geometry, fragment and compute shaders |
-| Constants | `anv_promote_cbv_to_push_buffers`, `anv_push_pointer_keep_threads`, `anv_push_pointer_optimal_ranges`, `anv_push_pointer_block_loads`, `anv_push_pointer_hoist_loads` = `true` | the same, and the device's VM has a scratch page (`anv_enable_scratch_page`, Mesa's own default), because this part reads memory ahead of the shader |
+| Constants | `anv_promote_cbv_to_push_buffers`, `anv_push_pointer_keep_threads`, `anv_push_pointer_optimal_ranges`, `anv_push_pointer_block_loads`, `anv_push_pointer_hoist_loads` = `true` | the same, and the device's VM has a scratch page (`anv_enable_scratch_page`, Mesa's own default), because this part reads memory ahead of the shader (the first is also Mesa's own default for `vkd3d` and `DXVK`, without these conditions) |
 
-For every other application (DXVK, native Vulkan, a game's launcher) and on every other GPU generation the build compiles as Mesa 26.3.2 does.
+For every other application (DXVK, native Vulkan, a game's launcher) and on every other GPU generation the build compiles as the unpatched build does.
 
 * **`idx`** is `andnot`, `shradd` and `oradd` together: three rewrites of index arithmetic, each exact for every input (0002 to 0004).
 * **`pack`** recognises a quantise-and-pack sequence through signed value ranges and turns it into an xor (0006).
-* **`vrtretry`** compiles a shader that is left with one SIMD variant above 96 registers once more for the next smaller register file. The second compile never spills (it fails instead), and its result is kept only if the compiler's estimate of threads per cycle is higher (0005).
+* **`vrtretry`** compiles a shader that is left with one SIMD variant above 96 registers again for each smaller register file, down to 96, as long as it fits. Such a compile never spills (it fails instead, and the retries end there), and its result is kept only if the compiler's estimate of threads per cycle is higher than that of the one kept so far (0005).
 * **`INTEL_JAY_NO_SIMD32_MRT=1`** makes no 32-wide variant for a fragment shader with more than one colour output (0007).
 * **The constants part** turns on Mesa 26.3's promotion of root constant buffers to push buffers, which Mesa 26.3.2's own defaults turn on for vkd3d-proton as well (so the package's unpatched driver promotes them too), and refines it: fewer constants are promoted where their registers would cost the shader EU threads or a SIMD variant (0012, 0016, 0018), the pushed ranges are the ones that remove the most loads (0017), and what is not promoted is loaded by 64-byte blocks, once, ahead of the branches and loops that read it (0014). Mesa 26.3.2 promotes pointers in the push constants to push buffers only with its new driconf option `anv_enable_push_pointer_promotion` (upstream `0d46ecae`), which its own defaults turn on for the engines `vkd3d` and `DXVK`, so for vkd3d-proton nothing changes against 26.3.1. The series follows it: 0017 counts loads through such pointers for its ranges only where the option is on, as Mesa's own choice of ranges does, and the built-in configuration of 0023 turns it on for `vkd3d` with the five options of the Constants row.
 
@@ -49,12 +49,12 @@ Every switch is an environment variable of the game (`<name>=<value> %command%`)
 | 0002 `andnot` | `nir_opt_algebraic`: `a - (a & b)` becomes `a & ~b` | test series (02) | `idx` or `andnot` |
 | 0003 `shradd` | `nir_opt_uub`: a constant addend moves out of an unsigned shift when it cannot carry | test series (03) | `idx` or `shradd` |
 | 0004 `oradd` | `nir_opt_uub`: an OR with a constant of disjoint bits becomes an addition where every user adds or shifts | test series (04) | `idx` or `oradd` |
-| 0005 `vrtretry` | Jay: one more compile for the next smaller register file, kept when it does not spill and the estimate is higher | test series (05) | `vrtretry` (Xe3) |
+| 0005 `vrtretry` | Jay: one more compile for each smaller register file down to 96 registers while it fits without spilling, kept when the estimate is higher | test series (05) | `vrtretry` (Xe3) |
 | 0006 `pack` | `nir_opt_uub`: signed value ranges for clamps and sign bits | test series (06) | `pack` |
 | 0007 several colour outputs | Jay: no SIMD32 variant for a fragment shader with more than one colour output | test series (12) | `INTEL_JAY_NO_SIMD32_MRT=1` |
 | 0008 cache key | `JAY_DEBUG` and `INTEL_THREADS_PER_EU_*` become part of the shader cache key | test series (18) | always (the key changes only while one of them is set) |
 | 0009 report | One line with the environment switches (rewritten by 0024) | test series (19) | a switch is set |
-| 0010 exact alignment | `anv_nir_realign_cbv` gives a load through a root CBV pointer its real offset inside the 256-byte alignment | test series (20) | `anv_push_pointer_exact_alignment`, or any of the four options below (0019) |
+| 0010 exact alignment | `anv_nir_realign_cbv` gives a load through a root CBV pointer its real offset inside the 256-byte alignment | test series (20) | `anv_push_pointer_exact_alignment`, or `anv_push_pointer_keep_threads`, `anv_push_pointer_optimal_ranges` or `anv_push_pointer_block_loads` (0019) |
 | 0011 statistics | Jay reports the register demand and the pushed registers in the pipeline statistics | test series (21) | always (two more statistics rows, no code change) |
 | 0012 `keep_threads` | Fewer pointers are promoted to push buffers when their registers cost the shader EU threads | test series (22) | `anv_push_pointer_keep_threads` (Xe3) |
 | 0013 pushable pointers | Stricter test of which pointer can be promoted | test series (23) | with the promotion |
@@ -63,7 +63,7 @@ Every switch is an environment variable of the game (`<name>=<value> %command%`)
 | 0016 SIMD variants | A SIMD variant is not lost to the promoted constants either | test series (26) | `anv_push_pointer_keep_threads` (Xe3) |
 | 0017 `optimal_ranges` | The pushed ranges are chosen so that they remove the most loads within the hardware's and the registers' limits; with a scratch page a range may bridge bytes the shader does not read | test series (27) | `anv_push_pointer_optimal_ranges` |
 | 0018 fewer compiles | The compile without speculative loads is repeated only when it can help | test series (28) | `anv_push_pointer_keep_threads` |
-| 0019 implied alignment | Each of the options turns on the exact alignment of 0010 | test series (29) | as 0010 |
+| 0019 implied alignment | Each of `keep_threads`, `optimal_ranges` and `block_loads` turns on the exact alignment of 0010 (`hoist_loads` acts only with `block_loads`) | test series (29) | as 0010 |
 | 0020 driconf file | `00-anv-defaults.conf`: the four options for engine `vkd3d` (compiled into the package's build, which is made with `-Dxmlconfig=disabled`; a build that reads driconf files reads it only where the system's Mesa is this build) | test series (31) | the package's build; a system with this file |
 | 0021 built-in configuration | `xmlconfig`: a driconf document handed in by the driver is parsed in front of the files | new | used by 0023 in a build that reads driconf files (not the package's) |
 | 0022 stages | Block loads and hoisted loads only in the stages they were compiled and run in: vertex to fragment, and compute (not task or mesh) | new | with 0014's options |
