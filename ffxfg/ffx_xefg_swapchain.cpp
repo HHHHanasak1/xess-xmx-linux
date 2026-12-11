@@ -131,43 +131,59 @@ HRESULT FgSwapChain::DoPresent(UINT sync, UINT flags, const DXGI_PRESENT_PARAMET
             Log("FFX_XEFG_ASYNC: the proxy's Present runs on its own thread (%u buffers)", asyncBuffers);
         }
         const UINT cur = sc->GetCurrentBackBufferIndex();
-        std::lock_guard<std::mutex> lk(asyncLock);
-        // FFX_XEFG_TIMES, every 300 frames: how long the game waited for the frame before, its frame time (Present to
-        // Present), and how long our thread spent in the proxy's Present
-        const uint64_t now = Qpc();
-        if (g_times && asyncLastCall) {
-            asyncStats[0].push_back(asyncWaitMs);
-            asyncStats[1].push_back(QpcMs(asyncLastCall, now));
-        }
-        asyncLastCall = now;
-        if (g_times && asyncStats[0].size() >= 300) {
-            char s[3][96];
-            for (int k = 0; k < 3; k++) {
-                auto& v = asyncStats[k];
-                std::sort(v.begin(), v.end());
-                double sum = 0;
-                for (float x : v)
-                    sum += x;
-                snprintf(s[k], sizeof s[k], "mean %.2f p50 %.2f p90 %.2f", v.empty() ? 0.0 : sum / v.size(),
-                         v.empty() ? 0.0f : v[v.size() / 2], v.empty() ? 0.0f : v[v.size() * 9 / 10]);
-                v.clear();
+        // held up in front of its present (LatHold): here that is the wait for the frame before as well
+        blockMs += asyncWaitMs;
+        HRESULT last;
+        {
+            std::lock_guard<std::mutex> lk(asyncLock);
+            // FFX_XEFG_TIMES, every 300 frames: how long the game waited for the frame before, its frame time
+            // (Present to Present), and how long our thread spent in the proxy's Present
+            const uint64_t now = Qpc();
+            if (g_times && asyncLastCall) {
+                asyncStats[0].push_back(asyncWaitMs);
+                asyncStats[1].push_back(QpcMs(asyncLastCall, now));
             }
-            Log("FFX_XEFG_ASYNC (ms): game waited %s | game frame %s | proxy Present %s", s[0], s[1], s[2]);
+            asyncLastCall = now;
+            if (g_times && asyncStats[0].size() >= 300) {
+                char s[3][96];
+                for (int k = 0; k < 3; k++) {
+                    auto& v = asyncStats[k];
+                    std::sort(v.begin(), v.end());
+                    double sum = 0;
+                    for (float x : v)
+                        sum += x;
+                    snprintf(s[k], sizeof s[k], "mean %.2f p50 %.2f p90 %.2f", v.empty() ? 0.0 : sum / v.size(),
+                             v.empty() ? 0.0f : v[v.size() / 2], v.empty() ? 0.0f : v[v.size() * 9 / 10]);
+                    v.clear();
+                }
+                Log("FFX_XEFG_ASYNC (ms): game waited %s | game frame %s | proxy Present %s", s[0], s[1], s[2]);
+            }
+            asyncJob = AsyncJob{sync, flags, one, pp != nullptr, pp ? *pp : DXGI_PRESENT_PARAMETERS{}, id, blockMs,
+                                first, start, n};
+            asyncIndex = (cur + 1) % asyncBuffers;
+            asyncIndexValid = true;
+            asyncHave = asyncBusy = true;
+            if (!asyncThread.joinable())
+                asyncThread = std::thread([this] { AsyncRun(); });
+            last = asyncHr;   // the last present's result: an error shows one frame late
         }
-        asyncJob = AsyncJob{sync, flags, one, pp != nullptr, pp ? *pp : DXGI_PRESENT_PARAMETERS{}, id, blockMs, first,
-                            start, n};
-        asyncIndex = (cur + 1) % asyncBuffers;
-        asyncIndexValid = true;
-        asyncHave = asyncBusy = true;
-        if (!asyncThread.joinable())
-            asyncThread = std::thread([this] { AsyncRun(); });
         asyncCv.notify_all();
+        // The low latency's wait (LatHold works it out on our thread after the proxy's Present of the frame before):
+        // here, where the game's next frame would start, outside the lock, so that our thread can take the frame
+        float held = 0;
+        const float hold = st->lat.asyncHold.load();
+        if (hold >= 0.05f) {
+            const uint64_t h0 = Qpc();
+            WaitUntil(h0 + (uint64_t)(hold * (double)g_qpf.QuadPart / 1000.0), st->lat.asyncLateMs);
+            held = QpcMs(h0, Qpc());
+        }
+        st->lat.asyncHeld = held;
         // The game goes on with its next frame from here, while our thread is still in the proxy's Present: that
         // frame's start, its first submission and the start of its GPU time are noted from now (FrameStarts), not
         // when our thread is through (AfterPresent)
         FrameStarts(st, true);
         TR(tr::g_presRet = Qpc());   // the stack sampler: the game's frame starts here
-        return asyncHr;   // the last present's result: an error shows one frame late
+        return last;
     }
     if (g_async) {
         std::lock_guard<std::mutex> lk(asyncLock);
@@ -208,11 +224,14 @@ HRESULT FgSwapChain::PresentNow(UINT sync, UINT flags, const DXGI_PRESENT_PARAME
     TR(tr::Put(tr::PX_RET, (uint64_t)hr, n, 0, tEnd); tr::GpuMarkSignal(st->gpu2, st->queue, n));
     LatGpuSignal(st);
     // what the frame waited inside XeSS-FG's Present: between its first and last submission, or, when they did
-    // not show, the whole call less what it takes without a wait
-    if (span[2] >= 2)
-        blockMs += std::max(0.0f, QpcMs(span[0], span[1]) - kLatSpanMs);
-    else
-        blockMs += std::max(0.0f, QpcMs(st->tStart, tEnd) - kLatPresentMs);
+    // not show, the whole call less what it takes without a wait (on our thread the game does not wait there: its
+    // wait for the frame before is in blockMs already, DoPresent)
+    if (!onWorker) {
+        if (span[2] >= 2)
+            blockMs += std::max(0.0f, QpcMs(span[0], span[1]) - kLatSpanMs);
+        else
+            blockMs += std::max(0.0f, QpcMs(st->tStart, tEnd) - kLatPresentMs);
+    }
     AfterPresent(st, id, hr, sync, flags, tEnd, blockMs, first, start, onWorker);
 #ifdef FFXFG_DEBUG
     tr::g_seq++;
