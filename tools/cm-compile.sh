@@ -15,12 +15,12 @@
 # driver): the kernel does not load its payload from indirect data but expects it in registers, where the layer's
 # prologue puts it. It goes in as an internal option because the embedded -vc-payload options of some kernels replace
 # whatever -options says. CM_MAX_GRF=128 (set by the layer on Xe2, whose unpatched driver runs every thread with 128
-# GRF): the kernel's 256-GRF options (-doubleGRF, -ze-exp-register-file-size other than 128,
-# -ze-opt-large-register-file) are dropped, so ocloc compiles it for 128 GRF. CM_BINDLESS=1 (CM_OUT_DIR path only, set
-# by the layer for vkd3d-proton's VK_EXT_descriptor_heap mode): surfaces and samplers become bindless handles in the
-# cross-thread data, which the layer's prologue fills in; internal options as well (-ze-opt-use-bindless-buffers,
-# -ze-opt-use-bindless-images; with -options -vc-use-bindless-*, a kernel with embedded -vc-payload options kept its
-# binding-table surfaces).
+# GRF, and on Xe3, where the kernels run faster at 128): the kernel's 256-GRF options (-doubleGRF,
+# -ze-exp-register-file-size other than 128, -ze-opt-large-register-file) are dropped, so ocloc compiles it for 128
+# GRF. CM_BINDLESS=1 (CM_OUT_DIR path only, set by the layer for vkd3d-proton's VK_EXT_descriptor_heap mode):
+# surfaces and samplers become bindless handles in the cross-thread data, which the layer's prologue fills in;
+# internal options as well (-ze-opt-use-bindless-buffers, -ze-opt-use-bindless-images; with -options
+# -vc-use-bindless-*, a kernel with embedded -vc-payload options kept its binding-table surfaces).
 set -u
 SPV=$1; OPT=$2; OUT=$3
 case $0 in */*) HERE=${0%/*} ;; *) HERE=. ;; esac

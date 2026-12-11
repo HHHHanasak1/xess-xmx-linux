@@ -325,7 +325,7 @@ compile_one(const struct xmx_dev_info *dev, const char *sdir, const char *name, 
    envp[ne++] = out;
    envp[ne++] = (char *)"CM_NO_LOAD_PAYLOAD=1";
    if (dev->max_grf)
-      envp[ne++] = maxgrf;   /* Xe2: the script drops the kernel's 256-GRF options */
+      envp[ne++] = maxgrf;   /* Xe2, Xe3: the script drops the kernel's 256-GRF options */
    if (dev->bindless)
       envp[ne++] = (char *)"CM_BINDLESS=1";   /* heap mode: surfaces as bindless handles in the cross-thread data */
    char *argv[] = { (char *)"/bin/sh", helper, spv, opt, ignored, NULL };
