@@ -152,7 +152,7 @@ Note: Without `install.sh`, Proton's `user_settings.py` hook is not installed, s
 Use these instead ([frame-generation.md](frame-generation.md), [launch-options.md](launch-options.md#without-the-hook)):
 * `IGDEXT_FORCE_FALLBACK=1` instead of `XESS=dp4a`
 * `IGDEXT_XELL_CAP=off` or `IGDEXT_XELL_CAP=auto:<ms>` instead of `XESS_LL`
-* `IGDEXT_XEFG_ASYNC=1` instead of `XESS_ASYNC=1`, and `FFX_XEFG_ASYNC=0` instead of `XESS_ASYNC=0`
+* `IGDEXT_XEFG_ASYNC=1` and `FFX_XEFG_ASYNC=1` instead of `XESS_ASYNC=1`, and `FFX_XEFG_ASYNC=0` instead of `XESS_ASYNC=0`
 * `IGDEXT_XEFG_LATENCY_FRAMES=off` or `IGDEXT_XEFG_LATENCY_FRAMES=<n>` instead of `XESS_LATENCY_FRAMES`
 * `IGDEXT_TRACE=1 IGDEXT_XELL_LOG=1 IGDEXT_XEFG_LOG=1 XESS_FG_LOG=1` instead of `XESS_LOG=1`
 * `VKD3D_CONFIG=no_staggered_submit` in the launch options of a game with XeSS frame generation, for the staggered submissions
