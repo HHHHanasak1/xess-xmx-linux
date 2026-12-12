@@ -57,8 +57,9 @@
 # 2077's XeSS-FG 1.1.0.19 then crashes at startup, inside libxess_fg.dll; with the SDK's 1.3.1.78 it works.
 # The variables behind them go into Proton's user_settings, which never override one the launch options set themselves.
 # Without any option, while the package's driver or layer is on: the extensions VKD3D_DISABLE_EXTENSIONS must hold
-# (vkd3d_extensions), and no_staggered_submit in VKD3D_CONFIG, so that vkd3d-proton does not submit the game's command
-# lists one at a time where XeSS frame generation's own D3D12 queue shares a Vulkan queue with the game's (vkd3d_config)
+# (vkd3d_extensions), no_staggered_submit in VKD3D_CONFIG, so that vkd3d-proton does not submit the game's command
+# lists one at a time where XeSS frame generation's own D3D12 queue shares a Vulkan queue with the game's (vkd3d_config),
+# and ANV_QUEUE_OVERRIDE=gc=4, a Vulkan queue for each D3D12 direct queue (anv_queues)
 # XESS=latest: while the game runs, each libxess.dll / libxess_fg.dll / libxell.dll in the game folder that is older
 # than the SDK's is renamed to <name>.xmx-orig and replaced by a link to the SDK's file; each libxess_dx11.dll by a link
 # to the package's (dx11bridge/, XeSS for D3D11 on D3D12), with the SDK's libxess.dll added next to it if the game has
@@ -736,8 +737,8 @@ def vkd3d_config(s):
     A game the GPU limits gains nothing and runs 1-2% slower, its GPU clocked lower at the same power (Resident Evil 4
     with OFLOW_FG=1 at 25 W). vkd3d-proton does this itself in Unreal Engine games (Proton Experimental, GE-Proton).
     A value of the launch options gets it added, an empty one stays: VKD3D_CONFIG= %command% turns this off for a
-    game. (ANV_QUEUE_OVERRIDE=gc=4, a Vulkan queue for each D3D12 one, does as much for Cyberpunk but costs GPU time
-    where frame generation runs beside the game: Forza Horizon 6's GPU frame rate 8% lower.)"""
+    game. (anv_queues gives every D3D12 queue a Vulkan queue of its own as well; this still counts where a game has
+    more direct queues than the driver's four, or a value of its launch options keeps the driver's two.)"""
     env = s.env if s else os.environ
     if not env.get("ANV_CM_KERNEL_DIR") and "VK_LAYER_XESS_xmx" not in env.get("VK_LOADER_LAYERS_ENABLE", ""):
         return   # not installed, or session-check.sh switched to the stock drivers for this session
@@ -752,6 +753,27 @@ def vkd3d_config(s):
         say("VKD3D_CONFIG=%s: %s added (VKD3D_CONFIG= turns it off)" % (cur, flag))
     else:
         say("VKD3D_CONFIG=%s is set and cannot be changed here: add %s to it" % (cur, flag))
+
+
+def anv_queues(s):
+    """ANV_QUEUE_OVERRIDE=gc=4 while the package's driver or layer is on: four graphics queues from Mesa's Intel driver
+    instead of two, so that vkd3d-proton gives each D3D12 direct queue a Vulkan queue of its own. A game with more
+    direct queues than two (its own of high priority, XeSS frame generation's) otherwise has the work of one queue
+    wait on the GPU behind the other's; where the game waits for results it reads back in the middle of its frame,
+    the GPU then idles: Death Stranding 2 (three direct queues) at 3x on an Arc B390 at 27 W, GPU busy 89% -> 96%,
+    63.3-63.5 -> 72.4-72.6 fps, latency 49.5 -> 44 ms. Elsewhere within 2%: Forza Horizon 6 (FSR_FG=inject) 110 ->
+    112 fps with a GPU frame rate 5% lower (with a faster CPU profile 112 -> 114), Resident Evil 4 (OFLOW_FG=1)
+    +1.8%, Cyberpunk 2077, Resident Evil Requiem and Black Myth: Wukong the same. The game's contexts then share the
+    render engine, switched after the GPU's time slice of 1 ms: Forza Horizon 6's latency 6-8 ms higher, Wuthering
+    Waves' 1% lows lower. The perf driver gives vkd3d-proton's queues 5 ms (anv_xe_timeslice_us, patch 0027 of
+    patches/mesa-26.3-perf): Forza Horizon 6 at 114 fps with a latency 5-6 ms below that of two queues (76.9-77.8
+    against 82.3-83.1 ms), Wuthering Waves' 1% lows about as with two. A value of the launch options stays as it is,
+    an empty one turns this off for a game: ANV_QUEUE_OVERRIDE= %command%."""
+    env = s.env if s else os.environ
+    if not env.get("ANV_CM_KERNEL_DIR") and "VK_LAYER_XESS_xmx" not in env.get("VK_LOADER_LAYERS_ENABLE", ""):
+        return   # not installed, or session-check.sh switched to the stock drivers for this session
+    if "ANV_QUEUE_OVERRIDE" not in env:
+        SETTINGS["ANV_QUEUE_OVERRIDE"] = "gc=4"
 
 
 def game_folder():
@@ -934,6 +956,7 @@ def main():
     s = proton_session()
     vkd3d_extensions(s)
     vkd3d_config(s)
+    anv_queues(s)
     # SteamOS Game Mode hands the session's environment to Steam through a systemd EnvironmentFile
     # ($XDG_RUNTIME_DIR/gamescope-environment, written with `env`), which drops the backslashes of an unquoted value:
     # install.sh's path then arrives as C:windowssystem32... and XeSS never finds the shim under Proton 11.0
