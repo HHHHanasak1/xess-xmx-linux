@@ -1,4 +1,4 @@
-> This is the README of upstream [dxvk-igdext](https://github.com/GameTechDev/dxvk-igdext), kept for reference: it describes upstream's build, not this project's shim, which is described in [docs/dev/how-it-works.md](../docs/dev/how-it-works.md).
+> This is the README of upstream [dxvk-igdext](https://github.com/GameTechDev/dxvk-igdext), kept for reference: it describes upstream's build, its exports and what they do, not this project's shim, which is described in [docs/dev/how-it-works.md](../docs/dev/how-it-works.md). This project's shim adds D3D12 and XeSS/XeFG/XeLL support to upstream's code and exports 77 entries ([src/dll/Igdext.def](src/dll/Igdext.def)).
 
 # dxvk-igdext
 
@@ -93,7 +93,7 @@ inert stubs (`GetSupportedVersions` reports zero, `CreateDeviceExtensionContext`
 always fails) kept only because `igdext.lib`'s loader requires the export to
 exist at all.
 
-All 38 exports are also listed by name in [Igdext.def](src/dll/Igdext.def),
+All 38 exports are also listed by name in upstream's `src/dll/Igdext.def`,
 the module definition file the linker uses to build the export table.
 
 | Export | Family | Behavior |

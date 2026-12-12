@@ -45,7 +45,7 @@ A panel shows one image per refresh: 144 a second at 144 Hz. With frame generati
 
 * **Above the refresh rate, a higher number is not more images on screen.** What it still says is that the game renders more frames, so the image shown at a refresh is a little newer.
 * **A frame rate limiter at or below the refresh rate loses nothing you can see.** It keeps the generated frames evenly spaced and saves power, which is why the advice above stands.
-* **Frame rates above the refresh rate say little about what the GPU saves.** Measured 2026-12-08, Wuthering Waves, XeSS SR + FG 4x, Arc B390, 144 Hz panel, at 150 to 174 presents a second, with three swap chain images and a frame latency of 3: of the GPU time a change saved, 60 to 70% became frame rate by day and 0 to 40% at night, because the swap chain held the game back ([section 2](#the-swap-chain-under-frame-generation-xess_latency_frames); [performance.md](performance.md), section 4). To compare two settings, use a frame rate below the refresh rate, or the GPU time.
+* **Frame rates above the refresh rate say little about what the GPU saves.** Measured 2026-12-08, Wuthering Waves, XeSS SR + FG 4x, Arc B390, 144 Hz panel, at 150 to 174 presents a second, with three swap chain images and a frame latency of 3: a change that took 3.85% off the GPU time per present (the layer's three modes) raised the frame rate by 3.3% by day and by about 1% at night, because the swap chain held the game back ([section 2](#the-swap-chain-under-frame-generation-xess_latency_frames); [performance.md](performance.md), section 4). To compare two settings, use a frame rate below the refresh rate, or the GPU time.
 
 ---
 
@@ -87,7 +87,7 @@ The switches for ruling out one part of the low latency when debugging (`IGDEXT_
 
 **Log lines.** They are the same on every path. A game's own XeSS-FG writes them to `C:\igdext_xell.log` inside the game's prefix (with `XESS_LOG=1`, or `IGDEXT_XELL_LOG=1` alone). The FSR routes and `OFLOW_FG` write them to `ffx_xefg.log` in the game's folder, next to the frame generation DLL ([section 6](#6-logs-and-configuration-variables)).
 
-* `low latency (IGDEXT_XELL_CAP): ...` at the start: `auto`, `XeLL's fixed cap` or `off`, and who answers the game's questions.
+* `low latency (IGDEXT_XELL_CAP): ...` at the start: `auto`, `FFX_XEFG_CAP's XeLL interval` (the frame cap of `OFLOW_FG`), `XeLL's fixed cap` or `off`, and who answers the game's questions.
 * `low latency: frames are held back ... (frame generation on ...)` or `low latency: no wait (frame generation off ...)` when frame generation goes on or off.
 * `low latency: waited in N of 300 frames, ... ms each; ... frame ... ms; start -> present end ... ms` every 300 frames: how often and how long frames waited, the frame time, and the latency.
 * `low latency: the wait (... ms) is kept: frame ... ms with it, ... ms without; latency ... ms with it, ... ms without` after a check. A check can also say `may cost frame time ... checked once more`, then `costs frame time` (the wait gets shorter, or pauses) or `does not lower the latency` (the wait pauses).
@@ -116,13 +116,13 @@ Arc B390, SteamOS, 1920x1200, 144 Hz VRR, 2026-11-15. Separate runs, interleaved
 
 ### Present on a Thread of Its Own (`XESS_ASYNC`)
 
-XeSS-FG's `Present` shows a rendered frame's images one after another, spaced for even pacing, and returns only then: for most of a frame at 3x. A game that records its next frame only after `Present` returned then leaves the GPU idle meanwhile. With `XESS_ASYNC=1`, the game's `Present` hands the frame to a thread of its own, which calls XeSS-FG's `Present`, and returns at once; the next `Present` waits until that one is done, so one frame at most is in flight. Meanwhile the game is told the back buffer index the swap chain will have after that `Present`, and a resize, a fullscreen change or a colour space change waits for the frame in flight first. The XeLL markers the game sends during that `Present` go out once it has returned, as they would without the option.
+XeSS-FG's `Present` first waits until its presentation thread is through with the previous frame's images, then presents the first image of this frame itself and returns; at 3x the presentation thread presents the other two (at 2x the game's thread presents both). At 3x that wait can take most of a frame. A game that records its next frame only after `Present` returned then leaves the GPU idle meanwhile. With `XESS_ASYNC=1`, the game's `Present` hands the frame to a thread of its own, which calls XeSS-FG's `Present`, and returns at once; the next `Present` waits until that one is done, so one frame at most is in flight. Meanwhile the game is told the back buffer index the swap chain will have after that `Present`, and a resize, a fullscreen change or a colour space change waits for the frame in flight first. On the FSR routes and with `OFLOW_FG`, the XeLL markers that the frame generation DLL sends for the game during that `Present` go out once it has returned, as they would without the option.
 
 It works on every path. The frame generation DLL (the FSR routes, `OFLOW_FG`) does it by default since 2026-12; `XESS_ASYNC=0` (the hook sets `FFX_XEFG_ASYNC=0`) turns it off there. For the shim (a game's own XeSS-FG) it stays opt-in: `XESS_ASYNC=1` sets `IGDEXT_XEFG_ASYNC=1`.
 
-Arc B390, SteamOS, 1920x1200, 144 Hz VRR, 3x, 2026-11-19, two runs each, interleaved:
+Arc B390, SteamOS, 1920x1200, 144 Hz VRR, 3x, 2026-11-19, two runs each, interleaved. The runs were made before the FSR routes did it by default: "On" is `XESS_ASYNC=1`, "Off" is without it (on the FSR routes now `XESS_ASYNC=0`):
 
-| Game | Without | `XESS_ASYNC=1` |
+| Game | Off | On |
 |---|---|---|
 | Forza Horizon 6, built-in benchmark (`FSR_FG=inject`) | 106 fps, 102 and 97 stutters, the game's latency 86.0 ms | 109 fps, 29 and 36 stutters, 80.1 ms |
 | CONTROL Resonant (`FSR=xess`), 90 s at one spot | 32.2–32.6 ms a frame, p95 34.2–35.1 ms | 32.0–32.1 ms, p95 33.1–33.7 ms |
@@ -131,6 +131,7 @@ Arc B390, SteamOS, 1920x1200, 144 Hz VRR, 3x, 2026-11-19, two runs each, interle
 
 * **Forza Horizon 6** is where it helps: with the frame generation DLL's `FFX_XEFG_TIMES=1`, 5% of the frames took 40 ms or more without it (their images bunch up: in such a frame the longest gap between two shown images is about 100 times the shortest), and none above 31 ms with it. The average frame time drops only from 25.9 to 25.1 ms: the rest of the GPU's idle time is in the game's own frame, not in `Present`.
 * **CONTROL Resonant, Resident Evil Requiem, Cyberpunk 2077** keep the GPU busy all the time (88% and more of its render engine): nothing to gain, and in Cyberpunk 2077, whose `Present` takes only 1–2 ms, the extra thread costs about 1%.
+* **Under a frame cap** it costs latency: the cap's sleep (XeLL's) then runs on that thread after the game's `Present` has returned, so it falls inside the game's next frame, whose `Present` waits for it. Resident Evil 4 with `OFLOW_FG` at 2x (`FFX_XEFG_CAP=auto` caps the real frame rate there), 25 W, 2026-12-11, two runs each: about 42 real fps either way, the 1% low about 1 fps and the 0.1% low about 3 fps higher with it, but the latency figure the frame generation DLL logs (from the game's `Present` returning to the end of its next frame's `Present`) is 29 ms with it against 15–19 ms with `XESS_ASYNC=0`.
 
 **30 fps after enabling frame generation:** A game can pass a 33.3 ms (30 fps) frame cap to XeLL right after it enables frame generation, and clear it only when the pause menu is opened and closed (Wuthering Waves does). The shim's fix replaces any non-zero cap arriving within 1.5 s of enabling frame generation with the previous interval (`IGDEXT_XELL_LOG=1` logs `frame cap ... keeping` lines when this triggers). It is on by default for Wuthering Waves only; `IGDEXT_XELL_FIXCAP=1` applies it in any game.
 
@@ -145,7 +146,7 @@ With XeSS-FG, vkd3d-proton's swap chain can hold the game back in two places, an
 So for a game's own XeSS-FG, the shim changes both by default. It gives vkd3d-proton's swap chain five images in place of three (`VKD3D_SWAPCHAIN_IMAGES=5`), from the moment XeSS-FG creates its swap chain:
 
 * **For the rest of the game's run.** vkd3d-proton reads the number whenever it makes its Vulkan swap chain, the first time at the first `Present` and again after every change of the window or the display mode, so the variable stays set. Every swap chain the game creates from then on has five images, also one without frame generation. Two images are 9 MB each at 1920x1200.
-* **With V-Sync or a frame limiter the images change nothing:** there the frame latency of 3 holds the game before a fourth image is needed. Without either, a game is no longer held near the refresh rate by the wait for an image; it renders what the GPU can, as it does on any other system.
+* **With V-Sync or SteamOS's frame limiter the images change nothing,** as long as the frame latency is 3 there (`XESS_LATENCY_FRAMES=off`, as advised below): it holds the game before a fourth image is needed. Otherwise a game is no longer held near the refresh rate by the wait for an image; it renders what the GPU can, or what its own limiter allows, as it does on any other system.
 * **Not on the FSR routes and not with `OFLOW_FG`:** not measured there. `IGDEXT_XEFG_SWAPCHAIN_IMAGES=5` sets them by hand.
 * **Your own `VKD3D_SWAPCHAIN_IMAGES` decides.** `IGDEXT_XEFG_SWAPCHAIN_IMAGES=off` keeps vkd3d-proton's three.
 
@@ -192,9 +193,9 @@ A DX12 game with FSR 3.1+ (or FSR 4) but no native XeSS can run XeSS instead, on
 * `amd_fidelityfx_upscaler_dx12.dll`: runs FSR upscaling on XeSS super resolution (`libxess.dll`).
 * `amd_fidelityfx_framegeneration_dx12.dll`: runs FSR frame generation on XeSS frame generation (`libxess_fg.dll`) and XeLL (`libxell.dll`).
 
-The game keeps its FSR integration and its menu; nothing hooks into the game.
+The game keeps its FSR integration and its menu; the game's own code is not patched.
 
-**If a game has native XeSS, use its own XeSS instead.** `XESS=auto` does: in a game that ships XeSS frame generation it leaves FSR alone. This route translates the game's FSR calls, and what a game hands to FSR is not always what XeSS works best with: the image can flicker more than with the game's own XeSS (for example, dialog boxes and text with frame generation in Cyberpunk 2077).
+**If a game has XeSS frame generation of its own, use it instead.** `XESS=auto` does: in a game that ships XeSS frame generation it leaves FSR alone. This route translates the game's FSR calls, and what a game hands to FSR is not always what XeSS works best with: the image can flicker more than with the game's own XeSS (for example, dialog boxes and text with frame generation in Cyberpunk 2077).
 
 ### How Different FSR Versions Behave
 
@@ -227,7 +228,7 @@ The game keeps its FSR integration and its menu; nothing hooks into the game.
 
 2. In the game, choose **FSR** upscaling and turn on **FSR frame generation**. The menu still says FSR.
 
-**Cyberpunk 2077 note:** Cyberpunk 2077 has two FSR upscalers: FSR 2, compiled into the game (which stays FSR 2), and "FSR 4", which goes through the FidelityFX DLLs. Because our upscaler DLL reports itself as FSR 4.0.2 and FSR 3.1.5, the "FSR 4" option appears in the menu and runs on XeSS SR. Choose "FSR 4": with FSR 2 upscaling and XeSS-FG at 5x, near and far objects moved at different speeds while turning the camera fast.
+**A game with two FSR upscalers:** with the one compiled into the game (FSR 2, which stays FSR 2) and XeSS-FG at 5x, near and far objects moved at different speeds while turning the camera fast, for example in Cyberpunk 2077. Choose the other one, which goes through the FidelityFX DLLs: it runs on XeSS SR. In Cyberpunk 2077 that is "FSR 4", which appears in the menu because our upscaler DLL reports itself as FSR 4.0.2 and FSR 3.1.5.
 
 **First-launch depth flags:** XeSS-FG is set up when the swap chain is created, before the game's frame generation context reports whether its depth buffer is inverted. The DLL saves the game's flags per executable in `%LOCALAPPDATA%\ffx_xefg\<exe>.flags`; on the very first launch of a game it assumes inverted depth. If the game uses different flags, `ffx_xefg.log` notes `wrong until the game starts again`, and the next launch uses the saved flags.
 
@@ -302,11 +303,11 @@ The SoC is at its power limit in both runs. The second generated frame (3x inste
 
 ## 5. Frame Generation for Any DX12 Game (`OFLOW_FG=1`)
 
-XeSS-FG needs motion vectors and depth, which a game without XeSS or FSR 3.1+ does not provide. With `OFLOW_FG=1`, the package computes motion vectors from the final presented image using FidelityFX optical flow (FidelityFX SDK 1.1.4, linked into `ffxfg/amd_fidelityfx_framegeneration_dx12.dll`) and writes a constant depth texture, similar to driver-level frame generation (AMD Fluid Motion Frames, NVIDIA Smooth Motion). `dxgi.dll` next to the game's executable gives the game an XeSS-FG swap chain.
+XeSS-FG needs motion vectors and depth, which a game without XeSS frame generation or FSR 3.1+ does not provide to it. With `OFLOW_FG=1`, the package computes motion vectors from the final presented image using FidelityFX optical flow (FidelityFX SDK 1.1.4, linked into `ffxfg/amd_fidelityfx_framegeneration_dx12.dll`) and writes a constant depth texture, similar to driver-level frame generation (AMD Fluid Motion Frames, NVIDIA Smooth Motion). `dxgi.dll` next to the game's executable gives the game an XeSS-FG swap chain.
 
 Optical flow is meant for 2x (one generated frame per rendered frame). 3x and higher work with it but are **experimental**.
 
-**If a game has XeSS or FSR 3.1+, use `XESS=auto` instead:** the game's own motion vectors, depth, and HUD-less image are better than optical flow on the final image. If `FSR` or `FSR_FG` is set alongside `OFLOW_FG=1`, `OFLOW_FG` is ignored. Next to `XESS=auto`, `OFLOW_FG=1` is used only in a game that has neither XeSS frame generation nor FSR 3.1+.
+**If a game has XeSS frame generation or FSR 3.1+, use `XESS=auto` instead:** the game's own motion vectors, depth, and HUD-less image are better than optical flow on the final image. If `FSR` or `FSR_FG` is set alongside `OFLOW_FG=1`, `OFLOW_FG` is ignored. Next to `XESS=auto`, `OFLOW_FG=1` is used only in a game that has neither XeSS frame generation nor FSR 3.1+. A game with XeSS upscaling only gets frame generation from `OFLOW_FG=1`, and its XeSS upscaling stays (with `XESS=auto` next to it if its XeSS is older than 2.0.2.68).
 
 ### How to Use `OFLOW_FG=1`
 
@@ -355,7 +356,7 @@ Because generated frames sit between two rendered ones, an uneven rendered frame
 
 ### Limits of `OFLOW_FG=1`
 
-* **Latency:** Generated frames add the wait for the next rendered frame, and XeLL cannot see where the game reads input (the game sends no XeLL simulation markers), so it cannot reduce latency the way it does for a native XeSS game. Below about 50 fps rendered, the game feels as sluggish as its rendered frame rate, however smooth the shown frames look.
+* **Latency:** Generated frames add the wait for the next rendered frame. The game sends no XeLL markers, so nothing measures where its frames start, as XeLL's time stamps do for a game's own XeSS-FG ([section 2](#2-low-latency-with-frame-generation)); the frame cap above keeps the frames from queueing by their GPU time instead. Below about 50 fps rendered, the game feels as sluggish as its rendered frame rate, however smooth the shown frames look.
 * **Low latency:** The frame cap above paces the frames, and the game's questions to the swap chain are answered as on the other paths ([section 2](#2-low-latency-with-frame-generation)). With `FFX_XEFG_CAP=0`, the wait of the FSR routes and its check pace the frames instead. In Resident Evil 4 both give the same frame rate, and the latency differs by less than 1 ms. The cap stays the default, because it also keeps the rendered frames even.
 * **HUD smear:** Because there is no HUD-less image, the HUD is interpolated with the rest of the image; text and fast HUD elements can smear slightly.
 * **Disocclusion wobble:** Where something appears that was hidden in the previous frame, optical flow has nothing to follow, and with no depth buffer either, edges of moving objects can wobble.
@@ -371,7 +372,7 @@ Because generated frames sit between two rendered ones, an uneven rendered frame
 The FSR and optical-flow DLLs write logs for the last run into the game's folder (Steam's file check ignores them):
 
 * `ffx_xess.log` (next to `amd_fidelityfx_upscaler_dx12.dll`, disabled with `FFX_XESS_LOG=0`): logs the `libxess.dll` version, context creation, the quality setting and flags XeSS was initialized with, the first 3 upscale dispatches, and every 600th dispatch.
-* `ffx_xefg.log` (next to `amd_fidelityfx_framegeneration_dx12.dll` / `ffx_xefg_bridge.dll`, disabled with `FFX_XEFG_LOG=0`): logs the upscalers the game's FidelityFX loader offers on this GPU, swap chain parameters, the maximum interpolations XeSS-FG reports and the number set, the first 10 presents (`presented 4` = 4x, with sync interval and flags), the first 5 prepares and every 600th prepare, XeSS-FG warnings, `oflow: GPU time` lines, and `cap auto:` interval changes. The `low latency:` lines say what is on. Every 300 presents, they also give how often and how long the game waited, and the time from frame start to present end.
+* `ffx_xefg.log` (next to `amd_fidelityfx_framegeneration_dx12.dll` / `ffx_xefg_bridge.dll`, disabled with `FFX_XEFG_LOG=0`): logs the upscalers the game's FidelityFX loader offers on this GPU, swap chain parameters, the maximum interpolations XeSS-FG reports and the number set, the first 10 presents (`presented 4` = 4x, with sync interval and flags), the first 5 prepares and every 600th prepare, XeSS-FG warnings, `oflow: GPU time` lines (with `FFX_XEFG_TIMES=1`), and `cap auto:` interval changes. The `low latency:` lines say what is on. Every 300 presents, they also give how often and how long the game waited, and the time from frame start to present end.
 * `dxgi_xefg.log` (next to `dxgi.dll`, with `FSR_FG=inject` or `OFLOW_FG=1`): logs the system `dxgi.dll` path and what became of each swap chain.
 
 For native XeSS-FG, XeLL, and `ControlLib.dll` logs, see [troubleshooting.md](troubleshooting.md) and [dev/debugging.md](dev/debugging.md). These logs are `C:\igdext_xefg.log`, `C:\igdext_xell.log`, and `C:\igcl_stub.log` in the prefix. They are enabled with `XESS_LOG=1`, or individually via `IGDEXT_XEFG_LOG=1`, `IGDEXT_XELL_LOG=1`, and `XESS_FG_LOG=1`.
@@ -386,11 +387,11 @@ These variables tune what the FSR routes and optical flow hand to XeSS. You can 
 | `FFX_XEFG_HUDLESS=0` | Ignore the game's HUD-less image and leave XeSS-FG UI composition off |
 | `FFX_XEFG_HDR10=1` | Tell XeSS-FG when the game's back buffer is HDR10 (PQ). By default it is not told and interpolates the PQ values as they are. Told, its network works on images in which 350 nits is white and everything brighter is one flat white |
 | `XESS_LL`, `IGDEXT_XELL_CAP` | The low latency's options, the same as for a game's own XeSS-FG ([section 2](#2-low-latency-with-frame-generation)) |
-| `XESS_ASYNC=1`, `FFX_XEFG_ASYNC` (default 1; `XESS_ASYNC=0` sets 0) | XeSS-FG's `Present` on a thread of its own ([section 2](#present-on-a-thread-of-its-own-xess_async)) |
+| `FFX_XEFG_ASYNC` (default 1), `XESS_ASYNC=0` | XeSS-FG's `Present` on a thread of its own, on by default; `XESS_ASYNC=0` (or `FFX_XEFG_ASYNC=0`) turns it off ([section 2](#present-on-a-thread-of-its-own-xess_async)) |
 | `FFX_XEFG_OFLOW_DIV=1..4` | Run optical flow at `1/n` of the display resolution (`1` to `4`, default `1`) |
 | `FFX_XEFG_CAP=auto\|<us>\|0` | Rendered frame interval in microseconds via XeLL: `auto` (default with `OFLOW_FG=1`), `<us>` fixed interval per rendered frame, or `0` (off) |
 | `FFX_XEFG_REFRESH=<Hz>` | Override the display refresh rate for `FFX_XEFG_CAP=auto` when Windows/Wine reports a wrong one (default from `EnumDisplaySettingsA`, or `144` Hz) |
-| `XMX_LAYER_PACE=1` | Experiment, off by default, only in the layer of the debug archive (`xess-xmx-linux-<date>-debug.zip`, `stock` mode): spaces each rendered frame's images evenly on the display instead of one refresh apart. Use it only with a fixed cap at 3x or more (`FFX_XEFG_CAP=<us>`); at 2x under the automatic cap it lowers the frame rate by about 6% |
+| `XMX_LAYER_PACE=1` | Experiment, off by default, only in the layer of the debug archive (`xess-xmx-linux-<date>-debug.zip`; perf or stock mode, or `xmx-stock.sh`: wherever the layer runs): spaces each rendered frame's images evenly on the display instead of one refresh apart. Use it only with a fixed cap at 3x or more (`FFX_XEFG_CAP=<us>`); at 2x under the automatic cap it lowers the frame rate by about 6% |
 
 The other `FFX_XESS_*` and `FFX_XEFG_*` variables are for logs and debugging (the log files and levels, `FFX_XEFG_MULT`, `FFX_XEFG_TIMES`, `FFX_XEFG_VENDOR`, `FFX_XEFG_EXCLUSIVE`, the optical flow's depth and cap padding, the exposure switches): [dev/debugging.md](dev/debugging.md).
 
