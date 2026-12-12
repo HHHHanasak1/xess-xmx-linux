@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx <noreply@example.invalid>
+Date: Thu, 10 Dec 2026 21:30:00 +0900
+Subject: [PATCH] jay: end a fragment shader thread without an RT write of its
+ own with SENDC (xess-xmx-linux)
+
+A fragment shader thread that has no render target write of its own - a
+shader that discards every pixel, or one whose lanes are all demoted -
+ends with the null render target write that jay_emit_eot() or
+setup_exit_block() adds. No CHECK_TDR comes before that write, so
+jay_lower_scoreboard() never turns it into a SENDC: the thread can
+retire before the threads ahead of it on the same pixels. brw sends
+every render target write with check_tdr.
+
+On the Arc B390 (Xe3) this hangs the render engine (the kernel reports a
+timed-out job and resets the render engine). It shows up once a draw at
+the per-pixel rate that writes stencil is followed by a draw whose
+fragment shader only discards: in the Black Myth: Wukong benchmark tool
+about 60 s in, every run, when vkd3d-proton runs without
+VK_KHR_fragment_shading_rate or the xess-xmx-linux layer gives the
+pipelines a fixed 1x1 rate. With the CHECK_TDR before both null render
+target writes the benchmark runs to the end.
+
+Local fix of xess-xmx-linux for Mesa 26.3.1, not upstream.
+---
+ src/intel/compiler/jay/jay_from_nir.c      | 6 ++++++
+ src/intel/compiler/jay/jay_lower_helpers.c | 2 ++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/src/intel/compiler/jay/jay_from_nir.c b/src/intel/compiler/jay/jay_from_nir.c
+index 1ef1b00..1b90834 100644
+--- a/src/intel/compiler/jay/jay_from_nir.c
++++ b/src/intel/compiler/jay/jay_from_nir.c
+@@ -4124,6 +4124,12 @@ jay_emit_eot(struct nir_to_jay_state *nj)
+             jay_UNDEF(b, dummy_pld[i]);
+          }
+ 
++         /* Like every render target write, the one that ends the thread
++          * waits for the threads before it on the same pixels (SENDC, as
++          * brw sends all of them). A plain SEND lets the thread retire
++          * ahead of them, which hangs the render engine on Xe3.
++          */
++         jay_CHECK_TDR(b);
+          jay_inst *send =
+             jay_SEND(b, .sfid = GEN_SFID_RENDER_CACHE,
+                      .msg_desc = desc | (ex_desc << 32), .nr_srcs = srcs,
+diff --git a/src/intel/compiler/jay/jay_lower_helpers.c b/src/intel/compiler/jay/jay_lower_helpers.c
+index 05504a4..5338ec6 100644
+--- a/src/intel/compiler/jay/jay_lower_helpers.c
++++ b/src/intel/compiler/jay/jay_lower_helpers.c
+@@ -98,6 +98,8 @@ setup_exit_block(jay_builder *b, struct ctx *ctx)
+       uint64_t desc = brw_fb_write_desc(b->shader->devinfo, 0, op, true, false);
+       uint64_t ex_desc = (1 << 20) /* null rt */;
+ 
++      /* A SENDC, like every render target write (see jay_emit_eot) */
++      jay_CHECK_TDR(b);
+       send = jay_SEND(b, .sfid = GEN_SFID_RENDER_CACHE,
+                       .msg_desc = desc | (ex_desc << 32), .nr_srcs = 1,
+                       .srcs = &dummy, .type = JAY_TYPE_U32, .eot = true,
