@@ -709,14 +709,156 @@ xmx_kernel_get(const struct xmx_dev_info *dev, const char *sdir, int id, const c
    *img = NULL;
    if (!fresh)
       return false;   /* failed before in this process: marked then */
-   char mark[600];
-   snprintf(mark, sizeof(mark), "%s/compile_failed.txt", sdir);
-   pthread_mutex_lock(&jobs_mtx);   /* one appending thread at a time */
-   FILE *ff = fopen(mark, "a");
-   if (ff) {
-      fprintf(ff, "%d %s\n", id, hash);
-      fclose(ff);
-   }
-   pthread_mutex_unlock(&jobs_mtx);
+   /* "heap": the bindless build of vkd3d-proton's VK_EXT_descriptor_heap mode failed, which says nothing about the
+    * build for the classic heap (compile.h) */
+   xmx_failed_mark(sdir, id, hash, dev->bindless ? "heap" : NULL);
    return false;
+}
+
+/* ---- compile_failed.txt (compile.h) ----
+ * This process's readers and writers of the marker and of the file set aside take failed_mtx. Another process of the
+ * same prefix is not locked out. What it can do between two steps here is handled on both sides: the one that sets
+ * the marker aside looks at it again after the rename (xmx_failed_heap_aside), and the one that lists a kernel looks
+ * whether the file it wrote to is still the marker (xmx_failed_mark). */
+static pthread_mutex_t failed_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+void
+xmx_failed_mark(const char *sdir, int id, const char *hash, const char *word)
+{
+   char mark[600];
+   snprintf(mark, sizeof(mark), "%s/" XMX_FAILED_FILE, sdir);
+   pthread_mutex_lock(&failed_mtx);   /* one appending thread at a time */
+   /* at most twice: if the file was renamed (set aside by another process) or removed between the open and the
+    * write, the line is not where the shim looks, and is written again, into the marker */
+   for (unsigned n = 0; n < 2; n++) {
+      FILE *f = fopen(mark, "a");
+      if (!f)
+         break;
+      struct stat mine, now;
+      const bool known = fstat(fileno(f), &mine) == 0;
+      fprintf(f, "%d %s%s%s\n", id, hash, word ? " " : "", word ? word : "");
+      fclose(f);
+      if (!known || (stat(mark, &now) == 0 && now.st_ino == mine.st_ino && now.st_dev == mine.st_dev))
+         break;
+   }
+   pthread_mutex_unlock(&failed_mtx);
+}
+
+/* What the text of a marker lists: kernels of the descriptor heap mode (lines "<id> <hash> heap" and nothing else on
+ * them) and other kernels - every other line that is not empty and not a comment ("# attempts <n>" of the patched
+ * driver's retry), so that a line this code does not know keeps the marker where it is. */
+static void
+failed_count_text(const char *s, size_t n, unsigned *heap, unsigned *other)
+{
+   *heap = *other = 0;
+   for (size_t i = 0, e; i < n; i = e + 1) {
+      const char *nl = memchr(s + i, '\n', n - i);
+      e = nl ? (size_t)(nl - s) : n;
+      char l[64];
+      const size_t len = e - i;
+      if (len >= sizeof(l)) {   /* longer than any line of the layer or the driver */
+         (*other)++;
+         continue;
+      }
+      memcpy(l, s + i, len);
+      l[len] = 0;
+      if (l[0] == '#' || !l[strspn(l, " \t\r")])
+         continue;
+      int id;
+      char hash[20], word[8], more[2];
+      if (strlen(l) == len && sscanf(l, "%d %19s %7s %1s", &id, hash, word, more) == 3 && id >= -1 &&
+          strlen(hash) == 16 && hash_ok(hash) && !strcmp(word, "heap"))
+         (*heap)++;
+      else
+         (*other)++;
+   }
+}
+
+/* the same of a file; false if it cannot be read */
+static bool
+failed_count(const char *path, unsigned *heap, unsigned *other)
+{
+   size_t n;
+   uint8_t *s = read_file(path, &n);
+   *heap = *other = 0;
+   if (!s)
+      return false;
+   failed_count_text((const char *)s, n, heap, other);
+   free(s);
+   return true;
+}
+
+/* The lines of `aside` appended to `mark` (made if it is not there), then `aside` removed (failed_mtx held). Returns
+ * the kernels `aside` listed. The marker gets the time of its newest failure back, not the time of this move: the
+ * shim drops a marker that is older than the game's XeSS libraries (a game update), and the patched driver's retry
+ * compares its age with the compiler's. */
+static unsigned
+failed_back(const char *mark, const char *aside)
+{
+   unsigned heap, other;
+   struct stat sa, sm;
+   size_t n;
+   uint8_t *s = read_file(aside, &n);
+   if (!s || stat(aside, &sa) != 0) {
+      free(s);
+      return 0;
+   }
+   failed_count_text((const char *)s, n, &heap, &other);
+   if (heap + other == 0) {   /* nothing in it: no marker is made of that */
+      free(s);
+      unlink(aside);
+      return 0;
+   }
+   const bool had = stat(mark, &sm) == 0;
+   FILE *f = fopen(mark, "a");
+   bool ok = false;
+   if (f) {
+      ok = fwrite(s, 1, n, f) == n && (s[n - 1] == '\n' || fputc('\n', f) != EOF);
+      ok = fclose(f) == 0 && ok;
+   }
+   free(s);
+   if (ok) {
+      const bool newer = had && (sm.st_mtim.tv_sec > sa.st_mtim.tv_sec ||
+                                 (sm.st_mtim.tv_sec == sa.st_mtim.tv_sec && sm.st_mtim.tv_nsec > sa.st_mtim.tv_nsec));
+      const struct timespec ts[2] = { { 0, UTIME_OMIT }, newer ? sm.st_mtim : sa.st_mtim };
+      utimensat(AT_FDCWD, mark, ts, 0);
+      unlink(aside);   /* (not written: both files stay, and the next call tries again) */
+   }
+   return heap + other;
+}
+
+int
+xmx_failed_heap_aside(const char *sdir)
+{
+   char mark[600], aside[600];
+   snprintf(mark, sizeof(mark), "%s/" XMX_FAILED_FILE, sdir);
+   snprintf(aside, sizeof(aside), "%s/" XMX_FAILED_HEAP_FILE, sdir);
+   unsigned heap, other, heap2, other2;
+   int r = 0;
+   pthread_mutex_lock(&failed_mtx);
+   if (failed_count(mark, &heap, &other) && heap && !other) {
+      if (rename(mark, aside) != 0) {
+         r = -errno;
+      } else if (failed_count(aside, &heap2, &other2) && other2) {
+         /* another process of this prefix listed a kernel of the classic heap between the look and the rename: that
+          * line must stay where the shim looks */
+         failed_back(mark, aside);
+      } else {
+         r = (int)(heap2 ? heap2 : heap);
+      }
+   }
+   pthread_mutex_unlock(&failed_mtx);
+   return r;
+}
+
+unsigned
+xmx_failed_heap_back(const char *sdir)
+{
+   char mark[600], aside[600];
+   snprintf(mark, sizeof(mark), "%s/" XMX_FAILED_FILE, sdir);
+   snprintf(aside, sizeof(aside), "%s/" XMX_FAILED_HEAP_FILE, sdir);
+   pthread_mutex_lock(&failed_mtx);
+   const unsigned n = failed_back(mark, aside);
+   pthread_mutex_unlock(&failed_mtx);
+   return n;
 }

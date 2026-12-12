@@ -493,6 +493,12 @@ def main():
              "taken out"),
             ("stock mode, XESS_HEAP=1 MESA=stock-26.3.1: the heap taken out", stock, "XESS_HEAP=1 MESA=stock-26.3.1",
              no_heap, "taken out"),
+            ("stock mode, XESS_HEAP=1 MESA=stock (a prefix: the package's ICD loads the unpatched build for "
+             "it as well): the heap taken out", stock, "XESS_HEAP=1 MESA=stock", no_heap, "taken out"),
+            ("stock mode, XESS_HEAP=on with a list separated by semicolons: the heap taken out", stock,
+             "XESS_HEAP=on VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_buffer;VK_EXT_descriptor_heap;VK_KHR_present_wait2",
+             no_heap, "taken out"),
+            ("stock mode, XESS_HEAP=OFF: as without it", stock, "XESS_HEAP=OFF", "", None),
             ("stock mode, XESS_HEAP=1 MESA=26.3 (a patched driver for this game): the heap stays off, and why", stock,
              "XESS_HEAP=1 MESA=26.3", "", "patched driver"),
             ("patched mode: the session's list as it is", patched, "", "", None),

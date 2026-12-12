@@ -1870,10 +1870,28 @@ answer_canary(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const st
    const char *heap_why = NULL;   /* a placeholder in heap mode that is not answered: why */
    if (lay == 3) {
       /* VK_EXT_descriptor_heap mode: the kernels are served by replace_heap once the heap self-test has passed */
-      if (!heap_serve_on())
+      if (!heap_serve_on()) {
          heap_why = "heap mode is off (XMX_LAYER_HEAP_SERVE=0)";
-      else if (!heap_self_test(d))
+      } else if (!heap_self_test(d)) {
          heap_why = "the heap self-test failed";
+      } else {
+         /* Kernels this mode could not serve in an earlier run: their marker was set aside while the game ran on the
+          * classic heap (x_CreateDevice). It still holds here, but the shim, which looked for it before it made this
+          * placeholder, did not find it. No answer then, so that XeSS does not create kernels that would run as no-op
+          * placeholders; the marker is back where the shim looks. IGDEXT_IGNORE_FAILED, the shim's switch to go on in
+          * spite of the marker, counts here too. */
+         const unsigned n = xmx_failed_heap_back(d->dir);
+         const char *ign = getenv("IGDEXT_IGNORE_FAILED");
+         if (n && !(ign && *ign)) {
+            xlog("self-test placeholder in vkd3d-proton's VK_EXT_descriptor_heap mode NOT answered: %u kernel(s) could "
+                 "not be served in this mode in an earlier run (" XMX_FAILED_FILE ", set aside while the game ran on "
+                 "the classic heap, is back). XeSS uses its DP4a path", n);
+            return;
+         }
+         if (n)
+            xlog(XMX_FAILED_FILE " is back (%u kernel(s) that could not be served in vkd3d-proton's "
+                 "VK_EXT_descriptor_heap mode in an earlier run); IGDEXT_IGNORE_FAILED is set", n);
+      }
       lay = heap_why ? 0 : 2;
       if (lay)
          xlog("self-test placeholder in vkd3d-proton's VK_EXT_descriptor_heap mode: heap self-test passed");
@@ -1920,34 +1938,36 @@ answer_canary(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const st
 }
 
 /* a kernel the layer cannot serve: as with a failed compile, compile_failed.txt makes the shim use XeSS' generic
- * paths from its next launch on (once per kernel and process). The line ends in " layer": recompiling would not help,
- * so the patched driver's retry (anv_cm_retry_failed) keeps it instead of compiling it again and lifting the marker. */
+ * paths from its next launch on (once per kernel, mode and process). The line ends in " layer": recompiling would not
+ * help, so the patched driver's retry (anv_cm_retry_failed) keeps it instead of compiling it again and lifting the
+ * marker.
+ * heap: refused in vkd3d-proton's VK_EXT_descriptor_heap mode (replace_heap). That says nothing about the classic
+ * heap or about the patched driver, so the line ends in " heap" instead, as a failed bindless compile's does
+ * (compile.h): a marker of such lines alone is set aside while the game runs on the classic heap (x_CreateDevice)
+ * and put back in heap mode (answer_canary); the patched driver's retry, which knows " layer" only, compiles the
+ * kernel its own way and takes the line out. */
 static mtx_t failed_mtx;
 static once_flag failed_once = ONCE_FLAG_INIT;
 static void failed_init(void) { mtx_init(&failed_mtx, mtx_plain); }
 
 static void
-mark_failed(struct xdevice *d, const struct xmx_placeholder *ph)
+mark_failed(struct xdevice *d, const struct xmx_placeholder *ph, bool heap)
 {
-   static char seen[128][17];
+   static char seen[128][18];
    static unsigned nseen;
+   char key[18];
+   snprintf(key, sizeof(key), "%s%s", ph->hash, heap ? "h" : "");
    call_once(&failed_once, failed_init);
    mtx_lock(&failed_mtx);
    bool known = false;
    for (unsigned i = 0; i < nseen && !known; i++)
-      known = !strcmp(seen[i], ph->hash);
+      known = !strcmp(seen[i], key);
    if (!known && nseen < 128)
-      snprintf(seen[nseen++], 17, "%s", ph->hash);
+      snprintf(seen[nseen++], sizeof(seen[0]), "%s", key);
    mtx_unlock(&failed_mtx);
    if (known || !d->dir[0])
       return;
-   char mark[600];
-   snprintf(mark, sizeof(mark), "%s/compile_failed.txt", d->dir);
-   FILE *f = fopen(mark, "a");
-   if (f) {
-      fprintf(f, "%d %s layer\n", ph->kind == XMX_PH_LEGACY_KERNEL ? ph->dyn_id : -1, ph->hash);
-      fclose(f);
-   }
+   xmx_failed_mark(d->dir, ph->kind == XMX_PH_LEGACY_KERNEL ? ph->dyn_id : -1, ph->hash, heap ? "heap" : "layer");
 }
 
 /* the replacement pipeline of a kernel placeholder; VK_NULL_HANDLE if it cannot be made (then the placeholder is
@@ -1962,7 +1982,7 @@ replace(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const struct x
    struct xpipelayout *pl = xmap_get(&pipe_layouts, HKEY(ci->layout));
    if (!pl) {
       xlog("kernel %s: unknown pipeline layout", ph->hash);
-      mark_failed(d, ph);
+      mark_failed(d, ph, false);
       return VK_NULL_HANDLE;
    }
    if (d->L == &d->Lp && pl->nsets != 0)
@@ -2021,7 +2041,7 @@ replace(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const struct x
       kr->sampler_mode = 3;
       if (nsurf > NSURF_BINDINGS) {
          xlog("kernel %s: %u surfaces, more than the layer's %u bindings", ph->hash, nsurf, NSURF_BINDINGS);
-         mark_failed(d, ph);
+         mark_failed(d, ph, false);
          free(kr);
          free(img);
          return VK_NULL_HANDLE;
@@ -2041,7 +2061,7 @@ replace(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const struct x
    if (!vkpush && nsurf && (!heap || base == ~0u || nsurf > 24)) {
       xlog("kernel %s: no vkd3d-style descriptor heap in the layout (%u sets) - VKD3D_DISABLE_EXTENSIONS="
            "VK_EXT_descriptor_buffer,VK_EXT_descriptor_heap set?", ph->hash, pl->nsets);
-      mark_failed(d, ph);
+      mark_failed(d, ph, false);
       free(kr);
       free(img);
       return VK_NULL_HANDLE;
@@ -2057,7 +2077,7 @@ replace(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const struct x
       /* prepare_dispatch reads the tables from the first XMX_PC_BYTES of push constants it keeps */
       xlog("kernel %s: descriptor tables beyond %u bytes of push constants (%u)", ph->hash, XMX_PC_BYTES,
            pl->push_size);
-      mark_failed(d, ph);
+      mark_failed(d, ph, false);
       free(kr);
       free(img);
       return VK_NULL_HANDLE;
@@ -2118,7 +2138,7 @@ replace(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const struct x
          }
          xlog("   push constants %u bytes in %u ranges; layer types %u", pl->push_size, pl->npc, ls ? ls->nmut : 0);
       }
-      mark_failed(d, ph);
+      mark_failed(d, ph, false);
       free(code);
       free(kr);
       free(img);
@@ -2150,8 +2170,8 @@ replace(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const struct x
  * resource heap's offset ANV puts into the inline data and the mapping's constants (prologue.h), so that a dispatch
  * needs nothing from the layer. The kernel's binary is built from a heap-mode template (template_heap.comp), which the
  * heap self-test checks before the shim's self-test is answered in this mode. A kernel the layer cannot bind is listed
- * in compile_failed.txt as in the classic path. XMX_LAYER_HEAP_SERVE=0 (debugging) leaves every placeholder of this
- * mode as it is, unanswered and unmarked: XeSS then uses its DP4a path. */
+ * in compile_failed.txt as in the classic path, on a line that ends in " heap" (mark_failed). XMX_LAYER_HEAP_SERVE=0
+ * (debugging) leaves every placeholder of this mode as it is, unanswered and unmarked: XeSS then uses its DP4a path. */
 static bool
 heap_serve_on(void)
 {
@@ -2182,10 +2202,13 @@ heap_dump(const char *what, const uint8_t *d, size_t n)
    }
 }
 
+static bool heap_sampler_buffer(struct xdevice *d, char *why, size_t whylen);
+
 /* The heap self-test, once per device (after the classic one): the heap template's exported binary round-trips, its
  * bind map is the one the heap prologue needs (anvbin_heap_template: the heap binding mode, the push data address and
- * the heap's surface offset inline, the whole client push data in the push buffer), and a pipeline can be created from
- * a kernel binary written the way replace_heap writes them. false if heap mode cannot be served on this device. */
+ * the heap's surface offset inline, the whole client push data in the push buffer), a pipeline can be created from
+ * a kernel binary written the way replace_heap writes them, and the buffer of the static samplers' states lies where
+ * the sampler pointer needs it. false if heap mode cannot be served on this device. */
 static bool
 heap_self_test(struct xdevice *d)
 {
@@ -2301,6 +2324,12 @@ heap_self_test(struct xdevice *d)
       }
       d->DestroyPipeline(d->handle, tp, NULL);
    }
+   /* the buffer of the static samplers' states (heap_sampler): where the driver puts it decides whether a kernel that
+    * samples can be served, and XeSS' super resolution has one. Checked here, so that on a driver whose address layout
+    * is not the one of layouts.h the shim's self-test stays unanswered in this mode (DP4a from the start), instead of
+    * those kernels being refused, and running as no-op placeholders, after it was answered */
+   if (!heap_sampler_buffer(d, why, sizeof(why)))
+      goto out;
    d->heap_ok = true;
 out:
    if (p)
@@ -2314,16 +2343,17 @@ out:
    return ok;
 }
 
-/* the SAMPLER_STATE pointer (from DynamicStateBaseAddress) of a static sampler, in a buffer of the layer's in the
- * dynamic visible pool, as ANV places a descriptor heap; 0 and why if there is none (d->mtx held) */
-static uint32_t
-heap_sampler(struct xdevice *d, const VkSamplerCreateInfo *sci, char *why, size_t whylen)
+/* The buffer of the layer's SAMPLER_STATEs for static samplers (heap mode), made on first use: a descriptor heap
+ * buffer, which ANV places in the dynamic visible pool. false and why if it cannot be made or does not lie where a
+ * sampler pointer (relative to DynamicStateBaseAddress) can reach it (d->mtx held) */
+static bool
+heap_sampler_buffer(struct xdevice *d, char *why, size_t whylen)
 {
    const VkDeviceSize size = 64 * 16;
    if (!d->WriteSamplerDescriptorsEXT || !d->GetBufferDeviceAddress || !d->inst->GetPhysicalDeviceMemoryProperties ||
        !d->L->dyn_state_base) {
       snprintf(why, whylen, "no vkWriteSamplerDescriptorsEXT or no address layout");
-      return 0;
+      return false;
    }
    if (!d->smp_buf) {
       VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 0, 0, size,
@@ -2332,7 +2362,7 @@ heap_sampler(struct xdevice *d, const VkSamplerCreateInfo *sci, char *why, size_
       VkBuffer b;
       if (d->CreateBuffer(d->handle, &bci, NULL, &b)) {
          snprintf(why, whylen, "sampler buffer");
-         return 0;
+         return false;
       }
       VkMemoryRequirements mr;
       d->GetBufferMemoryRequirements(d->handle, b, &mr);
@@ -2354,7 +2384,7 @@ heap_sampler(struct xdevice *d, const VkSamplerCreateInfo *sci, char *why, size_
          if (mem)
             d->FreeMemory(d->handle, mem, NULL);
          snprintf(why, whylen, "sampler buffer memory");
-         return 0;
+         return false;
       }
       VkBufferDeviceAddressInfo dai = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, 0, b };
       const VkDeviceAddress va = d->GetBufferDeviceAddress(d->handle, &dai);
@@ -2369,8 +2399,18 @@ heap_sampler(struct xdevice *d, const VkSamplerCreateInfo *sci, char *why, size_
    if (d->smp_va < d->L->dyn_visible_base || d->smp_va + size > d->L->dyn_visible_base + (2ull << 30) ||
        d->smp_va - d->L->dyn_state_base > 0xffffffffull) {
       snprintf(why, whylen, "sampler buffer at %#" PRIx64 ", outside the expected pool", (uint64_t)d->smp_va);
-      return 0;
+      return false;
    }
+   return true;
+}
+
+/* the SAMPLER_STATE pointer (from DynamicStateBaseAddress) of a static sampler, in that buffer; 0 and why if there is
+ * none (d->mtx held) */
+static uint32_t
+heap_sampler(struct xdevice *d, const VkSamplerCreateInfo *sci, char *why, size_t whylen)
+{
+   if (!heap_sampler_buffer(d, why, whylen))
+      return 0;
    unsigned i = 0;
    for (; i < d->nsmp; i++) {
       const VkSamplerCreateInfo *o = &d->smp_ci[i];
@@ -2413,7 +2453,7 @@ replace_heap(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const str
    const VkShaderDescriptorSetAndBindingMappingInfoEXT *mi = heap_mapping_info(ci);
    if (!mi) {
       xlog("kernel %s (heap mode): no descriptor mapping in the stage", ph->hash);
-      mark_failed(d, ph);
+      mark_failed(d, ph, true);
       return VK_NULL_HANDLE;
    }
    char name[32];
@@ -2430,7 +2470,7 @@ replace_heap(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const str
    struct xmx_cml k;
    if (!xmx_cmlb_parse(img, in, &k)) {   /* xmx_kernel_get checked it already */
       xlog("kernel %s (heap mode): bad CMLB image", ph->hash);
-      mark_failed(d, ph);
+      mark_failed(d, ph, true);
       free(img);
       return VK_NULL_HANDLE;
    }
@@ -2512,7 +2552,7 @@ replace_heap(struct xdevice *d, const VkComputePipelineCreateInfo *ci, const str
    free(img);
    if (!p) {
       xlog("kernel %s (heap mode): not replaced (%s)", ph->hash, why);
-      mark_failed(d, ph);
+      mark_failed(d, ph, true);
       return VK_NULL_HANDLE;
    }
    struct xkernel *kr = calloc(1, sizeof(*kr));
@@ -4909,8 +4949,8 @@ phys_has_ext(struct xinstance *in, VkPhysicalDevice phys, const char *name)
    return r;
 }
 
-/* a layer built without the developer tools (the default, tools.h) ignores their variables: one line in the log, the
- * first time a device is created with one of them set */
+/* a layer built without the developer tools (the default, tools.h) ignores their variables: one line in the log that
+ * names the ones that are set, the first time a device is created with one of them set */
 static void
 tools_hint(void)
 {
@@ -4924,15 +4964,15 @@ tools_hint(void)
    static atomic_flag said = ATOMIC_FLAG_INIT;
    if (XMX_LAYER_TOOLS)
       return;
+   char set[512] = "";   /* all 18 names and their separators are 388 characters */
    for (size_t i = 0; i < sizeof(vars) / sizeof(vars[0]); i++) {
       const char *e = getenv(vars[i]);
-      if (e && *e && strcmp(e, "0")) {
-         if (!atomic_flag_test_and_set(&said))
-            xlog("%s ignored: the developer tools are only in the layer of the debug package (or one built with "
-                 "XMX_LAYER_TOOLS=1)", vars[i]);
-         return;
-      }
+      if (e && *e && strcmp(e, "0"))
+         snprintf(set + strlen(set), sizeof(set) - strlen(set), "%s%s", set[0] ? ", " : "", vars[i]);
    }
+   if (set[0] && !atomic_flag_test_and_set(&said))
+      xlog("%s ignored: the developer tools are only in the layer of the debug package (or one built with "
+           "XMX_LAYER_TOOLS=1)", set);
 }
 
 /* For the log lines of XMX_LAYER_FSR and XMX_LAYER_FILL while the variable is unset: what the default is for this
@@ -5459,6 +5499,21 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
    xlog("device %s (0x%04x, %s, %s), pipeline binaries %s, kernel folder %s", p2.properties.deviceName,
         d->info.pci_id, d->gen ? d->gen->name : "not served", d->gen ? grf : "-", want ? "on" : "unavailable",
         d->dir[0] ? d->dir : "unset");
+   /* A D3D12 game on vkd3d-proton's classic heap (the extension is off, as the package's session has it): what an
+    * earlier run with XESS_HEAP=1 left in compile_failed.txt for the descriptor heap mode does not apply to this
+    * device, and the shim only looks whether the file exists. A marker that lists nothing else is set aside here,
+    * before the game's XeSS asks the shim (the extension context is made on this device, so after it); a marker
+    * that also lists a kernel of the classic heap stays. Only for vkd3d-proton's devices on a GPU the layer serves:
+    * a launcher's device says nothing about the game's. */
+   if (xmx_engine_is_vkd3d(in->engine) && d->gen && d->dir[0] && !has_ext(ci_in, "VK_EXT_descriptor_heap")) {
+      const int n = xmx_failed_heap_aside(d->dir);
+      if (n > 0)
+         xlog(XMX_FAILED_FILE " set aside as " XMX_FAILED_HEAP_FILE ": its %d kernel(s) failed in vkd3d-proton's "
+              "VK_EXT_descriptor_heap mode (XESS_HEAP=1), and this device runs on the classic heap", n);
+      else if (n < 0)
+         xlog(XMX_FAILED_FILE " lists only kernels that failed in vkd3d-proton's VK_EXT_descriptor_heap mode, but "
+              "cannot be set aside (%s): XeSS stays on DP4a until it is deleted", strerror(-n));
+   }
    return VK_SUCCESS;
 }
 

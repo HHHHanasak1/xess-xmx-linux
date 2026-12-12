@@ -9,8 +9,9 @@ name: build
 #                        patches, only the upstream fix 0007),
 #                        the forwarding ICD (icd/) and the bundled libraries (tools/build-deps.sh)
 #   libVkLayer_xess_xmx.so (layer/, the Vulkan layer for an unpatched ANV)
-# plus syntax checks of the scripts, a run of the install scripts and of the Proton hook in a sandbox
-# (tools/tests/install-sandbox.sh, tools/tests/hook-sandbox.py), and the shim's stand-alone tests (shim/test/).
+# plus syntax checks of the scripts, a run of the install scripts, of the Proton hook and of the release script in a
+# sandbox (tools/tests/install-sandbox.sh, tools/tests/hook-sandbox.py, tools/tests/release-sandbox.py), and the shim's
+# stand-alone tests (shim/test/).
 # Release archives are made from these artifacts (tools/make-release.py, see docs/dev/building.md); they also show that
 # the tree builds and give Mesa ABI mismatches a place to surface.
 
@@ -35,7 +36,7 @@ jobs:
       - name: shell syntax
         run: for f in *.sh tools/*.sh tools/tests/*.sh ffxfg/*.sh; do bash -n "$f" || exit 1; done
       - name: python syntax
-        run: python3 -m py_compile tools/*.py tools/tests/*.py
+        run: python3 -m py_compile tools/*.py tools/tests/*.py layer/tools/*.py layer/tests/*.py
       - name: placeholder templates match the driver (shapes, magic, self-test values, DXBC checksums), and so do the layer's and vkwrap's constants
         run: |
           python3 tools/check_placeholders.py patches/0001-anv-cm-kernel-injection.patch
@@ -57,6 +58,8 @@ jobs:
   # stub systemctl / vulkaninfo. No network, GPU or root; the Steam libraries must end as if nothing had been installed.
   # tools/proton-hook.py, run as Proton runs it on made-up game folders: every launch line swaps what it swapped
   # before XESS=auto, XESS=auto swaps what the old line for that kind of game swaps, and the folders end as they were
+  # tools/make-release.py on a made-up tree: each archive takes its own builds (regular or debug) only, and a binary of
+  # the other kind, a missing one or another file under one of the borrowed names is refused
   install-scripts:
     runs-on: ubuntu-latest
     steps:
@@ -65,6 +68,8 @@ jobs:
         run: bash tools/tests/install-sandbox.sh
       - name: the Proton hook's launch options in a sandbox
         run: python3 tools/tests/hook-sandbox.py
+      - name: the release script takes each archive's own builds only (stand-ins for the binaries, in a sandbox)
+        run: python3 tools/tests/release-sandbox.py
 
   icd:
     runs-on: ubuntu-latest
@@ -103,7 +108,7 @@ jobs:
         run: VULKAN_HEADERS="$PWD/vulkan-headers" bash layer/build.sh out
       - name: build with the developer tools (the debug archive's layer)
         run: XMX_LAYER_TOOLS=1 VULKAN_HEADERS="$PWD/vulkan-headers" bash layer/build.sh out-debug
-      - name: unit tests (those without IGC, kernel sets or a device are skipped by the script)
+      - name: unit tests (those that need IGC, kernel sets or a device are skipped by the script; test_synth needs none)
         run: VULKAN_HEADERS="$PWD/vulkan-headers" bash layer/tests/build.sh out/tests
       - name: the device test of XMX_LAYER_FSR compiles (it needs a GPU to run)
         run: VULKAN_HEADERS="$PWD/vulkan-headers" bash layer/tests/build-fsrtest.sh out/fsrtest
@@ -128,6 +133,12 @@ jobs:
               echo "out/libVkLayer_xess_xmx.so has the developer tools ($s)"; exit 1
             fi
           done
+          # all five tools by their functions (drawprof, memstats, heaplog, pace, prof): the two texts above are in
+          # two of them only
+          tools() { nm "$1" | grep -c ' [tT] \(xdp\|xms\|xhl\|xpace\|xprof\)_' || true; }
+          r=$(tools out/libVkLayer_xess_xmx.so); t=$(tools out-debug/libVkLayer_xess_xmx.so)
+          echo "functions of the developer tools: $r in the regular layer, $t in the debug layer"
+          [ "$r" = 0 ] && [ "$t" -gt 0 ]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: xmx-layer

@@ -154,9 +154,14 @@ if [ "${XMX_NO_ENV:-0}" != 1 ]; then
 fi
 mkdir -p "$PKG/kernels" "${XDG_CACHE_HOME:-$HOME/.cache}/xess-xmx/kernels"
 # a failed run-time compile makes the shim fall back to DP4a in that prefix; with a compiler present, a manual run
-# tries again (not the watcher: it would retry a compile that keeps failing at every Proton update)
+# tries again (not the watcher: it would retry a compile that keeps failing at every Proton update).
+# compile_failed_heap.txt: a marker that only counts for XESS_HEAP=1, which the layer keeps there while the game runs
+# without that option
 if [ "$MANUAL" = 1 ] && xmx_have_compiler "$PKG"; then
-  while IFS= read -r lib; do rm -f "$lib"/steamapps/compatdata/*/pfx/drive_c/igdext_kernels/compile_failed.txt; done <<< "$LIBS"
+  while IFS= read -r lib; do
+    rm -f "$lib"/steamapps/compatdata/*/pfx/drive_c/igdext_kernels/compile_failed.txt \
+      "$lib"/steamapps/compatdata/*/pfx/drive_c/igdext_kernels/compile_failed_heap.txt
+  done <<< "$LIBS"
 fi
 if [ -d "$HOME/.var/app/com.valvesoftware.Steam" ]; then
   echo "!! Flatpak Steam found: its games see neither ~/.config/environment.d nor this folder (sandbox)."

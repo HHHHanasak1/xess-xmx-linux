@@ -80,9 +80,12 @@ xmx_driver_files() {
   printf '%s\n' "$drivers"
 }
 # The vkd3d-proton extensions the package turns off (VKD3D_DISABLE_EXTENSIONS): the descriptor buffer and the descriptor
-# heap of vkd3d-proton 3.1+ (the kernel binding code needs vkd3d-proton's classic descriptor heap) and present wait 2
-# (with it, frame generation's high present rate crashed Cyberpunk 2077 in vkWaitForPresent2KHR within minutes).
-# xmx-stock.sh and tools/proton-hook.py (VKD3D_OFF) add the same three to a list that is already set.
+# heap of vkd3d-proton 3.1+ (XeSS' kernels are bound through vkd3d-proton's classic descriptor heap: the patched driver
+# knows no other; the layer serves the descriptor heap mode as well, which stays off unless a game has XESS_HEAP=1 in
+# its launch options) and present wait 2 (with it, frame generation's high present rate crashed Cyberpunk 2077 in
+# vkWaitForPresent2KHR within minutes).
+# xmx-stock.sh and tools/proton-hook.py (VKD3D_OFF) add the same three to a list that is already set (with XESS_HEAP=1
+# they leave VK_EXT_descriptor_heap out and take it out of the list).
 XMX_VKD3D_OFF=VK_EXT_descriptor_buffer,VK_EXT_descriptor_heap,VK_KHR_present_wait2
 # the prefix folder that holds the shim, as XeSS sees it (INTC_ALT_DRIVER_EXTENSIONS_PATH)
 XMX_ALT_EXT='C:\windows\system32\driverstore\filerepository\igd_faux.inf_1'

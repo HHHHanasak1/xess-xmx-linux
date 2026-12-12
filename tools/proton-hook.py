@@ -656,14 +656,18 @@ def add_env(key, value, has):
 def patched_driver(env):
     """whether the game runs on one of the package's patched drivers, which inject XeSS' kernels into vkd3d-proton's
     classic descriptor heap only: always without the layer (patched mode, enable.sh), and with it where the package's
-    Intel driver is in the driver list and MESA does not pick one of its unpatched builds (stock-<version>), e.g.
-    MESA=26.3 in the launch options of a game in a stock-mode session. The layer on an unpatched Mesa (stock mode,
-    xmx-stock.sh with the system's) serves vkd3d-proton's VK_EXT_descriptor_heap mode as well"""
+    Intel driver is in the driver list and MESA does not pick one of its unpatched builds (stock-<version>, or a prefix
+    of that such as "stock"), e.g. MESA=26.3 in the launch options of a game in a stock-mode session. The layer on an
+    unpatched Mesa (stock mode, xmx-stock.sh with the system's) serves vkd3d-proton's VK_EXT_descriptor_heap mode as
+    well"""
     if "VK_LAYER_XESS_xmx" not in env.get("VK_LOADER_LAYERS_ENABLE", ""):
         return True
     ours = os.path.realpath(os.path.join(PKG, "run", "intel_icd.json"))
     icds = (env.get("VK_DRIVER_FILES") or env.get("VK_ICD_FILENAMES") or "").split(":")
-    return any(j and os.path.realpath(j) == ours for j in icds) and not env.get("MESA", "").startswith("stock-")
+    # MESA is a version or a prefix of one (icd/xmx-icd.c): "stock" names the unpatched build as "stock-26.3.1" does
+    mesa = env.get("MESA", "")
+    stock = bool(mesa) and (mesa.startswith("stock-") or "stock-".startswith(mesa))
+    return any(j and os.path.realpath(j) == ours for j in icds) and not stock
 
 
 def heap_mode(env):

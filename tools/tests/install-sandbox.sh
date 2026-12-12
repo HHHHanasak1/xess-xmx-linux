@@ -22,7 +22,7 @@ CALLS="$S/calls.log"
 unset XDG_CACHE_HOME XDG_DATA_HOME STEAM_DIR MESA VK_DRIVER_FILES VK_ICD_FILENAMES VK_ADD_LAYER_PATH \
   VK_LOADER_LAYERS_ENABLE VKD3D_DISABLE_EXTENSIONS XMX_LAYER_HELPER XMX_IGC_DIR XMX_DRIVER XMX_NO_ENV XMX_WAIT_PREFIX \
   XMX_APPID XMX_PREFIX XMX_CONF XMX_GAME XMX_STOCK_ICD XMX_ICD_DIRS XMX_CHECK_LIB XMX_CHECK_ICD force_vk_vendor \
-  INTC_ALT_DRIVER_EXTENSIONS_PATH 2>/dev/null
+  INTC_ALT_DRIVER_EXTENSIONS_PATH XESS_HEAP 2>/dev/null
 
 checks=0; fails=0
 ok() { # <what> <command...>: the command must succeed
@@ -96,6 +96,7 @@ echo "stock igdext of GE-Proton" > "$ST/compatibilitytools.d/GE-Proton10-20/$IGD
 echo 'user_settings = {"WINEDEBUG": "+timestamp"}' > "$ST/steamapps/common/Proton 11.0/user_settings.py"
 echo "stock igdext in prefix 111" > "$ST/steamapps/compatdata/111/pfx/$FAUX/igdext64.dll"
 echo failed > "$ST/steamapps/compatdata/111/pfx/drive_c/igdext_kernels/compile_failed.txt"
+echo "-1 0123456789abcdef heap" > "$ST/steamapps/compatdata/111/pfx/drive_c/igdext_kernels/compile_failed_heap.txt"
 echo "somebody else's ControlLib" > "$L2/steamapps/compatdata/222/pfx/drive_c/windows/system32/ControlLib.dll"
 printf '"AppState"\n{\n\t"appid"\t"222"\n\t"installdir"\t"Game Two"\n}\n' > "$L2/steamapps/appmanifest_222.acf"
 for g in "Game Two" "Game [3] x*y"; do
@@ -130,6 +131,7 @@ ok "prefix 111: shim in" cmp "$PKG/igdext64.dll" "$P111/$FAUX/igdext64.dll"
 ok "prefix 111: original kept" is "$P111/$FAUX/igdext64.dll.stock" "stock igdext in prefix 111"
 ok "prefix 111: ControlLib.dll in" cmp "$PKG/ControlLib.dll" "$P111/drive_c/windows/system32/ControlLib.dll"
 ok "prefix 111: failed-compile marker gone" test ! -e "$P111/drive_c/igdext_kernels/compile_failed.txt"
+ok "prefix 111: the marker set aside for XESS_HEAP=1 gone" test ! -e "$P111/drive_c/igdext_kernels/compile_failed_heap.txt"
 ok "prefix 222 (DriverStore): shim in" cmp "$PKG/igdext64.dll" "$P222/drive_c/windows/system32/DriverStore/FileRepository/igd_faux.inf_1/igdext64.dll"
 ok "prefix 222: no second driver store folder made" test ! -e "$P222/drive_c/windows/system32/driverstore"
 ok "prefix 222: somebody else's ControlLib.dll stays" is "$P222/drive_c/windows/system32/ControlLib.dll" "somebody else's ControlLib"
@@ -233,7 +235,11 @@ ok "watcher: the environment file is not written" cmp "$O/env1" "$ENVF"
 # ---- 7. per game: enable.sh, xmx-launch.sh, disable.sh, on a prefix of another launcher
 OTHER="$S/other/pfx"; CONF="$S/other/launch.conf"; mkdir -p "$OTHER/drive_c/windows/system32"
 echo "# the user's own line" > "$CONF"
+mkdir "$OTHER/drive_c/igdext_kernels"
+echo failed > "$OTHER/drive_c/igdext_kernels/compile_failed.txt"
+echo "-1 0123456789abcdef heap" > "$OTHER/drive_c/igdext_kernels/compile_failed_heap.txt"
 ok "enable.sh" run "$O/enable" env XMX_PREFIX="$OTHER" XMX_CONF="$CONF" XMX_GAME=game.exe bash "$PKG/enable.sh"
+ok "enable: both failed-compile markers gone" test -z "$(ls "$OTHER/drive_c/igdext_kernels")"
 ok "enable: shim in" cmp "$PKG/igdext64.dll" "$OTHER/$FAUX/igdext64.dll"
 ok "enable: ControlLib.dll in" cmp "$PKG/ControlLib.dll" "$OTHER/drive_c/windows/system32/ControlLib.dll"
 ok "enable: the user's line stays" line "$CONF" "# the user's own line"
@@ -261,6 +267,17 @@ ok "xmx-stock.sh in a session of the package" run "$O/stock2" env XMX_ICD_DIRS="
   VK_DRIVER_FILES="$PKG/run/intel_icd.json:$S/icd/radeon_icd.x86_64.json" bash "$PKG/xmx-stock.sh" env
 ok "stock wrapper: the package's ICD left out" line "$O/stock2" "VK_DRIVER_FILES=$S/icd/intel_icd.x86_64.json:$S/icd/intel_icd.i686.json:$S/icd/radeon_icd.x86_64.json"
 ok "stock wrapper: the user's extensions kept" line "$O/stock2" "VKD3D_DISABLE_EXTENSIONS=VK_EXT_foo,VK_EXT_descriptor_buffer,VK_EXT_descriptor_heap,VK_KHR_present_wait2"
+# XESS_HEAP=1 in front of the wrapper: vkd3d-proton's descriptor heap mode, also on a Proton without the launch hook
+ok "xmx-stock.sh with XESS_HEAP=1" run "$O/stock4" env XMX_ICD_DIRS="$S/icd" XESS_HEAP=1 bash "$PKG/xmx-stock.sh" env
+ok "stock wrapper, XESS_HEAP=1: the descriptor heap not turned off" line "$O/stock4" "VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_buffer,VK_KHR_present_wait2"
+ok "stock wrapper, XESS_HEAP=1: says so" has "$O/stock4" "XESS_HEAP=1: vkd3d-proton in its descriptor heap mode"
+ok "xmx-stock.sh with XESS_HEAP=1 and a list" run "$O/stock5" env XMX_ICD_DIRS="$S/icd" XESS_HEAP=1 "VKD3D_DISABLE_EXTENSIONS=VK_EXT_foo;VK_EXT_descriptor_buffer, VK_EXT_descriptor_heap,VK_KHR_present_wait2" bash "$PKG/xmx-stock.sh" env
+ok "stock wrapper, XESS_HEAP=1: taken out of a list, the other entries kept" line "$O/stock5" "VKD3D_DISABLE_EXTENSIONS=VK_EXT_foo,VK_EXT_descriptor_buffer,VK_KHR_present_wait2"
+ok "xmx-stock.sh with XESS_HEAP=0" run "$O/stock6" env XMX_ICD_DIRS="$S/icd" XESS_HEAP=0 bash "$PKG/xmx-stock.sh" env
+ok "stock wrapper, XESS_HEAP=0: as without it" line "$O/stock6" "VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_buffer,VK_EXT_descriptor_heap,VK_KHR_present_wait2"
+ok "xmx-stock.sh with XESS_HEAP=yes" run "$O/stock7" env XMX_ICD_DIRS="$S/icd" XESS_HEAP=yes bash "$PKG/xmx-stock.sh" env
+ok "stock wrapper, XESS_HEAP=yes: as without it" line "$O/stock7" "VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_buffer,VK_EXT_descriptor_heap,VK_KHR_present_wait2"
+ok "stock wrapper, XESS_HEAP=yes: named as unknown" has "$O/stock7" "XESS_HEAP=yes: unknown value"
 ok "xmx-stock.sh without a system driver: the game still starts" run "$O/stock3" env XMX_ICD_DIRS="$S/none" bash "$PKG/xmx-stock.sh" echo started
 ok "stock wrapper: started unchanged" line "$O/stock3" started
 

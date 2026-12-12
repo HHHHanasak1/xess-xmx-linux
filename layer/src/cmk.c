@@ -669,6 +669,8 @@ xmx_pack_bindless(const uint8_t *d, size_t n, const uint64_t lws[3], uint32_t gr
          for (unsigned k = 0; k < 3; k++)
             xmx_wr32(cross + off + 4 * k, gc ? 1 : (uint32_t)lws[k]);
       } else if (xmx_sv_eq(typ, "work_dimensions")) {
+         if (off > sizeof(cross) - 4)   /* a dword is written, whatever size the entry gives */
+            PACK_FAIL("cross-thread argument at %" PRIu64 " out of range", off);
          xmx_wr32(cross + off, lws[2] > 1 ? 3 : (lws[1] > 1 ? 2 : 1));
       } else if (xmx_sv_eq(typ, "arg_bypointer")) {
          struct xmx_sv mode, space;
@@ -764,13 +766,16 @@ xmx_cmlb_parse(const uint8_t *img, size_t n, struct xmx_cml *out)
    if (!lx || !ly || !lz || lx > 1024 || ly > 1024 || lz > 1024 || (uint64_t)lx * ly * lz > 1024 ||
        xmx_rd32(img + XMX_H_PER_THREAD) > 4096)
       return 0;
+   /* the slots index the prologue's tables: compared without a sum, which would wrap for a value near 2^32 (a corrupt
+    * cache file) and let it through */
    for (uint32_t k = 0; k < nsurf; k++) {
       const uint32_t slot = xmx_rd32(img + XMX_B_SLOT + 4 * k), kind = xmx_rd32(img + XMX_B_KIND + 4 * k);
-      if (slot % 4 || slot + 4 > cross || (kind != XMX_SURF_IMAGE && kind != XMX_SURF_BUFFER))
+      if (slot % 4 || slot > cross || cross - slot < 4 || (kind != XMX_SURF_IMAGE && kind != XMX_SURF_BUFFER))
          return 0;
    }
    const uint32_t smp = xmx_rd32(img + XMX_B_SAMPLER), gc = xmx_rd32(img + XMX_B_GC);
-   if ((smp != XMX_NO_GC && (smp % 4 || smp + 4 > cross)) || (gc != XMX_NO_GC && (gc % 4 || gc + 12 > cross)))
+   if ((smp != XMX_NO_GC && (smp % 4 || smp > cross || cross - smp < 4)) ||
+       (gc != XMX_NO_GC && (gc % 4 || gc > cross || cross - gc < 12)))
       return 0;
    out->hdr = img;
    out->gc_off = gc;

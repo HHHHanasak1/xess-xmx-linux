@@ -149,6 +149,8 @@ xmx_heap_full_code(const struct xmx_cml *k, const struct xmx_heap_surf *surf, ui
    for (uint32_t s = 0; s < nsurf; s++)
       if (surf[s].dword >= 64 || surf[s].shift > 31 || xmx_rd32(h + XMX_B_SLOT + 4 * s) / 4 >= nreg * 16)
          return NULL;
+   if (smp != XMX_NO_GC && (smp % 4 || smp / 4 >= nreg * 16))   /* indexes T->imm below, as the slots do put2 */
+      return NULL;
    /* the push data load: the fewest dwords that hold every table's index */
    static const unsigned sizes[8] = { 1, 2, 3, 4, 8, 16, 32, 64 };
    unsigned need = 1, li = 0;
