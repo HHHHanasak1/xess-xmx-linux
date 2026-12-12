@@ -174,14 +174,49 @@ XeSS frame generation creates a D3D12 queue of its own. Mesa's Intel driver offe
 |---|---|---|
 | vkd3d-proton as it is | 126.3–127.5 fps (six runs); latency 36.4 and 35.0 ms | 110 fps (four runs), GPU 54.2–54.3; latency 78.6–78.8 ms |
 | `VKD3D_CONFIG=no_staggered_submit` | 133.5–134.0 fps (four runs, +5.3%); latency 35.1 and 34.3 ms | 110 fps (two runs), GPU 53.8 and 54.3; latency 79.2 and 78.9 ms |
-| `ANV_QUEUE_OVERRIDE=gc=4` (not used) | 133.1 and 133.2 fps (+4.8%) | 109 and 110 fps, GPU 49.2 and 49.8 (−8%); latency 79.6 and 78.7 ms |
+| `ANV_QUEUE_OVERRIDE=gc=4` alone | 133.1 and 133.2 fps (+4.8%) | 109 and 110 fps, GPU 49.2 and 49.8 (−8%); latency 79.6 and 78.7 ms |
 
 - Without frame generation nothing is staggered: Cyberpunk 2077 gave 62.9 fps with the setting, 62.8–63.1 without.
 - Forza Horizon 6 is held by its CPU render thread (section 2): a change on the GPU side shows in its GPU frame rate, not in its frame rate.
 - Where the GPU limits, there is no idle time to win back, and the setting cost 1–2%. Resident Evil 4 with `OFLOW_FG=1` (2026-12-10, its own profile of 25 W read back in every run, vkd3d-proton of Proton Experimental, standing at one spot in the game for about 80 s a run, the settings in ABBA order): at 2x 41.32 and 41.38 fps (real frames) against 41.53 and 41.85 (−0.8%), at 3x 36.69 and 36.60 against 37.40 and 37.11 (−1.6%), at the same latency. The game kept the render engine 86–91% busy and the GT never idled in any run; with the setting the GPU clock was 45–55 MHz lower at the same power in every pair.
-- Four graphics queues from the driver (`ANV_QUEUE_OVERRIDE=gc=4`) give each D3D12 queue a Vulkan queue of its own, which ends the staggering as well. But with frame generation's work in a hardware context of its own beside the game's, the GPU got less done: in Forza Horizon 6 the GPU frame rate fell 8% and the share of time the GPU limited rose from 10% to 44%; in Wuthering Waves at 4x, at its 144 fps limit, the render engine was 2 to 2.5 points busier for the same frames. The hook uses vkd3d-proton's setting for that reason.
+- Four graphics queues from the driver (`ANV_QUEUE_OVERRIDE=gc=4`) give each D3D12 queue a Vulkan queue of its own, which ends the staggering as well. But with frame generation's work in a hardware context of its own beside the game's, the GPU got less done: in Forza Horizon 6 the GPU frame rate fell 8% and the share of time the GPU limited rose from 10% to 44%; in Wuthering Waves at 4x, at its 144 fps limit, the render engine was 2 to 2.5 points busier for the same frames. The hook uses vkd3d-proton's setting for that reason, and since a game with more direct queues than two gained much more from the four queues ([below](#four-graphics-queues-anv_queue_overridegc4)), it sets both.
 - The vkd3d-proton of GE-Proton11-16 and Proton Experimental turns the staggered submissions off by itself in Unreal Engine games. It detected Wuthering Waves as Unreal Engine 4.26.2 ("Applying default Unreal Engine workarounds" in its log), so the setting changes nothing there. The vkd3d-proton of Proton 11.0 does not do this.
 - The render engine still stands idle about 1 ms per rendered frame, with and without frame generation. There the GPU has finished a frame before the game's CPU side has the next one ready: at 27 W the CPU and the GPU limit about equally, and power moved to the CPU (a higher CPU clock) shortened the gap by as much as it slowed the GPU, at the same frame rate.
+
+### Four Graphics Queues (`ANV_QUEUE_OVERRIDE=gc=4`)
+
+Mesa's Intel driver offers two graphics queues, and vkd3d-proton puts every D3D12 direct queue on one of them. A game with more direct queues than two has the work of one queue wait on the GPU behind the other's. Where the game also waits for results it reads back in the middle of its frame, the GPU stands idle meanwhile: Death Stranding 2 has three direct queues (one of its own of normal priority, two of high priority), waits for the GPU several times a frame (`SetEventOnCompletion`, about 10 ms each), and its render engine stood idle about 1 ms several times a frame, 11% of the time with nothing on any engine. With four graphics queues each D3D12 direct queue has a Vulkan queue of its own. The Proton hook sets `ANV_QUEUE_OVERRIDE=gc=4` next to `VKD3D_CONFIG=no_staggered_submit` ([launch-options.md](launch-options.md#what-is-on-by-default)).
+
+**Test**: 2026-12-12, ONEXPLAYER 3, SteamOS, 1920x1200, each game's own power profile (Cyberpunk 2077 35 W, Wuthering Waves 22 W, the others 25–27 W, read back in every run), perf mode (the package's Mesa 26.3.2 with the performance series + layer) with `VKD3D_CONFIG=no_staggered_submit` in both arms. One run per setting and game for the benchmarks and the games measured at a spot, the order swapped from game to game; Death Stranding 2 in two interleaved pairs; Wuthering Waves in five launches after a warm-up launch, compared at the same in-game lighting. Engine shares from the game's xe `fdinfo` (render, compute and copy engine); latency in Death Stranding 2 is the shim's figure (XeLL's simulation start to the end of `Present`), elsewhere as in the sections above.
+
+| | Two graphics queues | `ANV_QUEUE_OVERRIDE=gc=4` |
+|---|---|---|
+| Death Stranding 2, its own XeSS-FG 3x | 63.3 and 63.5 fps; render engine 78.5% busy, render + compute + copy 89%; latency 49.5 ms | 72.4 and 72.6 fps (+14.4%); 86.0% busy, 96%; latency 44 ms |
+| Cyberpunk 2077, XeSS-FG 3x, benchmark | 147.4 fps | 146.6 fps |
+| Forza Horizon 6, `FSR_FG=inject` 3x, benchmark | 110 fps, GPU 53.9, GPU-limited 12.9%; latency 80.4 ms | 112 fps, GPU 51.2 (−5%), 29.0%; latency 79.3 ms |
+| Black Myth: Wukong benchmark tool, no frame generation | 36 fps | 36 fps |
+| Resident Evil 4, `OFLOW_FG=1` 2x | 41.11 fps (real frames); latency 15.3 ms | 41.84 fps (+1.8%); latency 16.7 ms |
+| Resident Evil Requiem, `FSR=xess` 4x | 30.68 fps (real frames); latency 49.5 ms | 30.78 fps; latency 48.7 ms |
+| Wuthering Waves, XeSS-FG 4x, 22 W | at night 131.9 fps, 1% low 45.8; by day 142.0 and 140.4, 1% low 50.5 and 48.4 | at night 131.8 fps, 1% low 39.1; at dawn 145.1, 1% low 43.0 |
+
+- A game with two direct queues or fewer (one of its own and frame generation's) has a Vulkan queue for each already: there the four queues change the frame rate by 2% or less.
+- Forza Horizon 6 is held by its CPU render thread: its frame rate rose by 2% while its GPU frame rate fell by 5%. With a faster CPU profile (EPP `performance`, the E cores up to 2.0 or 2.4 GHz, the same 27 W) the four queues gave 114 fps against 112, with the game's latency 6 to 8 ms higher (88.3 and 90.2 ms against 82.1 and 82.3; one run each). That was the GPU's time slice ([below](#the-time-slice-of-the-perf-driver)).
+- Wuthering Waves kept its frame rate, with lower 1% lows in both lightings; that too was the time slice. `ANV_QUEUE_OVERRIDE= %command%` (empty) keeps the driver's two graphics queues for a game.
+
+#### The Time Slice of the Perf Driver
+
+With four queues a game has several hardware contexts of its own on the render engine at once, its frame and the frame generation's work for example, and the GPU's scheduler (the GuC) switches between contexts of one priority after a time slice of 1 ms, the xe driver's default. The perf driver gives the render and compute queues of vkd3d-proton 5 ms instead (patch 0027 of the [performance series](../patches/mesa-26.3-perf/README.md); `anv_xe_timeslice_us=0 %command%` keeps the engine's 1 ms). The package's stock and patched drivers keep 1 ms.
+
+**Test**: 2026-12-12 and 2026-12-13, as above with four graphics queues, Forza Horizon 6 with the faster CPU profile. First the perf driver without the patch, with an `LD_PRELOAD` library that adds the same property to the game's render and compute exec queues (one session: 1 ms, then 5 ms); then the driver with the patch, after a warm-up run (a new build compiles the shaders again), its default against `anv_xe_timeslice_us=0`.
+
+| | 1 ms (the engine's) | 5 ms |
+|---|---|---|
+| Forza Horizon 6, `FSR_FG=inject` 3x, benchmark | `LD_PRELOAD`: 113 fps, GPU 49.6, latency 90.9 ms; patch: 114 fps, GPU 49.9, latency 89.8 ms | `LD_PRELOAD`: 113 fps, GPU 49.6, latency 77.8 ms; patch: 114 fps, GPU 49.9, latency 76.9 ms |
+| Death Stranding 2, its own XeSS-FG 3x | 72.4 and 72.6 fps (the table above) | `LD_PRELOAD`: 72.6 fps; patch: 72.3 and 70.6 fps, with the GPU clocked 1% and 4% lower than in the first (1902 and 1842 MHz against 1927, the render engine 86% busy in all three) |
+| Wuthering Waves, XeSS-FG 4x, 22 W | at night 131.8 fps, 1% low 39.1; at dawn 145.1, 1% low 43.0 (the table above) | `LD_PRELOAD`: at night 130.8 fps, 1% low 44.1; by day 145.1, 1% low 51.5 |
+
+- Forza Horizon 6 keeps the four queues' frame rate with 5 ms at a latency 5 to 6 ms below that of the driver's two queues (82.3 and 83.1 ms). Its GPU frame rate was the same with either slice: the slice is not what lowers that.
+- Wuthering Waves with the driver's two queues in the same session as its 5 ms runs: at night 132.5 fps, 1% low 47.6 (the first launch of the session); at dawn 145.4, 1% low 52.5; by day 139.6, 1% low 48.0. By day the four queues' 1% lows are back within that spread with 5 ms; at night they are nearer.
 
 ---
 
