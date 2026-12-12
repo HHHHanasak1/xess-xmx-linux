@@ -7,8 +7,10 @@
 #   1. checks that the ICD file (run/intel_icd.json) and the library it names exist (if not: stock drivers right away),
 #      then loads the driver once (every symbol resolved),
 #   2. lets vulkaninfo create an instance and enumerate the GPU with only the package's driver,
-# (plus two reports that change nothing: Mesa version against the system's, and whether the driver reads the system's
-# per-game workarounds in /usr/share/drirc.d) and if either of the first two fails points the session back to the stock drivers (games still run; the shim's self-test then makes
+# (plus reports that change nothing: Mesa version against the system's, where the driver takes Mesa's driconf
+# defaults from - its own, compiled in, or the system's /usr/share/drirc.d, which belongs to another Mesa version on
+# most systems - and a DRIRC_CONFIGDIR set for the session)
+# and if either of the first two fails points the session back to the stock drivers (games still run; the shim's self-test then makes
 # XeSS use DP4a) - unless another driver of the package (lib/mesa-<version>/) passes; that one is then activated.
 # A Mesa version that differs from the system's is only reported (the package's driver is a complete driver).
 # Result: ~/.cache/xess-xmx/driver-status and the journal (journalctl --user -u xess-xmx-check).
@@ -100,9 +102,11 @@ cached() { # <name> <file> <command...>: the command's output, kept in CACHE/<na
 #    system without another 64-bit Mesa Vulkan driver (radeon, nouveau) leaves the package's ANV unloadable in games, and
 #    a system whose SPIRV-Tools has another name (libSPIRV-Tools-shared.so on Void Linux, libSPIRV-Tools-<version>.so
 #    on openSUSE) has no libSPIRV-Tools.so at all. The driver uses only SPIRV-Tools' stable C API, so any of them does.
-#    Refreshed every session, so a system update of either library reaches the copy. A system without the library
-#    (Debian, Ubuntu and Fedora ship libdisplay-info 0.1/0.2; Debian and Ubuntu have no shared SPIRV-Tools) gets the
-#    package's own build from lib/bundled/ (tools/build-deps.sh).
+#    Refreshed every session, so a system update of the library reaches the copy. A system without it (Debian and
+#    Ubuntu have no shared SPIRV-Tools) gets the package's own build from lib/bundled/ (tools/build-deps.sh).
+#    libdisplay-info: the package's drivers do not link it (-Ddisplay-info=disabled) and the package carries no copy.
+#    A driver that does link it (built by hand without that option, or by the tools/rebuild-driver.sh of a release up
+#    to 20261207 on a system that has the library) gets the host's libdisplay-info.so.3 the same way.
 LDCACHE=$({ /sbin/ldconfig -p || ldconfig -p; } 2>/dev/null)   # the host's libraries, once
 hostlib() { # <soname, or an awk regex with -r> -> path of the host's 64-bit library
   local p d
@@ -118,8 +122,12 @@ hostlib() { # <soname, or an awk regex with -r> -> path of the host's 64-bit lib
   done
 }
 driver_facts() { # <driver>: what the deps and the reports need from the file, read once per build of it (cached):
-  #   needed <name>    a library it links that the Steam Linux Runtime lacks (SPIRV-Tools, libdisplay-info)
-  #   drirc yes|no     whether it reads /usr/share/drirc.d
+  #   needed <name>    a library it links that the Steam Linux Runtime lacks (SPIRV-Tools; libdisplay-info in a driver
+  #                    built without -Ddisplay-info=disabled)
+  #   drirc builtin|system|none   Mesa's driconf defaults (per-engine and per-game options): compiled into the driver
+  #                    (-Dxmlconfig=disabled: the engine pattern of the vkd3d-proton entry is in the file), read from
+  #                    the system's /usr/share/drirc.d (drivers of packages up to 20261207), or from a folder of
+  #                    another prefix, where there is none (meson's default /usr/local)
   # objdump / readelf read only the ELF headers; without binutils the 25 MB file is scanned for the names
   local names
   if command -v objdump >/dev/null 2>&1; then
@@ -130,7 +138,9 @@ driver_facts() { # <driver>: what the deps and the reports need from the file, r
     names=$(grep -aoE 'lib(SPIRV-Tools[A-Za-z-]*|display-info)\.so[.0-9]*' "$1")
   fi
   printf '%s\n' "$names" | grep -E '^lib(SPIRV-Tools[A-Za-z-]*|display-info)\.so' | sort -u | sed 's/^/needed /'
-  if grep -aq '/usr/share/drirc.d' "$1"; then echo "drirc yes"; else echo "drirc no"; fi
+  if grep -aq 'vkd3d|DXVK' "$1"; then echo "drirc builtin"
+  elif grep -aq '/usr/share/drirc.d' "$1"; then echo "drirc system"
+  else echo "drirc none"; fi
 }
 facts_of() { # <driver> -> its driver_facts, from the cache when the file is unchanged
   local d=${1%/*}
@@ -260,10 +270,29 @@ if [ -n "$ours" ] && command -v vulkaninfo >/dev/null 2>&1; then
   v_ours=$(printf '%s' "$ours" | grep -o 'Mesa [0-9.]*'); v_sys=$(printf '%s' "$sys" | grep -o 'Mesa [0-9.]*')
   [ -n "$v_sys" ] && [ "$v_ours" != "$v_sys" ] && note=" (note: system has $v_sys, the package's driver is $v_ours)"
 fi
-# 4. per-game workarounds: a driver built with meson's default /usr/local prefix never reads /usr/share/drirc.d
-#    (report only; e.g. Wuthering Waves with ray tracing hangs the GPU without them)
-if [ -d /usr/share/drirc.d ] && facts_of "$LIB" | grep -q '^drirc no$'; then
-  note="$note (note: this driver does not read /usr/share/drirc.d, so Mesa's per-game workarounds are off - update the package or rebuild with tools/rebuild-driver.sh)"
+# 4. Mesa's driconf defaults (report only). The package's drivers carry their own. One that reads the system's
+#    /usr/share/drirc.d instead (packages up to 20261207, a driver built by hand) gets the defaults of the system's
+#    Mesa: with another version there, options of its own version are missing (a 26.3.1 driver on SteamOS's 26.1.2
+#    file: no constant buffer promotion for vkd3d-proton, D3D12 feature level 12_1 instead of 12_2, no workarounds
+#    for the games Mesa added since). One built with meson's default /usr/local prefix reads none at all (e.g.
+#    Wuthering Waves with ray tracing hangs the GPU without them). "yes" / "no": a cached line of an older script
+drirc=$(facts_of "$LIB" | sed -n 's/^drirc //p')
+case "$drirc" in
+  system|yes)
+    if [ -z "${v_sys:-}" ] || [ "${v_ours:-}" != "$v_sys" ]; then
+      sysnote=""; [ -n "${v_sys:-}" ] && sysnote=", which belongs to $v_sys"
+      note="$note (note: this driver takes Mesa's per-game defaults from the system's /usr/share/drirc.d$sysnote - update the package or rebuild with tools/rebuild-driver.sh)"
+    fi ;;
+  none|no)
+    note="$note (note: this driver has no driconf defaults, so Mesa's per-game workarounds are off - update the package or rebuild with tools/rebuild-driver.sh)" ;;
+esac
+# DRIRC_CONFIGDIR in the session (environment.d): a driver with its own defaults does not read it. One that reads conf
+# files, and every Mesa driver of the system, then reads that folder in place of /usr/share/drirc.d
+if [ -n "${DRIRC_CONFIGDIR:-}" ]; then
+  case "$drirc" in
+    builtin) note="$note (note: DRIRC_CONFIGDIR is set: this driver ignores it, the system's Mesa drivers read that folder in place of /usr/share/drirc.d)" ;;
+    *) note="$note (note: DRIRC_CONFIGDIR is set: this driver and the system's Mesa drivers read that folder in place of /usr/share/drirc.d)" ;;
+  esac
 fi
 echo "ok $(date '+%F %T') $LIB ${ours}${note}" > "$STATUS"
 echo "${CHECK_MESA:+stock mode, $CHECK_MESA: }the package's ANV loads and finds the GPU: ${ours}${note}"

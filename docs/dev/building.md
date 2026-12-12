@@ -11,9 +11,10 @@ install.sh, uninstall.sh      system-wide install / removal
 enable.sh, disable.sh         per-prefix install / removal; xmx-launch.sh: Steam launch wrapper
 patches/                      Mesa 26.1.2 ANV: 0001 kernel injection and run-time compilation, 0002 debug tools,
                               0003 Large GRF (Xe-HPG, Xe2), 0005 sampler descriptor tables (FSR 4 on XMX);
-                              patches/mesa-26.3/: the same for Mesa 26.3, plus 0006, a Jay crash fix for
-                              cooperative matrix shaders, and 0007, an upstream Jay fix for a GPU hang (the
-                              unpatched driver carries 0007 too); patches/mesa-license/: Mesa's license statement and
+                              patches/mesa-26.3/: the same for Mesa 26.3, plus what the unpatched driver carries
+                              too: 0006 and 0008, Jay crash fixes (cooperative matrix and dot product shaders), 0007,
+                              an upstream Jay fix for a GPU hang, and 0009, five RE Engine games left on Jay;
+                              patches/mesa-license/: Mesa's license statement and
                               MIT text, which the release archive carries for the drivers
 layer/, xmx-stock.sh          VK_LAYER_XESS_xmx: the XMX kernels on an unpatched ANV (Xe3's and Xe2's session default; xmx-stock.sh:
                               the system's own, per game) and XeSS's Vulkan path (Xe3: every driver of the package; Xe2: unpatched)
@@ -49,7 +50,7 @@ tools/xell-probe.sh           XeLL driver-mode probe, in the debug archive only 
 tools/fsr-trace.py            reads the frame time line a debug build of the frame generation DLL writes (FFX_XEFG_TRACE=1)
 tools/gen_placeholders.py     placeholder templates for run-time kernels; tools/check_placeholders.py consistency check
 tools/split_patch.py          writes patches 0001 / 0002 from the marked source tree
-tools/build-deps.sh           builds the bundled SPIRV-Tools and libdisplay-info (lib/bundled/)
+tools/build-deps.sh           builds the bundled SPIRV-Tools (lib/bundled/)
 tools/make-release.py         builds the release archive and the debug archive (the developer scripts stay out of both)
 tools/tests/install-sandbox.sh  test: the install scripts in a sandbox (CI job install-scripts)
 tools/tests/release-sandbox.py  test: make-release.py on a made-up tree (CI job install-scripts)
@@ -74,7 +75,7 @@ The release archive holds the binaries (`igdext64.dll`, `ControlLib.dll`, the th
 | `vulkan-1.dll` | `vkwrap/` | Windows, MSVC (`cl`, `ml64`), Python 3 | Vulkan loader wrapper providing Intel private interfaces for Vulkan XeSS |
 | `lib/libvulkan_intel.so` | `icd/xmx-icd.c` | Linux, `gcc` | Forwarding Vulkan ICD (installable client driver) that loads the selected Mesa driver |
 | `lib/mesa-<ver>/libvulkan_intel.so` | `patches/` + Mesa tarball | Linux (Arch container), `meson` + `ninja` | Patched (`26.1.2`, `26.3.1`) and unpatched (`stock-26.3.1`) Mesa ANV drivers |
-| `lib/bundled/*` | `tools/build-deps.sh` | Linux (Debian 12 container), CMake + Meson | Bundled `libSPIRV-Tools.so` and `libdisplay-info.so.3` (glibc >= 2.36) for systems that lack them |
+| `lib/bundled/*` | `tools/build-deps.sh` | Linux (Debian 12 container), CMake | Bundled `libSPIRV-Tools.so` (glibc >= 2.36) for systems that lack it |
 | `layer/libVkLayer_xess_xmx.so` | `layer/` | Linux, `gcc`, `glslangValidator`, Python 3 | `VK_LAYER_XESS_xmx` Vulkan layer for unpatched ANV (stock mode, `xmx-stock.sh`) and Vulkan XeSS |
 
 ---
@@ -260,11 +261,13 @@ gcc -O2 -shared -fPIC -fvisibility=hidden -o lib/libvulkan_intel.so icd/xmx-icd.
 
 ### 2. Bundled Dependencies (`lib/bundled/`)
 
-`tools/build-deps.sh` builds the two libraries the release archive bundles in `lib/bundled/` for distributions that lack them or ship older sonames: `libSPIRV-Tools.so` (tag `vulkan-sdk-1.4.350.1`, commit `0539c81f69a3daeb706fd3477dca61435b475156`, with `SPIRV-Headers` commit `ad9184e76a66b1001c29db9b0a3e87f646c64de0`) and `libdisplay-info.so.3` (tag `0.3.0`, commit `47a5590e9c4eb35d67651b8c05a55f1a48259329`). Build them in a Debian 12 (`bookworm`, glibc 2.36) container so they run on any distribution with glibc >= 2.36 (the drivers themselves require glibc >= 2.38):
+`tools/build-deps.sh` builds the library the release archive bundles in `lib/bundled/` for distributions that lack it: `libSPIRV-Tools.so` (tag `vulkan-sdk-1.4.350.1`, commit `0539c81f69a3daeb706fd3477dca61435b475156`, with `SPIRV-Headers` commit `ad9184e76a66b1001c29db9b0a3e87f646c64de0`). Build it in a Debian 12 (`bookworm`, glibc 2.36) container so it runs on any distribution with glibc >= 2.36 (the drivers themselves require glibc >= 2.38):
 
 ```bash
 docker run --rm -v "$PWD":/src -w /src debian:bookworm tools/build-deps.sh lib/bundled
 ```
+
+Releases up to 20261207 bundled `libdisplay-info.so.3` as well. The drivers of release 20261207 did not link it: the CI container has no libdisplay-info, and Mesa then builds without it. The drivers are now built with `-Ddisplay-info=disabled`, so that a build system that has the library cannot change that. Mesa uses libdisplay-info only to read the EDID of a `VK_KHR_display` output (HDR metadata, the display's name and size), which games under gamescope or a desktop compositor do not present to.
 
 ### 3. Rebuilding a Patched Driver (`tools/rebuild-driver.sh`)
 
@@ -284,7 +287,7 @@ distrobox enter <box> -- /path/to/package/tools/rebuild-driver.sh 26.3.1      # 
 
 There are two patch series: `patches/` for Mesa `26.1.2` and `patches/mesa-26.3/` for Mesa `26.3.1` (first contributed in [#19](https://github.com/HHHHanasak1/xess-xmx-linux/issues/19) for rc1); other versions require rebasing. Both build from the release tarballs on `archive.mesa3d.org` rather than git tags, because upstream deleted the `mesa-26.3.0-rc1` tag and its commit when `staging/26.3` was re-branched.
 
-To build patched Mesa `26.1.2` by hand (for `26.3.1`, use `mesa-26.3.1.tar.xz` and `../patches/mesa-26.3/0*.patch` with the same Meson options; the unpatched `lib/mesa-stock-26.3.1/` driver is the same `26.3.1` tarball built with the same Meson options and only `../patches/mesa-26.3/0007-jay-avoid-lowering-helper-predication.patch`, an upstream fix):
+To build patched Mesa `26.1.2` by hand (for `26.3.1`, use `mesa-26.3.1.tar.xz` and `../patches/mesa-26.3/0*.patch` with the same Meson options; the unpatched `lib/mesa-stock-26.3.1/` driver is the same `26.3.1` tarball built with the same Meson options and only `../patches/mesa-26.3/0006-anv-cmat-vars-before-jay.patch`, `0007-jay-avoid-lowering-helper-predication.patch`, `0008-brw-systolic-vectorize-leftover-matrices.patch` and `0009-anv-re-engine-games-keep-jay.patch`):
 
 ```bash
 mkdir mesa && curl -sfL https://archive.mesa3d.org/mesa-26.1.2.tar.xz | tar -xJ -C mesa --strip-components=1
@@ -293,16 +296,19 @@ git am ../patches/0001-anv-cm-kernel-injection.patch          # the feature
 git am ../patches/0002-anv-cm-debug-tools.patch               # optional: ANV_CM_VIEW/GCAP/CAPTURE/... (see debugging.md)
 git am ../patches/0003-anv-cm-xe2-large-grf.patch             # Xe-HPG, Xe2: needed; Xe3: no effect (applies with or without 0002)
 git am ../patches/0005-anv-cm-sampler-descriptor-table.patch  # kernels whose sampler is a descriptor table (FSR 4 on XMX)
-meson setup build -Dprefix=/usr -Dsysconfdir=/etc -Dbuildtype=release -Dvulkan-drivers=intel -Dgallium-drivers= \
+meson setup build -Dprefix=/usr -Dsysconfdir=/etc -Dxmlconfig=disabled -Dbuildtype=release -Dvulkan-drivers=intel -Dgallium-drivers= \
   -Dglx=disabled -Dgbm=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dllvm=enabled \
-  -Dintel-rt=enabled -Dvideo-codecs= -Dvulkan-layers= -Dtools= '-Dcpp_link_args=-Wl,-rpath,$ORIGIN/../deps'
+  -Dintel-rt=enabled -Dvideo-codecs= -Dvulkan-layers= -Dtools= -Ddisplay-info=disabled \
+  '-Dcpp_link_args=-Wl,-rpath,$ORIGIN/../deps'
 ninja -C build src/intel/vulkan/libvulkan_intel.so
 ```
 
-Three of the Meson options are easy to get wrong:
+Five of the Meson options are easy to get wrong:
 
-* `'-Dcpp_link_args=-Wl,-rpath,$ORIGIN/../deps'` (use single quotes so the shell keeps `$ORIGIN`): lets the driver find `libSPIRV-Tools.so` and `libdisplay-info.so.3` in the package's `lib/deps/` inside the Steam Linux Runtime container, where `tools/session-check.sh` places them on systems that lack them. Without this, the driver loads on the host but can fail inside the game's container. Check that `readelf -d libvulkan_intel.so | grep RUNPATH` shows `$ORIGIN/../deps`.
-* `-Dprefix=/usr -Dsysconfdir=/etc`, even though nothing is installed system-wide: the driver reads Mesa's per-game workarounds from `<prefix>/share/drirc.d`, and with Meson's default `/usr/local` it runs without them (Wuthering Waves with ray tracing then hangs the GPU within a minute).
+* `'-Dcpp_link_args=-Wl,-rpath,$ORIGIN/../deps'` (use single quotes so the shell keeps `$ORIGIN`): lets the driver find `libSPIRV-Tools.so` in the package's `lib/deps/` inside the Steam Linux Runtime container, where `tools/session-check.sh` places it. Without this, the driver loads on the host but can fail inside the game's container. Check that `readelf -d libvulkan_intel.so | grep RUNPATH` shows `$ORIGIN/../deps`.
+* `-Dxmlconfig=disabled`: Mesa then compiles its `driconf` defaults (the per-engine and per-game options of `src/util/00-mesa-defaults.conf` and, from Mesa 26.2 on, `src/intel/vulkan/00-anv-defaults.conf`) into the driver. Without this option the driver reads them at run time from `<prefix>/share/drirc.d`, which holds the files of the *system's* Mesa: on SteamOS (Mesa 26.1.2) a 26.3.1 driver then ran without the options Mesa added in 26.2 and 26.3 (`anv_promote_cbv_to_push_buffers` and `anv_enable_fully_covered` for vkd3d-proton, the workarounds for newer games), and with Meson's default `/usr/local` prefix it found no file at all (Wuthering Waves with ray tracing then hangs the GPU within a minute). Check that `grep -aq 'vkd3d|DXVK' libvulkan_intel.so` succeeds and that `grep -aq -e '/drirc\.d' -e DRIRC_CONFIGDIR libvulkan_intel.so` fails. A driver built this way reads no `drirc` file (not the system's, not `/etc/drirc` or `~/.drirc`, not a folder named by `DRIRC_CONFIGDIR`); an option set in the environment still wins over its built-in entry (`anv_disable_jay=false %command%`, [../launch-options.md](../launch-options.md#mesas-per-game-defaults)). The built-in table keeps only the `driver` and `device` attributes of a `<device>` section (`src/util/driconf_static.py`). The 26.1.2 and 26.3.1 files use no other. Mesa main has a section that `device_version_regexp` limits to Xe2 and newer (an option for CONTROL Resonant); a Mesa 27 driver built this way would apply it on Xe-HPG too.
+* `-Dprefix=/usr -Dsysconfdir=/etc`: kept as before; they no longer decide where `driconf` comes from.
+* `-Ddisplay-info=disabled`: without it, a build system that has libdisplay-info gives a driver that needs `libdisplay-info.so.3`. The Steam Linux Runtime container lacks that library and the package does not carry it, so such a driver loads in games only where the host has the library for `tools/session-check.sh` to copy. Check that `objdump -p libvulkan_intel.so | grep NEEDED` does not list it.
 * `-Dintel-rt=enabled`: without it, the driver exposes no Vulkan ray tracing extensions and games hide their ray tracing options.
 
 ---
@@ -337,20 +343,28 @@ python3 tools/split_patch.py <mesa tree> mesa-26.1.2 <out dir>
 
 Contributed in [#16](https://github.com/HHHHanasak1/xess-xmx-linux/issues/16) for Xe2, and extended to Xe-HPG in [#31](https://github.com/HHHHanasak1/xess-xmx-linux/issues/31), [#32](https://github.com/HHHHanasak1/xess-xmx-linux/issues/32), and [#39](https://github.com/HHHHanasak1/xess-xmx-linux/issues/39). Switches `STATE_COMPUTE_MODE` Large GRF Mode on around 256-GRF CM kernels on Xe-HPG and Xe2, and switches it off before non-CM compute walkers, Mesa's own BLORP compute work (`blorp_exec_on_compute`), ray tracing (`cmd_buffer_trace_rays`), internal simple shaders (`genX_simple_shader.c`), device-generated commands (`genX_cmd_dgc.c` on 26.3), at the end of command buffers, and before executing secondary command buffers (see [how-it-works.md](how-it-works.md)). It also drops direct CM dispatches with a zero workgroup count in any dimension, which the Vulkan specification makes a no-op, on every generation. Applies cleanly with or without `0002`.
 
-*(There is no `0004` patch any more. It was a Mesa bug fix for Resident Evil Requiem and its demo, Pragmata, and Monster Hunter Stories 3: Mesa's `drirc` enabled `anv_emulate_divergent_barriers` for them, a lowering that only works with `brw`, causing a crash at startup in `jay_opt_propagate_forwards` when Jay was active. Mesa 26.3's `drirc` now pairs `anv_emulate_divergent_barriers` with `anv_disable_jay` for those games, and SteamOS's 26.1.2 `drirc` has no ANV entries for them, so the patch was dropped with 26.3.0.)*
+*(There is no `0004` patch any more. It was a Mesa bug fix for Resident Evil Requiem and its demo, Pragmata, and Monster Hunter Stories 3: Mesa's `drirc` enabled `anv_emulate_divergent_barriers` for them, a lowering that only works with `brw`, causing a crash at startup in `jay_opt_propagate_forwards` when Jay was active. Mesa 26.3's `drirc` now pairs `anv_emulate_divergent_barriers` with `anv_disable_jay` for those games, so the patch was dropped with 26.3.0. On SteamOS the 26.3.1 drivers of releases up to 20261207 never saw that pair: they read the system's 26.1.2 `drirc`, which has no ANV entries for these games, and compiled them with Jay (on Xe2 and Xe3) and without the workaround. The 26.3.1 drivers now carry Mesa 26.3.1's own entries (`-Dxmlconfig=disabled`, [Building Mesa ANV by Hand](#4-building-mesa-anv-by-hand)): the seven RE Engine executables Mesa lists (`re9.exe`, `re9demo.exe`, `PRAGMATA.exe`, `PRAGMATA_SKETCHBOOK.exe`, the two of Monster Hunter Stories 3, `DD2.exe`) would be compiled with `brw` and the emulated barriers, as a system's own Mesa 26.3.1 compiles them. Mesa's file calls each entry a "Temporary workaround until we can shim XeSS and unhide the vendor id": these games pick a shader that Intel hardware cannot run as written when they see no Intel GPU. The package shims XeSS and shows the vendor id, so `0009` (below) leaves five of the entries out; the two of Monster Hunter Stories 3 stay. `anv_disable_jay=false anv_emulate_divergent_barriers=false %command%` returns one of these two to Jay without the workaround ([../launch-options.md](../launch-options.md#mesas-per-game-defaults)).)*
 
 ### `0005-anv-cm-sampler-descriptor-table.patch` (26.1.2 and 26.3.1)
 
 Handles CM kernels whose sampler is passed in a D3D12 descriptor table rather than as a static sampler, as used by the FSR 4 on XMX plugin ([../games.md](../games.md)). vkd3d-proton puts one push-constant dword per descriptor table at the end of the push constants, and that sampler table is the last root parameter, so the surface tables end one dword earlier; the sampler state is copied from vkd3d-proton's sampler heap at dispatch time. XeSS uses static samplers and does not take this path.
 
-### `0006-anv-cmat-vars-before-jay.patch` (26.3.1 only)
+### `0006-anv-cmat-vars-before-jay.patch` (26.3.1, also in the unpatched driver)
 
 Fixes an upstream Mesa 26.3 bug (not part of the XMX feature). Cooperative matrix lowering (`brw_nir_lower_cmat`) leaves `function_temp` variables behind (in a compute shader of Cyberpunk 2077, dead stores into `ivec8` vectors) and runs no variable-to-SSA or dead-variable pass afterward. When those derefs reach Jay, `jay_emit_instr` hits `UNREACHABLE("All derefs should've been lowered")`. In a release build (`__builtin_unreachable`), execution jumps into whatever function the compiler placed next (`jay_emit_fb_write` when built with GCC 15; GCC 16 happened not to crash), crashing the game while compiling the shader. Patch `0006` runs `nir_lower_vars_to_ssa`, `nir_opt_dead_write_vars`, `nir_remove_dead_variables`, and `nir_opt_dce` right after `brw_nir_lower_cmat`.
 
 ### `0007-jay-avoid-lowering-helper-predication.patch` (26.3.1, also in the unpatched driver)
 
-Fixes an upstream Mesa 26.3.1 GPU hang (not part of the XMX feature). With Jay, some fragment shaders hang the render engine: the game freezes, the kernel log shows `Engine reset: engine_class=rcs` and `Timedout job ... in <game>`, and the game then reports `E_OUTOFMEMORY` from `CommandList->Close()` while its memory use keeps growing. In Wuthering Waves this happens about 15 s after a loading screen ends in some areas, in every run. 26.3.1 carries upstream's "jay: Lower demote to terminate unless the shader uses derivatives" (`64141f32c75`, main `d445f7168f2`) without the commit that follows it in the same merge request, "jay: Avoid lowering helper predication in more cases" (main `b3b7c5e4974`); `0007` is that commit, backported to 26.3.1. A git bisect from 26.3.0 to 26.3.1 ended at `64141f32c75`, and on main the hang is gone from `b3b7c5e4974` on (its parent still hangs). Adapted to 26.3: `setup_exit_block()` in `jay_lower_helpers.c` keeps the 26.3.1 code, whose first branch is the case main now asserts, and `jay_alloc_def()` takes no bit size argument on 26.3. `0006` and `0007` are independent of each other and of the XMX patches. Drop `0007` once a 26.3.x release includes the fix.
+Fixes an upstream Mesa 26.3.1 GPU hang (not part of the XMX feature). With Jay, some fragment shaders hang the render engine: the game freezes, the kernel log shows `Engine reset: engine_class=rcs` and `Timedout job ... in <game>`, and the game then reports `E_OUTOFMEMORY` from `CommandList->Close()` while its memory use keeps growing. In Wuthering Waves this happens about 15 s after a loading screen ends in some areas, in every run. 26.3.1 carries upstream's "jay: Lower demote to terminate unless the shader uses derivatives" (`64141f32c75`, main `d445f7168f2`) without the commit that follows it in the same merge request, "jay: Avoid lowering helper predication in more cases" (main `b3b7c5e4974`); `0007` is that commit, backported to 26.3.1. A git bisect from 26.3.0 to 26.3.1 ended at `64141f32c75`, and on main the hang is gone from `b3b7c5e4974` on (its parent still hangs). Adapted to 26.3: `setup_exit_block()` in `jay_lower_helpers.c` keeps the 26.3.1 code, whose first branch is the case main now asserts, and `jay_alloc_def()` takes no bit size argument on 26.3. `0006`, `0007` and `0008` are independent of each other and of the XMX patches. Drop `0007` once a 26.3.x release includes the fix.
 
+### `0008-brw-systolic-vectorize-leftover-matrices.patch` (26.3.1, also in the unpatched driver)
+
+Fixes an upstream Mesa bug (26.2 and later, not part of the XMX feature) with the same symptom as `0006` and another cause. On Xe2 and Xe3, `brw_nir_opt_systolic_vectorize` turns chains of 4x8-bit integer dot products (XeSS's DP4a network through vkd3d-proton) into DPAS matrix products. It builds the accumulator matrix, then the A matrix, then the B matrix, each in a `function_temp` variable, and can give up after the first ones are built; their stores stay in the shader, and when no chain of the shader is vectorized nothing lowers them. They reach Jay's `UNREACHABLE("All derefs should've been lowered")`: an assertion in a build with assertions, undefined behaviour in a release build. A driver built with GCC 15.2 dies with `SIGSEGV` while Wuthering Waves compiles one of XeSS's DP4a kernels; the release's GCC 16.2.1 build happens to carry on (and generates the same code as with the fix). `0006` does not cover it: its cleanup runs after `brw_nir_lower_cmat`, only for shaders that use cooperative matrices. `0008` makes the pass remove the matrices it built when it gives up on a chain. Mesa main (`3c83f865bfe`) still has the bug.
+
+
+### `0009-anv-re-engine-games-keep-jay.patch` (26.3.1, also in the unpatched driver)
+
+Leaves five of Mesa 26.3.1's per-game entries out of `src/intel/vulkan/00-anv-defaults.conf`: Pragmata, Pragmata Sketchbook, Resident Evil Requiem, its demo and Dragon's Dogma 2 (`PRAGMATA.exe`, `PRAGMATA_SKETCHBOOK.exe`, `re9.exe`, `re9demo.exe`, `DD2.exe`). Mesa compiles them with `brw` and `anv_emulate_divergent_barriers` as a "temporary workaround until we can shim XeSS and unhide the vendor id": the games choose a shader that Intel hardware cannot run as written only when they see no Intel GPU, which DXVK hides from a game with an old XeSS library. The package is that state: its shim runs XeSS, and its session shows the vendor id (`force_vk_vendor=0`). Resident Evil Requiem on an Arc B390 (25 W, XeSS-FG 5x, the same spot, interleaved runs): Jay 24.50 to 24.53 real frames a second and 39.7 to 40.1 ms of GPU time a frame, `brw` with the workaround 23.24 and 23.27 and 42.6 to 42.9 ms, the same picture, no engine reset, and Proton's log shows that DXVK does not hide the vendor id. The two entries of Monster Hunter Stories 3 and its trial stay: their TODO says that showing the vendor id did not completely fix the trial. `anv_disable_jay=true anv_emulate_divergent_barriers=true %command%` gives one of the five games Mesa's behaviour back, for a game whose vendor id is hidden on purpose (`force_vk_vendor=-1`) ([../launch-options.md](../launch-options.md#mesas-per-game-defaults)).
 ---
 
 ## Code Style (`.clang-format`)

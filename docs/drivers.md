@@ -12,18 +12,20 @@ For initial installation and `xmx-stock.sh` (running a single game on your Linux
 
 | Driver in `lib/` | Description | How it is selected |
 |---|---|---|
-| **Mesa 26.3.1 unpatched** (`lib/mesa-stock-26.3.1/`) | Upstream Mesa 26.3.1 without this project's XMX patches. This project's Vulkan layer `VK_LAYER_XESS_xmx` (`layer/libVkLayer_xess_xmx.so`) injects the XMX kernels from outside the driver. It performs like the patched 26.3.0 driver on Xe3 ([performance.md](performance.md)) and needs no XMX patch carried across Mesa versions. It carries one upstream Mesa fix that 26.3.1 lacks, `patches/mesa-26.3/0007` (a GPU hang in some fragment shaders on Jay, [dev/building.md](dev/building.md#0007-jay-avoid-lowering-helper-predicationpatch-2631-also-in-the-unpatched-driver)); the patched 26.3.1 driver has it too. On Xe2 the layer compiles every kernel for 128 GRF (see below); Xe2 stock mode is untested on real hardware. | Session default on **Xe3** (Panther Lake, Wildcat Lake) and **Xe2** (Battlemage, Lunar Lake): the IDs Mesa 26.3 lists, `layer/gpu-ids.txt` |
+| **Mesa 26.3.1 unpatched** (`lib/mesa-stock-26.3.1/`) | Upstream Mesa 26.3.1 without this project's XMX patches. This project's Vulkan layer `VK_LAYER_XESS_xmx` (`layer/libVkLayer_xess_xmx.so`) injects the XMX kernels from outside the driver. It performs like the patched 26.3.0 driver on Xe3 ([performance.md](performance.md)) and needs no XMX patch carried across Mesa versions. It carries three fixes of Mesa 26.3.1 bugs, as the patched 26.3.1 driver does: `patches/mesa-26.3/0007` (upstream's fix for a GPU hang in some fragment shaders on Jay, [dev/building.md](dev/building.md#0007-jay-avoid-lowering-helper-predicationpatch-2631-also-in-the-unpatched-driver)) and `0006` and `0008` (two kinds of compute shader that reach Jay with leftover variable accesses, where the driver crashed or not depending on the compiler it was built with). `0009` leaves five RE Engine games on Jay, where Mesa 26.3.1 compiles them with `brw` until XeSS is shimmed and the Intel GPU shown, which the package does ([dev/building.md](dev/building.md#0009-anv-re-engine-games-keep-jaypatch-2631-also-in-the-unpatched-driver)). On Xe2 the layer compiles every kernel for 128 GRF (see below); Xe2 stock mode is untested on real hardware. | Session default on **Xe3** (Panther Lake, Wildcat Lake) and **Xe2** (Battlemage, Lunar Lake): the IDs Mesa 26.3 lists, `layer/gpu-ids.txt` |
 | **Mesa 26.3.1 patched** (`lib/mesa-26.3.1/`) | Mesa 26.3.1 with `patches/mesa-26.3/` applied (initial 26.3 patches by @kas5852, [#19](https://github.com/HHHHanasak1/xess-xmx-linux/issues/19)). 256-register CM kernels on Xe-HPG and Xe2 require hardware Large GRF Mode, which only the driver can switch (`patches/0003`). That patch was contributed in [#16](https://github.com/HHHHanasak1/xess-xmx-linux/issues/16) for Xe2 and extended to Xe-HPG in [#31](https://github.com/HHHHanasak1/xess-xmx-linux/issues/31), [#32](https://github.com/HHHHanasak1/xess-xmx-linux/issues/32), and [#39](https://github.com/HHHHanasak1/xess-xmx-linux/issues/39). Xe-HPG needs it: its SIMD8 kernel set spills at 128 GRF, so `VK_LAYER_XESS_xmx` does not serve Xe-HPG. On Xe2 it runs the kernels at their own 256 GRF, where the layer uses 128. | Session default on **Xe-HPG** (Alchemist) and every PCI ID the layer does not serve, including Panther Lake and Wildcat Lake IDs outside that list; on Xe2 with `XMX_DRIVER=patched` |
 | **Mesa 26.1.2 patched** (`lib/mesa-26.1.2/`) | Mesa 26.1.2 with `patches/` applied. This is the driver from earlier releases and is the same Mesa version as SteamOS's own. | Per game (`MESA=26.1`), chosen with `tools/switch-driver.sh 26.1`, or switched to by the session check if 26.3.1 fails to load |
 
 On both 26.3.1 drivers, Mesa's new shader compiler backend **Jay** (the default on Xe2 and Xe3) makes the games' own shaders much faster ([performance.md](performance.md)).
+
+Each driver has the per-engine and per-game defaults of its own Mesa version (`driconf`) built in and reads no `drirc` file, so it behaves the same on every distribution. Up to release 20261207 the drivers read the system's `/usr/share/drirc.d` instead, which on SteamOS holds Mesa 26.1.2's file: the 26.3.1 drivers then ran without what Mesa 26.2 and 26.3 added. What this changes for games, and how to set an option for one game, is in [launch-options.md](launch-options.md#mesas-per-game-defaults).
 
 ### Library Requirements
 
 The prebuilt drivers in the archive are compiled on Arch Linux and require **glibc 2.38** and **libwayland-client 1.24** or newer:
 * Verified to load on SteamOS, Arch Linux, openSUSE Tumbleweed, Void Linux, Fedora 43, and Ubuntu 25.10.
 * Debian 13 and Ubuntu 24.04 ship `libwayland-client` 1.23 (`undefined symbol: wl_fixes_interface`); on those distributions, build a driver against your system's libraries with `tools/rebuild-driver.sh` ([below](#rebuilding-a-driver-after-a-system-update)).
-* `libSPIRV-Tools.so` and `libdisplay-info.so.3` are bundled in `lib/bundled/` for distributions that lack them or name them differently.
+* `libSPIRV-Tools.so` is bundled in `lib/bundled/` for distributions that lack it or name it differently.
 
 ---
 
@@ -93,7 +95,7 @@ To prevent this, `install.sh` enables the systemd user unit `xess-xmx-check.serv
 ### What `session-check.sh` Does
 
 1. **Populates `lib/deps/` for the Steam Linux Runtime:**
-   Proton games run inside the Steam Linux Runtime (`pressure-vessel`) container, which hides the host's `/usr`. The container does not include `libSPIRV-Tools.so` or `libdisplay-info.so.3` unless another host Vulkan driver (such as `radeon` or `nouveau`) pulls them in. Some distributions also name SPIRV-Tools `libSPIRV-Tools-shared.so` (Void Linux) or `libSPIRV-Tools-<version>.so` (openSUSE). Every driver in the package has `RUNPATH` set to `$ORIGIN/../deps`. At each login, `session-check.sh` copies the host's 64-bit `libSPIRV-Tools.so` and `libdisplay-info.so.3` into `lib/deps/`. If the host lacks them, it copies the archive's fallback builds from `lib/bundled/` instead.
+   Proton games run inside the Steam Linux Runtime (`pressure-vessel`) container, which hides the host's `/usr`. The container does not include `libSPIRV-Tools.so` unless another host Vulkan driver (such as `radeon` or `nouveau`) pulls it in. Some distributions also name SPIRV-Tools `libSPIRV-Tools-shared.so` (Void Linux) or `libSPIRV-Tools-<version>.so` (openSUSE). Every driver in the package has `RUNPATH` set to `$ORIGIN/../deps`. At each login, `session-check.sh` copies the host's 64-bit `libSPIRV-Tools.so` into `lib/deps/`. If the host lacks it, it copies the archive's fallback build from `lib/bundled/` instead. The drivers of the archive need no other library the container lacks; a driver built without `-Ddisplay-info=disabled` also needs `libdisplay-info.so.3`, which the check copies from the host the same way (the archive has no copy of it).
 2. **Cleans stale cached `.cmk` kernels:**
    Computes the current compiler toolchain generation hashes for the patched drivers and stores them in `~/.cache/xess-xmx/kernel-gens`. If an update changed the toolchain generation, it removes the patched drivers' old `*_*_<old_gen>.cmk` files from `~/.cache/xess-xmx/kernels/` (the layer's `.cml` files are not removed; new ones get new names).
 3. **Verifies that the driver loads and finds the GPU:**
@@ -106,7 +108,7 @@ To prevent this, `install.sh` enables the systemd user unit `xess-xmx-check.serv
 
 ### Checking Driver Status
 
-`session-check.sh` writes its result (`ok` or `FAILED`, the driver path, the Mesa version string, and notes if the host's Mesa version differs or if `/usr/share/drirc.d` is not read) to `~/.cache/xess-xmx/driver-status`:
+`session-check.sh` writes its result (`ok` or `FAILED`, the driver path, the Mesa version string, and notes if the host's Mesa version differs, if the driver does not carry Mesa's `driconf` defaults itself, or if `DRIRC_CONFIGDIR` is set for the session) to `~/.cache/xess-xmx/driver-status`:
 
 ```bash
 cat ~/.cache/xess-xmx/driver-status
@@ -130,7 +132,7 @@ If a system update (such as a new SteamOS update) breaks the prebuilt drivers in
 1. Detects your host system's 64-bit Mesa version from `/run/host/usr/lib*/libvulkan_intel.so` or `/usr/lib*/libvulkan_intel.so`, or uses the version you pass as an argument (`26.1.2`, `26.3.1`).
 2. Downloads the official `mesa-<version>.tar.xz` release tarball from `archive.mesa3d.org` into `${XMX_MESA_DIR:-~/.cache/xess-xmx/mesa-src}/<version>` and verifies its SHA-256 checksum.
 3. Applies the matching patch series (`patches/mesa-26.3/` for 26.3, `patches/` otherwise) with `git am`. If the patches do not apply cleanly to that Mesa version, the script aborts without changing anything.
-4. Compiles `libvulkan_intel.so` with Meson and Ninja. The build is configured with `-Dprefix=/usr -Dsysconfdir=/etc` so `/usr/share/drirc.d` game profiles are read. It is also configured with `-Dintel-rt=enabled` for ray tracing and with `RUNPATH` `$ORIGIN/../deps`.
+4. Compiles `libvulkan_intel.so` with Meson and Ninja. The build is configured with `-Dxmlconfig=disabled`, so the driver carries the per-game defaults (`driconf`) of its own Mesa version instead of reading the system Mesa's `/usr/share/drirc.d`. It is also configured with `-Dintel-rt=enabled` for ray tracing, with `-Ddisplay-info=disabled` so that it needs no `libdisplay-info.so.3`, and with `RUNPATH` `$ORIGIN/../deps`.
 5. Tests the newly built driver with `tools/session-check.sh --dry-run`.
 6. Installs it into `lib/mesa-<version>/libvulkan_intel.so` (keeping any previous file as `.prev`) and makes it the default patched driver via `tools/switch-driver.sh`.
 

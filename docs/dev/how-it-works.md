@@ -207,6 +207,10 @@ XeSS uses static samplers in its root signature, which vkd3d-proton turns into i
 
 In Mesa 26.3, `brw_nir_lower_cmat` (cooperative matrix lowering) leaves dead `nir_var_function_temp` vector stores behind in a compute shader of Cyberpunk 2077. While the old `brw` compiler backend handles leftover variable derefs, Jay (the default compiler on Xe2 and Xe3 in 26.3) hits `UNREACHABLE("All derefs should've been lowered")` in `jay_emit_instr`, which in a release build (`__builtin_unreachable`) jumps into unrelated code (`jay_emit_fb_write` when built with GCC 15) and crashes while the game compiles the shader. Patch `0006` runs `nir_lower_vars_to_ssa`, `nir_opt_dead_write_vars`, `nir_remove_dead_variables` (`nir_var_function_temp`), and `nir_opt_dce` right after `brw_nir_lower_cmat` in `anv_shader_lower_nir`.
 
+### Patch `0008` (Mesa 26.3 only): Leftover Matrices of the Dot Product Vectorizer
+
+The same `UNREACHABLE` is reached by shaders without cooperative matrices: `brw_nir_opt_systolic_vectorize` (Xe2 and Xe3) builds the matrices for a DPAS product in `function_temp` variables and leaves their stores behind when it gives up on a chain of dot products (one of XeSS's DP4a kernels in Wuthering Waves). Patch `0008` removes them in the pass ([building.md](building.md#0008-brw-systolic-vectorize-leftover-matricespatch-2631-also-in-the-unpatched-driver)). The unpatched driver is built with `0006`, `0007` and `0008` as well.
+
 ---
 
 ## 6. The Unpatched-Driver Vulkan Layer (`VK_LAYER_XESS_xmx`)

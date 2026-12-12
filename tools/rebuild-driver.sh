@@ -75,17 +75,23 @@ if ! git -c user.name=xess-xmx -c user.email=xmx@localhost am --quiet "$PATCHES"
   echo "!! the patches do not apply to Mesa $VER - they need to be rebased (nothing was changed)"
   exit 2
 fi
-# prefix/sysconfdir as the system's Mesa: the driver reads its per-game workarounds from <datadir>/drirc.d, and without
-# the vkd3d entries there Wuthering Waves hangs the GPU with ray tracing on.
+# -Dxmlconfig=disabled: the driver gets the driconf defaults of its own Mesa version compiled in (per-engine and
+# per-game options; without the vkd3d entries Wuthering Waves hangs the GPU with ray tracing on). A driver that reads
+# them from <datadir>/drirc.d at run time gets the file of the system's Mesa, which is another version on most
+# systems (SteamOS: 26.1.2, where a 26.3.1 driver then runs without its own defaults for vkd3d-proton).
+# -Ddisplay-info=disabled: the driver does not link libdisplay-info, also where the build system has it (Mesa uses it
+# for the EDID of VK_KHR_display outputs only; the Steam Linux Runtime lacks it and the package does not carry it).
 # Run path lib/deps: copies of the host libraries the Steam Linux Runtime does not have (tools/session-check.sh fills it)
-OPTS="-Dprefix=/usr -Dsysconfdir=/etc -Dbuildtype=release -Dvulkan-drivers=intel -Dgallium-drivers= -Dglx=disabled -Dgbm=disabled -Degl=disabled
+OPTS="-Dprefix=/usr -Dsysconfdir=/etc -Dxmlconfig=disabled -Dbuildtype=release -Dvulkan-drivers=intel -Dgallium-drivers= -Dglx=disabled -Dgbm=disabled -Degl=disabled
       -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dllvm=enabled -Dintel-rt=enabled -Dvideo-codecs= -Dvulkan-layers=
-      -Dtools= -Dcpp_link_args=-Wl,-rpath,\$ORIGIN/../deps"
+      -Dtools= -Ddisplay-info=disabled -Dcpp_link_args=-Wl,-rpath,\$ORIGIN/../deps"
 if [ -d build ]; then meson setup --reconfigure build $OPTS >/dev/null; else meson setup build $OPTS >/dev/null; fi
 ninja -C build src/intel/vulkan/libvulkan_intel.so
 NEW="$T/build/src/intel/vulkan/libvulkan_intel.so"
-if ! grep -aq '/usr/share/drirc.d' "$NEW"; then
-  echo "!! the new driver does not read /usr/share/drirc.d (wrong prefix); not installed"
+# as CI checks it (.github/workflows/build.yml): the table of Mesa's defaults is in the driver, with the engine pattern
+# of the vkd3d-proton / DXVK entry, and neither the folder nor the variable a driver reads conf files from
+if ! grep -aq 'vkd3d|DXVK' "$NEW" || grep -aq -e '/drirc\.d' -e 'DRIRC_CONFIGDIR' "$NEW"; then
+  echo "!! the new driver does not carry its own driconf defaults (-Dxmlconfig=disabled had no effect); not installed"
   exit 3
 fi
 # test the new driver before installing it (same checks as the session check)

@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx <noreply@example.invalid>
+Date: Thu, 10 Dec 2026 14:40:00 +0900
+Subject: [PATCH] anv: five RE Engine games keep Jay where XeSS sees the Intel
+ GPU (xess-xmx-linux)
+
+Mesa 26.3.1's 00-anv-defaults.conf compiles Pragmata, its Sketchbook,
+Resident Evil Requiem, its demo and Dragon's Dogma 2 with brw and
+anv_emulate_divergent_barriers, as a "temporary workaround until we can
+shim XeSS and unhide the vendor id": these games choose a shader that
+Intel hardware cannot run as written only when they see no Intel GPU,
+which DXVK hides from a game with an old XeSS library.
+
+This project's package is that state: its shim runs XeSS, and its
+session shows the vendor id (force_vk_vendor=0). Resident Evil Requiem
+on an Arc B390 (Xe3, 25 W, XeSS-FG 5x, the same spot, interleaved
+runs): Jay 24.50 to 24.53 real frames a second and 39.7 to 40.1 ms of
+GPU time a frame, brw with the workaround 23.24 and 23.27 and 42.6 to
+42.9 ms; the same picture, no engine reset, and Proton's log shows that
+DXVK does not hide the vendor id. The two entries of Monster Hunter
+Stories 3 stay: their TODO says that showing the vendor id did not
+completely fix its trial.
+
+A game that hides the vendor id on purpose (force_vk_vendor=-1) gets
+the shader the entries were for: anv_disable_jay=true
+anv_emulate_divergent_barriers=true gives it Mesa's behaviour back.
+
+Downstream only (xess-xmx-linux), not for upstream.
+---
+ src/intel/vulkan/00-anv-defaults.conf | 25 -------------------------
+ 1 file changed, 25 deletions(-)
+
+diff --git a/src/intel/vulkan/00-anv-defaults.conf b/src/intel/vulkan/00-anv-defaults.conf
+index fc7e76b..d389bd5 100644
+--- a/src/intel/vulkan/00-anv-defaults.conf
++++ b/src/intel/vulkan/00-anv-defaults.conf
+@@ -195,16 +195,6 @@
+         <application name="Indiana Jones: The Great Circle" application_name_match="TheGreatCircle">
+             <option name="anv_write_lookup_maps_unconditionally" value="true" />
+         </application>
+-        <application name="Pragmata" executable="PRAGMATA.exe">
+-            <!-- Temporary workaround until we can shim XeSS and unhide the vendor id -->
+-            <option name="anv_emulate_divergent_barriers" value="true" />
+-            <option name="anv_disable_jay" value="true" />
+-        </application>
+-        <application name="Pragmata Sketchbook" executable="PRAGMATA_SKETCHBOOK.exe">
+-            <!-- Temporary workaround until we can shim XeSS and unhide the vendor id -->
+-            <option name="anv_emulate_divergent_barriers" value="true" />
+-            <option name="anv_disable_jay" value="true" />
+-        </application>
+         <application name="Monster Hunter Stories 3: Twisted Reflection" executable="MONSTER_HUNTER_STORIES_3_TWISTED_REFLECTION.exe">
+             <!-- Temporary workaround until we can shim XeSS and unhide the vendor id -->
+             <!-- TODO: According to the discussion on #15414, showing vendor id
+@@ -220,21 +210,6 @@
+             <option name="anv_emulate_divergent_barriers" value="true" />
+             <option name="anv_disable_jay" value="true" />
+         </application>
+-        <application name="Resident Evil Requiem" executable="re9.exe">
+-            <!-- Temporary workaround until we can shim XeSS and unhide the vendor id -->
+-            <option name="anv_emulate_divergent_barriers" value="true" />
+-            <option name="anv_disable_jay" value="true" />
+-        </application>
+-        <application name="Resident Evil Requiem Demo" executable="re9demo.exe">
+-            <!-- Temporary workaround until we can shim XeSS and unhide the vendor id -->
+-            <option name="anv_emulate_divergent_barriers" value="true" />
+-            <option name="anv_disable_jay" value="true" />
+-        </application>
+-        <application name="Dragon's Dogma 2" executable="DD2.exe">
+-            <!-- Temporary workaround until we can shim XeSS and unhide the vendor id -->
+-            <option name="anv_emulate_divergent_barriers" value="true" />
+-            <option name="anv_disable_jay" value="true" />
+-        </application>
+         <application name="Mount And Blade" executable="TaleWorlds.MountAndBlade.Launcher.exe">
+             <option name="anv_enable_opt_atomic_branch_compute_only" value="1" />
+         </application>

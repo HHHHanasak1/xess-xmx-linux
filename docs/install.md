@@ -69,7 +69,7 @@ Then reboot or log out and back in so Steam drops the session environment variab
 * **System libraries for the prebuilt drivers:** The drivers in the release archive (`lib/mesa-stock-26.3.1/`, `lib/mesa-26.3.1/`, `lib/mesa-26.1.2/`) are built on Arch Linux and require **glibc 2.38** and **libwayland-client 1.24** or newer.
   - Checked to load on SteamOS, Arch Linux, openSUSE Tumbleweed, Void Linux, Fedora 43, and Ubuntu 25.10.
   - Debian 13 and Ubuntu 24.04 ship `libwayland-client` 1.23 (`undefined symbol: wl_fixes_interface`). On those distributions, build the driver against your system libraries with `tools/rebuild-driver.sh` ([drivers.md](drivers.md), [dev/building.md](dev/building.md)). On Xe3 and Xe2, then switch to it with `XMX_DRIVER=patched ./install.sh`.
-  - `libSPIRV-Tools.so` and `libdisplay-info.so.3` are bundled in `lib/bundled/` for distributions that lack them or name them differently.
+  - `libSPIRV-Tools.so` is bundled in `lib/bundled/` for distributions that lack it or name it differently.
 * **Command-line tools for `install.sh`:**
   - To unpack the compiler bundle: `curl`, `ar` (from `binutils`), `tar`, and `zstd`.
   - For the Proton hook, the session check, and `tools/fsr-fg.sh`: `python3`.
@@ -100,7 +100,7 @@ Then reboot or log out and back in so Steam drops the session environment variab
    - Watches your Proton and `compatdata` folders across all Steam libraries and automatically re-installs `igdext64.dll`, `ControlLib.dll`, and `user_settings.py` whenever a Proton updates or a newly launched game creates a prefix.
 5. **Enables the pre-session driver check (`xess-xmx-check.service`):**
    - Runs `~/.config/xess-xmx/session-check.sh` (`tools/session-check.sh`) before every graphical session starts.
-   - Copies `libSPIRV-Tools.so` and `libdisplay-info.so.3` from the host (or from `lib/bundled/`) into `lib/deps/` so the driver can load inside the Steam Linux Runtime (`pressure-vessel`) container.
+   - Copies `libSPIRV-Tools.so` from the host (or from `lib/bundled/`) into `lib/deps/` so the driver can load inside the Steam Linux Runtime (`pressure-vessel`) container.
    - Verifies that the package's driver loads and enumerates the GPU. In a patched session, if a system update broke the active driver, it switches to the other patched driver of the package (`lib/mesa-26.1.2` or `lib/mesa-26.3.1`); if none loads, the session falls back to the system's drivers. In a stock session, if the check fails, the session falls back to the system's drivers. It writes the result to `~/.cache/xess-xmx/driver-status` ([drivers.md](drivers.md)).
 
 ### Installer Environment Options
