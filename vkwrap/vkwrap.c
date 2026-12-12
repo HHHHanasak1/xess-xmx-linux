@@ -17,8 +17,9 @@
  * XeSS is told "supported" only when the layer or the package's patched driver serves this device: vkCreateDevice
  * creates the self-test placeholder (1x1x19) and looks for C:\igdext_kernels\layer_canary (the layer's answer) or,
  * without it, anv_canary (the patched driver's). With the layer, the push goes to it as above. With the patched driver
- * alone ("driver mode": Xe-HPG, which the layer does not serve, and Xe2 on the patched driver, which the layer leaves
- * to the driver's 256-GRF kernels; in stock mode Xe2 goes through the layer), this DLL gives the driver what it knows
+ * alone ("driver mode": Xe-HPG and Arrow Lake-H, which the layer does not serve, and Xe2 on the patched driver, which
+ * the layer leaves to the driver's 256-GRF kernels; in perf or stock mode Xe2 goes through the layer; xmx_kind() names
+ * the GPUs XeSS is told about), this DLL gives the driver what it knows
  * from vkd3d-proton: a descriptor heap (one MUTABLE binding of HEAP_N descriptors, update-after-bind) and, per surface,
  * its heap index in the last push constants (patches/0001: surface k = heap[pc[push_size - 4 * nsurf + 4 * k]]). The
  * kernels' pipelines get that layout, and each push writes the resources into a ring of heap slots, binds the heap
@@ -470,6 +471,23 @@ static void w_dsm(void *dev, uint64_t m, const void *alloc)
 
 /* ---- the properties query ---------------------------------------------------------------------------------------- */
 
+/* XMX and SIMD16 of an Intel GPU, as the shim's table has them for XeSS in D3D12 (shim/src/dll/GpuInfo.cpp):
+ * 2 = XMX at SIMD16 (Xe3, Xe2), 1 = XMX at SIMD8 (Xe-HPG, Arrow Lake-H's Xe-LPG+), 0 = no XMX (Meteor Lake's and the
+ * other Arrow Lake Xe-LPG) or a GPU the shim does not know, where XeSS stays on DP4a as it does in D3D12 */
+static int xmx_kind(uint32_t device)
+{
+   static const struct { uint32_t lo, hi; int kind; } ranges[] = {
+      { 0xb080, 0xb0ff, 2 }, { 0xfd80, 0xfd8f, 2 },  /* Xe3: Panther Lake, Wildcat Lake */
+      { 0x6420, 0x64ff, 2 }, { 0xe200, 0xe2ff, 2 },  /* Xe2: Lunar Lake, Battlemage */
+      { 0x5690, 0x56ff, 1 },                         /* Xe-HPG: Alchemist */
+      { 0x7d51, 0x7d51, 1 }, { 0x7dd1, 0x7dd1, 1 },  /* Xe-LPG+: Arrow Lake-H */
+   };
+   for (unsigned i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i++)
+      if (device >= ranges[i].lo && device <= ranges[i].hi)
+         return ranges[i].kind;
+   return 0;
+}
+
 static void props2(PFN_gpdp2 sys, void *phys, void *props)
 {
    struct base **link = NULL;
@@ -483,12 +501,13 @@ static void props2(PFN_gpdp2 sys, void *phys, void *props)
    const uint32_t vendor = *(const uint32_t *)((const uint8_t *)props + 24);
    const uint32_t device = *(const uint32_t *)((const uint8_t *)props + 28);
    uint32_t *f = (uint32_t *)((uint8_t *)x + 16);
-   /* supported, XMX, f2 (needed: XeSS' model selection fails without it), SIMD16 (Xe2 and later), f4 */
-   const BOOL dg2 = (device & 0xff00) == 0x5600; /* Xe-HPG (Arc A): SIMD8 */
-   f[0] = vendor == 0x8086 && (layer_ok == MODE_LAYER || layer_ok == MODE_DRIVER);
-   f[1] = 1;
+   /* supported, XMX, f2 (needed: XeSS' model selection fails without it), SIMD16 (Xe2 and later), f4. The patched
+    * driver answers the self-test on any Intel GPU, so the GPU decides too (xmx_kind) */
+   const int kind = vendor == 0x8086 ? xmx_kind(device) : 0;
+   f[0] = kind != 0 && (layer_ok == MODE_LAYER || layer_ok == MODE_DRIVER);
+   f[1] = kind != 0;
    f[2] = 1;
-   f[3] = !dg2;
+   f[3] = kind == 2;
    f[4] = 0;
    logx("XeSS properties for %04x:%04x: supported %u (mode %ld), xmx %u, simd16 %u", vendor, device, f[0], layer_ok, f[1],
         f[3]);

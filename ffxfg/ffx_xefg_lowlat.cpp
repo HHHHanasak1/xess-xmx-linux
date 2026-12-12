@@ -324,8 +324,9 @@ void LatGpuSignal(ScState* st)
 
 // On the present thread, after the proxy's Present returned at `tEnd` (`ok`: it succeeded): keeps the game there
 // until its next frame should start, and returns that wait in ms. `blockMs`: how long this frame was held up in
-// front of its present; `first`: when the game submitted its first work (0 = not seen: its Present call counts).
-float LatHold(ScState* st, uint64_t tEnd, float blockMs, uint64_t first, bool ok)
+// front of its present; `first`: when the game submitted its first work (0 = not seen: its Present call counts);
+// `start`: when the frame started (st->frameStart when its Present was called).
+float LatHold(ScState* st, uint64_t tEnd, float blockMs, uint64_t first, uint64_t start, bool ok)
 {
     ScState::LatCtl& c = st->lat;
     const float dt = c.lastEnd ? QpcMs(c.lastEnd, tEnd) : 0;
@@ -352,7 +353,6 @@ float LatHold(ScState* st, uint64_t tEnd, float blockMs, uint64_t first, bool ok
     }
     // the figure for the log: the frame's start (when the game got back from Present, or from a call into the swap
     // chain that waited) -> the end of its present
-    const uint64_t start = st->frameStart.load();
     if (steady && start && tEnd > start && st->xefgEnabled) {
         c.logLat += QpcMs(start, tEnd);
         c.logBlock += blockMs;

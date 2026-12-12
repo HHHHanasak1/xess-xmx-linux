@@ -69,6 +69,11 @@ if os.path.isfile(p) and b"[xess-dx11]" not in open(p, "rb").read():
 p = os.path.join(root, "vkwrap/vulkan-1.dll")
 if os.path.isfile(p) and b"xess-xmx vkwrap" not in open(p, "rb").read():
     sys.exit("vkwrap/vulkan-1.dll is not this project's build (vkwrap/build.bat)")
+# igdext64.dll carries the file name of Intel's library, and Proton ships one of that name (install.sh replaces it in
+# the prefixes); only this project's shim may be packed. Its trace file names it, in the release and the debug build
+p = os.path.join(root, "igdext64.dll")
+if os.path.isfile(p) and b"C:\\igdext_trace.log" not in open(p, "rb").read():
+    sys.exit("igdext64.dll is not this project's build (CI artifact igdext64, shim/build.bat)")
 # The debug archive (a version ending in -debug, docs/dev/building.md): the debug builds of the DLLs that have one, and
 # the developer tools that need them. A debug build names developer switches that the release build leaves out (the
 # name checked here), so neither archive can get the other's build.
