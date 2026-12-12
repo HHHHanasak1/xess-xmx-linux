@@ -7,7 +7,8 @@ name: build
 #                        archive's builds, with the developer switches (artifacts igdext64-debug, libxess_dx11-debug)
 #   libvulkan_intel.so   (Mesa ANV with patches/*.patch applied, Arch Linux toolchain; stock-26.3.1: without the XMX
 #                        patches, only 0006 to 0009: three Mesa bug fixes and five per-game entries of Mesa's
-#                        driconf left out),
+#                        driconf left out; perf-26.3.1: stock-26.3.1 with the performance series,
+#                        patches/mesa-26.3-perf/),
 #                        the forwarding ICD (icd/) and the bundled SPIRV-Tools (tools/build-deps.sh)
 #   libVkLayer_xess_xmx.so (layer/, the Vulkan layer for an unpatched ANV)
 # plus syntax checks of the scripts, a run of the install scripts, of the Proton hook and of the release script in a
@@ -322,11 +323,11 @@ jobs:
             mesa_sha256: 4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961
             patches: patches/mesa-26.3
             arch_snapshot: 2026/10/14
-          # without the XMX patches (lib/mesa-stock-26.3.1/): Xe3's and Xe2's default driver, with the Vulkan layer for
-          # the XMX kernels. It carries only fixes of Mesa 26.3.1 bugs: 0007, upstream's fix for a GPU hang, and
-          # 0006 and 0008 for shaders that reach Jay with variable derefs (undefined behaviour in a release build:
-          # whether the game crashes while it compiles such a shader depends on the compiler the driver was built with),
-          # and 0009, which leaves five RE Engine games on Jay (Mesa's entries for them assume XeSS without a shim).
+          # without the XMX patches (lib/mesa-stock-26.3.1/): Xe2's default driver, with the Vulkan layer for the XMX
+          # kernels. It carries only fixes of Mesa 26.3.1 bugs: 0007, upstream's fix for a GPU hang, and 0006 and 0008
+          # for shaders that reach Jay with variable derefs (undefined behaviour in a release build: whether the game
+          # crashes while it compiles such a shader depends on the compiler the driver was built with), and 0009, which
+          # leaves five RE Engine games on Jay (Mesa's entries for them assume XeSS without a shim).
           - name: stock-26.3.1
             version: 26.3.1
             mesa_sha256: 4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961
@@ -335,6 +336,19 @@ jobs:
               patches/mesa-26.3/0007-jay-avoid-lowering-helper-predication.patch
               patches/mesa-26.3/0008-brw-systolic-vectorize-leftover-matrices.patch
               patches/mesa-26.3/0009-anv-re-engine-games-keep-jay.patch
+            arch_snapshot: 2026/10/14
+          # stock-26.3.1 with the performance series on top (lib/mesa-perf-26.3.1/): Xe3's default driver, with the same
+          # layer. patches/mesa-26.3-perf/ changes how the shaders of D3D12 games are compiled (its README.md lists the
+          # patches and the switch of each); with its two switches off the driver compiles as stock-26.3.1 does.
+          - name: perf-26.3.1
+            version: 26.3.1
+            mesa_sha256: 4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961
+            patches: >-
+              patches/mesa-26.3/0006-anv-cmat-vars-before-jay.patch
+              patches/mesa-26.3/0007-jay-avoid-lowering-helper-predication.patch
+              patches/mesa-26.3/0008-brw-systolic-vectorize-leftover-matrices.patch
+              patches/mesa-26.3/0009-anv-re-engine-games-keep-jay.patch
+              patches/mesa-26.3-perf
             arch_snapshot: 2026/10/14
     env:
       MESA_VERSION: ${{ matrix.version || matrix.name }}
@@ -369,9 +383,12 @@ jobs:
       - name: apply patches
         run: |
           cd mesa
-          # PATCHES: a folder (every 0*.patch in it) or patch files, separated by spaces
-          if [ -d "../$PATCHES" ]; then set -- ../$PATCHES/0*.patch; else set --; for p in $PATCHES; do set -- "$@" "../$p"; done; fi
-          [ -z "$PATCHES" ] || git -c user.name=ci -c user.email=ci@localhost am "$@"
+          # PATCHES: folders (every 0*.patch in one) and single patch files, applied in the order given
+          set --
+          for p in $PATCHES; do
+            if [ -d "../$p" ]; then set -- "$@" "../$p"/0*.patch; else set -- "$@" "../$p"; fi
+          done
+          [ $# = 0 ] || git -c user.name=ci -c user.email=ci@localhost am "$@"
       - name: configure
         run: |
           cd mesa
@@ -399,6 +416,21 @@ jobs:
           if grep -aq -e '/drirc\.d' -e 'DRIRC_CONFIGDIR' "$so"; then
             echo "the driver still reads driconf files (a drirc.d folder, DRIRC_CONFIGDIR)"; exit 1
           fi
+      # the performance series names its build in driverInfo ("xess-xmx-perf") and brings its switches; no other build
+      # may have either (tools/make-release.py checks the mark again when it packs lib/)
+      - name: the build is the one its name says (the performance series only in perf-*)
+        run: |
+          so=mesa/build/src/intel/vulkan/libvulkan_intel.so
+          case "${{ matrix.name }}" in
+            perf-*)
+              grep -aq 'xess-xmx-perf' "$so"
+              grep -aq 'anv_shader_tune_defaults' "$so"
+              grep -aq 'anv perf: engine %s' "$so" ;;
+            *)
+              if grep -aq 'xess-xmx-perf\|anv_shader_tune_defaults\|INTEL_SHADER_TUNE' "$so"; then
+                echo "${{ matrix.name }} has the performance series"; exit 1
+              fi ;;
+          esac
       - name: dependencies of the driver (glibc / libstdc++ floor, unversioned sonames, run path lib/deps)
         run: |
           objdump -p mesa/build/src/intel/vulkan/libvulkan_intel.so | grep -E "NEEDED|RUNPATH"

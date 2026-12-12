@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Tue, 8 Dec 2026 14:46:01 +0900
+Subject: [PATCH] xmlconfig: a built-in configuration that is parsed in front
+ of the files
+
+A driver can give an engine or an application a default only through a
+configuration file, and a driver that is built outside of a distribution's
+Mesa reads the system's files, which can be those of another Mesa version
+(SteamOS 3.11 has the files of 26.1.2, with no 00-anv-defaults.conf).
+
+driConfigFileParseParams gets builtinConfig: a driconf document as text,
+which driParseConfigFiles() parses like a file, in front of the files of
+the system and of the user. What it sets is a default: every configuration
+file overrides it, and so does the environment variable of an option, as
+for any file (parseOptConfAttr()).
+
+A build without xmlconfig does not use it: its static configuration is the
+driver's own already.
+
+Downstream only (xess-xmx performance series), not for upstream.
+---
+ src/util/xmlconfig.c | 30 ++++++++++++++++++++++++++++++
+ src/util/xmlconfig.h |  9 +++++++++
+ 2 files changed, 39 insertions(+)
+
+diff --git a/src/util/xmlconfig.c b/src/util/xmlconfig.c
+index a12770d54ea..67b9e969e12 100644
+--- a/src/util/xmlconfig.c
++++ b/src/util/xmlconfig.c
+@@ -1257,6 +1257,29 @@ parseOneConfigFile(struct OptConfData *data, const char *filename)
+    XML_ParserFree(p);
+ }
+ 
++/** \brief Parse a configuration the driver has built in (driconf XML text) */
++static void
++parseBuiltinConfig(struct OptConfData *data, const char *xml)
++{
++   XML_Parser p;
++
++   p = XML_ParserCreate(NULL);
++   XML_SetElementHandler(p, optConfStartElem, optConfEndElem);
++   XML_SetUserData(p, data);
++   data->parser = p;
++   data->name = "(built-in configuration)";
++   data->ignoringDevice = 0;
++   data->ignoringApp = 0;
++   data->inDriConf = 0;
++   data->inDevice = 0;
++   data->inApp = 0;
++   data->inOption = 0;
++
++   if (!XML_Parse(p, xml, strlen(xml), 1))
++      XML_ERROR("%s.", XML_ErrorString(XML_GetErrorCode(p)));
++   XML_ParserFree(p);
++}
++
+ static int
+ scandir_filter(const struct dirent *ent)
+ {
+@@ -1501,6 +1524,13 @@ driParseConfigFiles(driOptionCache *cache, const driOptionCache *info,
+    const char *configdir;
+    const char *home;
+ 
++   /* The driver's own defaults first: the files below override them, and so
++    * does the environment (parseOptConfAttr() leaves an option alone whose
++    * environment variable is set).
++    */
++   if (params->builtinConfig != NULL)
++      parseBuiltinConfig(&userData, params->builtinConfig);
++
+    /* parse from either $DRIRC_CONFIGDIR or $datadir/drirc.d */
+    if ((configdir = os_get_option("DRIRC_CONFIGDIR"))) {
+       for (size_t len; len = strcspn(configdir, ":"), *configdir; configdir += MAX2(1, len)) {
+diff --git a/src/util/xmlconfig.h b/src/util/xmlconfig.h
+index 8de82ed1ea4..dab049a95d6 100644
+--- a/src/util/xmlconfig.h
++++ b/src/util/xmlconfig.h
+@@ -148,6 +148,15 @@ typedef struct {
+ 
+    bool logNonDefaultOptions;
+ 
++   /** A driconf document (XML text) of the driver itself, or NULL. It is
++    * parsed like a configuration file, in front of the files: an option it
++    * sets for a device, an application or an engine is a default that every
++    * configuration file and the environment variable of that option override.
++    * Not used by a build without xmlconfig, whose static configuration has
++    * the driver's defaults.
++    */
++   const char *builtinConfig;
++
+    driShaderOptionCallback shaderOptionCallback;
+    void *shaderOptionCallbackData;
+ } driConfigFileParseParams;
+-- 
+2.53.0
+

@@ -51,6 +51,34 @@ struct anvbin {
 bool anvbin_parse(const struct anv_layout *L, const uint8_t *d, size_t n, size_t hdr_len, size_t pre_len,
                   size_t align_base, struct anvbin *b, char *err, size_t errlen);
 
+/* Which build of the driver wrote d[n], the layer's template shader as that driver exports it (hdr_len as for
+ * anvbin_parse): Mesa as released, this project's patched driver, or a build with this project's performance series
+ * (layouts.h). Every layout the version has is tried, and exactly one must take the whole of d. They differ in the
+ * size of one block each (prog_data 504 bytes longer, the push ranges 16 bytes longer), so a binary of one does not
+ * end where another's does; that only one parses is checked all the same. Returns the build, *out the layout to go
+ * on with and *b the parsed template (b->L is L for Mesa as released, else out: point it at the copy that is kept);
+ * ANVBIN_BUILD_NONE and err if none parses (the released layout's error) or more than one does. */
+enum anvbin_build {
+   ANVBIN_BUILD_NONE = 0,
+   ANVBIN_BUILD_MESA,      /* L as it is */
+   ANVBIN_BUILD_PATCHED,   /* anv_layout_patched: the driver puts XeSS' D3D12 kernels in itself */
+   ANVBIN_BUILD_PERF,      /* anv_layout_perf */
+};
+enum anvbin_build anvbin_detect(const struct anv_layout *L, const uint8_t *d, size_t n, size_t hdr_len,
+                                struct anv_layout *out, struct anvbin *b, char *err, size_t errlen);
+const char *anvbin_build_name(enum anvbin_build build);
+
+/* Whether a build is this project's patched driver, the one that puts XeSS' D3D12 kernels in itself. The layer keeps
+ * that build's layout in a slot of its own and asks for it as d->L == &d->Lp (layer.c): it leaves D3D12 kernels and
+ * vkd3d-proton's descriptor heap mode to that driver, and the modes that are on without their switch stand back from
+ * it (engine.h: xmx_default_acts). A build with the performance series is not that driver: the layer has the kernels
+ * there as on Mesa as released, and the defaults act. */
+static inline bool
+anvbin_build_is_patched_driver(enum anvbin_build build)
+{
+   return build == ANVBIN_BUILD_PATCHED;
+}
+
 /* malloc'd serialization; with hdr_len 80 the header's size and BLAKE3 are recomputed */
 uint8_t *anvbin_write(const struct anvbin *b, size_t *n);
 

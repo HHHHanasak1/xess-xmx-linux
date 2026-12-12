@@ -1,0 +1,715 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 21:08:59 +0900
+Subject: [PATCH] anv: choose the pushed ranges that remove the most loads
+
+The ranges promoted to push buffers are the best scored maximal runs of
+registers with data, at most three next to the push constants, the last
+one cut where the 64 x 32B of the hardware end, and only in the first 64
+registers of a buffer. For the root CBVs of a D3D12 game this leaves a
+lot behind: the constants of a shader are spread over several buffers in
+more runs than there are ranges, a run is all or nothing (bar the last),
+and some sit past 4KB.
+
+With anv_push_pointer_optimal_ranges, the ranges are the at most N
+ranges of at most M registers in total that remove the most loads, found
+exactly (a dynamic program over the registers of each buffer, then over
+the buffers):
+
+ - any piece of a run can be taken, so a limit on the promoted pointers
+   (anv_push_pointer_keep_threads) drops the least useful registers
+   instead of the tail of the last range;
+
+ - when a read from an unmapped address cannot fault (scratch page), a
+   range may run over registers the shader does not read to cover two
+   runs, which trades space for one of the few ranges. A removed load
+   is taken to be worth anv_push_pointer_load_value registers of
+   payload for that (4 by default, nothing was measured to back the
+   exact value), so short gaps are bridged and long ones are not;
+
+ - pointer loads are considered anywhere in the 64KiB a constant buffer
+   can have;
+
+ - a load in a loop counts for more, unless the loads that are left get
+   merged and hoisted anyway (anv_push_pointer_hoist_loads), in which
+   case each register sized block counts for one load.
+
+The range choice itself has a brute force test outside of the tree.
+
+Without the option the choice is the same as before.
+---
+ src/intel/vulkan/anv_drirc_gen.py             |   6 +
+ src/intel/vulkan/anv_nir.h                    |  45 ++
+ .../vulkan/anv_nir_compute_push_layout.c      |  22 +-
+ .../vulkan/anv_nir_push_constants_analysis.c  | 485 ++++++++++++++++++
+ src/intel/vulkan/anv_shader_compile.c         |  15 +
+ 5 files changed, 567 insertions(+), 6 deletions(-)
+
+diff --git a/src/intel/vulkan/anv_drirc_gen.py b/src/intel/vulkan/anv_drirc_gen.py
+index 167fb30dcb8..ce5e861cfc0 100644
+--- a/src/intel/vulkan/anv_drirc_gen.py
++++ b/src/intel/vulkan/anv_drirc_gen.py
+@@ -205,6 +205,12 @@ def declare_options(android_version):
+         B("anv_push_pointer_keep_threads", False,
+           "Promote fewer push constant pointers to push buffers when the registers they take cost the shader EU threads (Xe3+)",
+           c_name="push_pointer_keep_threads"),
++        B("anv_push_pointer_optimal_ranges", False,
++          "Choose the ranges promoted to push buffers that remove the most loads within the hardware and register limits",
++          c_name="push_pointer_optimal_ranges"),
++        I("anv_push_pointer_load_value", 4, 2, 64,
++          "With anv_push_pointer_optimal_ranges: number of payload registers a load removed by pushing is worth",
++          c_name="push_pointer_load_value"),
+         B("anv_push_pointer_block_loads", False,
+           "Load the constants read through realigned push constant pointers by 64B blocks, in all the stages",
+           c_name="push_pointer_block_loads"),
+diff --git a/src/intel/vulkan/anv_nir.h b/src/intel/vulkan/anv_nir.h
+index 0de5447bd5b..ec218b36f72 100644
+--- a/src/intel/vulkan/anv_nir.h
++++ b/src/intel/vulkan/anv_nir.h
+@@ -138,6 +138,14 @@ struct anv_nir_push_layout_info {
+     */
+    bool pointer_block_loads;
+    bool speculate_pointer_loads;
++
++   /* Choose the pushed ranges with the optimal method of
++    * anv_nir_analyze_push_constants_ranges(), and whether a range may include
++    * registers the shader does not read.
++    */
++   bool optimal_ranges;
++   bool range_holes;
++   unsigned range_load_value;
+ };
+ 
+ bool anv_nir_shrink_push_constant_ranges(nir_shader *nir);
+@@ -225,9 +233,46 @@ bool anv_nir_is_pushable_pointer(nir_intrinsic_instr *intrin,
+                                  uint32_t *out_push_offset,
+                                  uint32_t *out_load_offset);
+ 
++struct anv_push_analysis_params {
++   /* Ranges that can still be programmed and the space they may take
++    * together, in units of 32B. Only the optimal choice looks at them, the
++    * caller checks the result of the other one.
++    */
++   unsigned max_ranges;
++   unsigned max_length;
++
++   /* Space for the ranges promoted from pointers alone, in units of 32B */
++   unsigned max_pointer_length;
++
++   /* Choose the ranges that remove the most loads within those limits
++    * instead of the best scored runs of registers.
++    */
++   bool optimal;
++
++   /* What is read through a pointer and not promoted costs one load for each
++    * register sized block, however many times it is read (see
++    * anv_nir_opt_pointer_block_loads() with speculation).
++    */
++   bool pointer_block_is_one_load;
++
++   /* A range may include registers the shader does not read. The command
++    * streamer reads them all the same, so this is for when a read from an
++    * address that is not mapped cannot fault.
++    */
++   bool allow_holes;
++
++   /* For the optimal choice: how many payload registers a removed load is
++    * worth. It only matters while there is room: it decides how many
++    * registers without data a range may swallow to cover two runs, and
++    * keeps a range from growing for nothing.
++    */
++   unsigned load_value;
++};
++
+ void anv_nir_analyze_push_constants_ranges(nir_shader *nir,
+                                            const struct intel_device_info *devinfo,
+                                            const struct anv_pipeline_push_map *push_map,
++                                           const struct anv_push_analysis_params *params,
+                                            struct anv_push_range out_ranges[4]);
+ 
+ enum anv_pipeline_behavior anv_nir_clear_shader_analysis(nir_shader *shader);
+diff --git a/src/intel/vulkan/anv_nir_compute_push_layout.c b/src/intel/vulkan/anv_nir_compute_push_layout.c
+index cc122ffebdc..b0582789bee 100644
+--- a/src/intel/vulkan/anv_nir_compute_push_layout.c
++++ b/src/intel/vulkan/anv_nir_compute_push_layout.c
+@@ -708,12 +708,6 @@ anv_nir_compute_push_layout(nir_shader *nir,
+       total_push_size += push_constant_range.length * 32;
+    }
+ 
+-   struct anv_push_range analysis_ranges[4] = {};
+-   if (data.push_ubo_ranges || data.push_pointer_ranges) {
+-      anv_nir_analyze_push_constants_ranges(nir, devinfo, push_map,
+-                                            analysis_ranges);
+-   }
+-
+    const unsigned max_push_buffers = needs_padding_per_primitive ? 3 : 4;
+    const unsigned max_push_size =
+       32 * (needs_padding_per_primitive ? 63 : 64);
+@@ -725,6 +719,22 @@ anv_nir_compute_push_layout(nir_shader *nir,
+    unsigned pointer_push_left =
+       ROUND_DOWN_TO(MIN2(push_info->max_pointer_push_length, 64), grf_units);
+ 
++   struct anv_push_range analysis_ranges[4] = {};
++   if (data.push_ubo_ranges || data.push_pointer_ranges) {
++      const struct anv_push_analysis_params params = {
++         .max_ranges = max_push_buffers - n_push_ranges,
++         .max_length = (max_push_size - total_push_size) / 32,
++         .max_pointer_length = pointer_push_left,
++         .optimal = push_info->optimal_ranges,
++         .pointer_block_is_one_load = push_info->pointer_block_loads &&
++                                      push_info->speculate_pointer_loads,
++         .allow_holes = push_info->range_holes,
++         .load_value = push_info->range_load_value,
++      };
++      anv_nir_analyze_push_constants_ranges(nir, devinfo, push_map, &params,
++                                            analysis_ranges);
++   }
++
+    for (unsigned i = 0; i < 4; i++) {
+       struct anv_push_range *candidate_range = &analysis_ranges[i];
+       if (n_push_ranges >= max_push_buffers)
+diff --git a/src/intel/vulkan/anv_nir_push_constants_analysis.c b/src/intel/vulkan/anv_nir_push_constants_analysis.c
+index 261506faf0a..bf23dd753bb 100644
+--- a/src/intel/vulkan/anv_nir_push_constants_analysis.c
++++ b/src/intel/vulkan/anv_nir_push_constants_analysis.c
+@@ -3,6 +3,7 @@
+  */
+ 
+ #include "anv_nir.h"
++#include "util/bitset.h"
+ #include "util/u_dynarray.h"
+ 
+ struct push_range_entry
+@@ -317,12 +318,496 @@ print_push_entry(FILE *file,
+            info ? info->offsets : 0ul, entry->benefit, entry->range.length, score(entry));
+ }
+ 
++/*
++ * The other way to choose the ranges (anv_push_analysis_params::optimal).
++ *
++ * The hardware takes 4 ranges and 64 x 32B in total for a stage, the push
++ * constants use a part of that, and what the ranges promoted from pointers
++ * may take can be limited further (see anv_shader_keep_threads()). The
++ * ranking above takes the maximal runs of registers with data in score order
++ * and cuts the last one where the space ends. Here the ranges are the ones
++ * that remove the most loads within those limits: any piece of a run, and,
++ * when allowed, several runs with the unread registers between them, which
++ * trades space for one of the few ranges.
++ *
++ * Registers are counted in units of the register size ("chunks").
++ */
++#define OPT_MAX_CHUNKS  2048 /* 64KiB of 32B registers */
++#define OPT_MAX_RANGES  4
++#define OPT_MAX_LENGTH  64
++
++struct opt_block {
++   struct push_block_key key;
++
++   /* First and last chunk with data, first > last if there is none */
++   unsigned first, last;
++
++   /* Loads that go away when the chunk is pushed, and the chunks any load
++    * reads.
++    */
++   uint16_t weight[OPT_MAX_CHUNKS];
++   BITSET_DECLARE(used, OPT_MAX_CHUNKS);
++
++   /* Best value with exactly k ranges of l chunks in total inside this
++    * block (negative if there is no such choice), and how it was reached.
++    */
++   int32_t best[OPT_MAX_RANGES + 1][OPT_MAX_LENGTH + 1];
++   uint8_t best_open[OPT_MAX_RANGES + 1][OPT_MAX_LENGTH + 1];
++   uint8_t *back;
++};
++
++struct opt_range {
++   unsigned block;
++   unsigned first;
++   unsigned count;
++};
++
++#define OPT_NO_CHOICE INT32_MIN
++
++#define OPT_BACK_OPEN 0x1 /* the state before had a range open */
++#define OPT_BACK_TAKE 0x2 /* the chunk is part of a range */
++#define OPT_BACK_NEW  0x4 /* and starts it */
++
++static inline unsigned
++opt_back_index(unsigned L, unsigned k, unsigned l, unsigned open)
++{
++   return (k * (L + 1) + l) * 2 + open;
++}
++
++/* Fill opt_block::best for up to K ranges and L chunks. */
++static void
++opt_solve_block(void *mem_ctx, struct opt_block *blk,
++                unsigned K, unsigned L, bool allow_holes, unsigned load_value)
++{
++   for (unsigned k = 0; k <= OPT_MAX_RANGES; k++) {
++      for (unsigned l = 0; l <= OPT_MAX_LENGTH; l++)
++         blk->best[k][l] = OPT_NO_CHOICE;
++   }
++   blk->best[0][0] = 0;
++
++   if (blk->first > blk->last)
++      return;
++
++   const unsigned n = blk->last - blk->first + 1;
++   const unsigned stride = (K + 1) * (L + 1) * 2;
++
++   blk->back = rzalloc_array(mem_ctx, uint8_t, n * stride);
++
++   /* [ranges][chunks][a range is open at the previous chunk] */
++   int32_t cur[OPT_MAX_RANGES + 1][OPT_MAX_LENGTH + 1][2];
++   int32_t next[OPT_MAX_RANGES + 1][OPT_MAX_LENGTH + 1][2];
++   for (unsigned k = 0; k <= K; k++) {
++      for (unsigned l = 0; l <= L; l++)
++         cur[k][l][0] = cur[k][l][1] = OPT_NO_CHOICE;
++   }
++   cur[0][0][0] = 0;
++
++   for (unsigned i = 0; i < n; i++) {
++      const unsigned chunk = blk->first + i;
++      const bool used = BITSET_TEST(blk->used, chunk);
++
++      /* What taking the chunk is worth: the loads that go away, against the
++       * payload register it takes whether it has data or not.
++       */
++      const int32_t value = (int32_t) blk->weight[chunk] * load_value - 1;
++
++      uint8_t *back = &blk->back[i * stride];
++
++      for (unsigned k = 0; k <= K; k++) {
++         for (unsigned l = 0; l <= L; l++)
++            next[k][l][0] = next[k][l][1] = OPT_NO_CHOICE;
++      }
++
++      for (unsigned k = 0; k <= K; k++) {
++         for (unsigned l = 0; l <= L; l++) {
++            for (unsigned open = 0; open < 2; open++) {
++               const int32_t before = cur[k][l][open];
++               if (before == OPT_NO_CHOICE)
++                  continue;
++
++               /* Leave the chunk out. */
++               if (before > next[k][l][0]) {
++                  next[k][l][0] = before;
++                  back[opt_back_index(L, k, l, 0)] = open;
++               }
++
++               if (l == L)
++                  continue;
++
++               if (open) {
++                  /* Extend the range, over a chunk without data only if that
++                   * is allowed.
++                   */
++                  if ((used || allow_holes) &&
++                      before + value > next[k][l + 1][1]) {
++                     next[k][l + 1][1] = before + value;
++                     back[opt_back_index(L, k, l + 1, 1)] =
++                        OPT_BACK_OPEN | OPT_BACK_TAKE;
++                  }
++               } else if (used && k < K) {
++                  /* Start a range. */
++                  if (before + value > next[k + 1][l + 1][1]) {
++                     next[k + 1][l + 1][1] = before + value;
++                     back[opt_back_index(L, k + 1, l + 1, 1)] =
++                        OPT_BACK_TAKE | OPT_BACK_NEW;
++                  }
++               }
++            }
++         }
++      }
++
++      memcpy(cur, next, sizeof(cur));
++   }
++
++   for (unsigned k = 0; k <= K; k++) {
++      for (unsigned l = 0; l <= L; l++) {
++         const unsigned open = cur[k][l][1] > cur[k][l][0];
++         blk->best[k][l] = cur[k][l][open];
++         blk->best_open[k][l] = open;
++      }
++   }
++}
++
++/* Append the ranges of the choice with k ranges and l chunks in a block. */
++static void
++opt_block_ranges(const struct opt_block *blk, unsigned block_index,
++                 unsigned K, unsigned L, unsigned k, unsigned l,
++                 struct opt_range *ranges, unsigned *n_ranges)
++{
++   const unsigned n = blk->last - blk->first + 1;
++   const unsigned stride = (K + 1) * (L + 1) * 2;
++
++   BITSET_DECLARE(taken, OPT_MAX_CHUNKS);
++   BITSET_ZERO(taken);
++
++   unsigned open = blk->best_open[k][l];
++   for (int i = n - 1; i >= 0; i--) {
++      const uint8_t back = blk->back[i * stride + opt_back_index(L, k, l, open)];
++
++      if (back & OPT_BACK_TAKE) {
++         BITSET_SET(taken, blk->first + i);
++         l--;
++         if (back & OPT_BACK_NEW)
++            k--;
++      }
++      open = back & OPT_BACK_OPEN;
++   }
++   assert(k == 0 && l == 0 && !open);
++
++   /* Two ranges of the choice that touch are one range. */
++   for (unsigned chunk = blk->first; chunk <= blk->last; chunk++) {
++      if (!BITSET_TEST(taken, chunk))
++         continue;
++
++      unsigned end = chunk;
++      while (end < blk->last && BITSET_TEST(taken, end + 1))
++         end++;
++
++      assert(*n_ranges < OPT_MAX_RANGES);
++      ranges[(*n_ranges)++] = (struct opt_range) {
++         .block = block_index,
++         .first = chunk,
++         .count = end - chunk + 1,
++      };
++
++      chunk = end;
++   }
++}
++
++/* Choose at most K ranges of at most L chunks in total, of which at most
++ * pointer_L in the pointer blocks, which have to come first in the list.
++ * load_value is how many payload registers a removed load is worth (at least
++ * 2, a register with a single load would not be worth taking otherwise).
++ * Returns the number of ranges.
++ */
++static unsigned
++opt_choose_ranges(void *mem_ctx, struct opt_block **blocks, unsigned n_blocks,
++                  unsigned K, unsigned L, unsigned pointer_L, bool allow_holes,
++                  unsigned load_value, struct opt_range ranges[OPT_MAX_RANGES])
++{
++   assert(K <= OPT_MAX_RANGES && L <= OPT_MAX_LENGTH);
++
++   /* total[b][k][l]: best value with k ranges of l chunks in the first b
++    * blocks, and what the last of them contributes to it.
++    */
++   typedef int32_t opt_table[OPT_MAX_RANGES + 1][OPT_MAX_LENGTH + 1];
++   typedef uint8_t opt_choice[OPT_MAX_RANGES + 1][OPT_MAX_LENGTH + 1];
++   opt_table *total = ralloc_array(mem_ctx, opt_table, n_blocks + 1);
++   opt_choice *choice_k = rzalloc_array(mem_ctx, opt_choice, n_blocks + 1);
++   opt_choice *choice_l = rzalloc_array(mem_ctx, opt_choice, n_blocks + 1);
++
++   for (unsigned b = 0; b <= n_blocks; b++) {
++      for (unsigned k = 0; k <= K; k++) {
++         for (unsigned l = 0; l <= L; l++)
++            total[b][k][l] = OPT_NO_CHOICE;
++      }
++   }
++   total[0][0][0] = 0;
++
++   for (unsigned b = 0; b < n_blocks; b++) {
++      struct opt_block *blk = blocks[b];
++      const bool is_pointer = blk->key.type == PUSH_BLOCK_TYPE_POINTER;
++
++      opt_solve_block(mem_ctx, blk, K, L, allow_holes, load_value);
++
++      for (unsigned k = 0; k <= K; k++) {
++         for (unsigned l = 0; l <= L; l++) {
++            const int32_t before = total[b][k][l];
++            if (before == OPT_NO_CHOICE)
++               continue;
++
++            for (unsigned bk = 0; k + bk <= K; bk++) {
++               for (unsigned bl = 0; l + bl <= L; bl++) {
++                  if (blk->best[bk][bl] == OPT_NO_CHOICE)
++                     continue;
++
++                  /* The pointer blocks come first, so this is all pointer
++                   * space so far.
++                   */
++                  if (is_pointer && l + bl > pointer_L)
++                     continue;
++
++                  if (before + blk->best[bk][bl] > total[b + 1][k + bk][l + bl]) {
++                     total[b + 1][k + bk][l + bl] = before + blk->best[bk][bl];
++                     choice_k[b + 1][k + bk][l + bl] = bk;
++                     choice_l[b + 1][k + bk][l + bl] = bl;
++                  }
++               }
++            }
++         }
++      }
++   }
++
++   /* The best value, with the least space, then the fewest ranges. */
++   unsigned best_k = 0, best_l = 0;
++   for (unsigned l = 0; l <= L; l++) {
++      for (unsigned k = 0; k <= K; k++) {
++         if (total[n_blocks][k][l] > total[n_blocks][best_k][best_l]) {
++            best_k = k;
++            best_l = l;
++         }
++      }
++   }
++
++   /* Walk back through the blocks. */
++   unsigned n_ranges = 0;
++   for (unsigned b = n_blocks; b > 0; b--) {
++      const unsigned bk = choice_k[b][best_k][best_l];
++      const unsigned bl = choice_l[b][best_k][best_l];
++
++      if (bk > 0) {
++         opt_block_ranges(blocks[b - 1], b - 1, K, L, bk, bl,
++                          ranges, &n_ranges);
++      }
++
++      best_k -= bk;
++      best_l -= bl;
++   }
++   assert(best_k == 0 && best_l == 0);
++
++   return n_ranges;
++}
++
++struct opt_state {
++   const struct intel_device_info *devinfo;
++   const struct anv_push_analysis_params *params;
++   void *mem_ctx;
++   struct util_dynarray blocks;
++};
++
++static struct opt_block *
++opt_get_block(struct opt_state *state, enum push_block_type type, uint32_t index)
++{
++   util_dynarray_foreach(&state->blocks, struct opt_block *, blk) {
++      if ((*blk)->key.type == type && (*blk)->key.index == index)
++         return *blk;
++   }
++
++   struct opt_block *blk = rzalloc(state->mem_ctx, struct opt_block);
++   blk->key = (struct push_block_key) { .type = type, .index = index, };
++   blk->first = UINT32_MAX;
++   util_dynarray_append(&state->blocks, blk);
++
++   return blk;
++}
++
++static unsigned
++opt_block_loop_depth(const nir_block *block)
++{
++   unsigned depth = 0;
++   for (const nir_cf_node *node = block->cf_node.parent;
++        node != NULL; node = node->parent) {
++      if (node->type == nir_cf_node_loop)
++         depth++;
++   }
++   return depth;
++}
++
++static void
++opt_add_load(struct opt_state *state, struct opt_block *blk,
++             nir_intrinsic_instr *intrin, unsigned byte_offset,
++             unsigned max_chunks, bool one_load)
++{
++   const unsigned grf_size = state->devinfo->grf_size;
++   const unsigned num_components =
++      nir_def_last_component_read(&intrin->def) + 1;
++   const unsigned bytes = num_components * (intrin->def.bit_size / 8);
++   const unsigned first = byte_offset / grf_size;
++   const unsigned last = (byte_offset + bytes - 1) / grf_size;
++
++   if (last >= max_chunks)
++      return;
++
++   BITSET_SET_RANGE(blk->used, first, last);
++   blk->first = MIN2(blk->first, first);
++   blk->last = MAX2(blk->last, last);
++
++   if (one_load) {
++      /* However many loads read the chunk, not pushing it costs one. */
++      blk->weight[first] = 1;
++   } else {
++      /* A load in a loop runs more often. */
++      const unsigned depth = opt_block_loop_depth(intrin->instr.block);
++      const unsigned weight = 1u << (2 * MIN2(depth, 3));
++      blk->weight[first] = MIN2(blk->weight[first] + weight, UINT16_MAX);
++   }
++}
++
++static void
++opt_gather(struct opt_state *state, nir_shader *nir)
++{
++   const unsigned grf_size = state->devinfo->grf_size;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++
++            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++            switch (intrin->intrinsic) {
++            case nir_intrinsic_load_ubo:
++               if (anv_nir_is_promotable_ubo_binding(intrin->src[0]) &&
++                   nir_src_is_const(intrin->src[1])) {
++                  /* Same reach as the ranking above. */
++                  opt_add_load(
++                     state,
++                     opt_get_block(state, PUSH_BLOCK_TYPE_UBO,
++                                   anv_nir_get_ubo_binding_push_block(intrin->src[0])),
++                     intrin, nir_src_as_uint(intrin->src[1]), 64, false);
++               }
++               break;
++
++            case nir_intrinsic_load_global_constant: {
++               uint32_t push_offset, load_offset;
++               if (anv_nir_is_pushable_pointer(intrin, &push_offset,
++                                               &load_offset)) {
++                  opt_add_load(
++                     state,
++                     opt_get_block(state, PUSH_BLOCK_TYPE_POINTER, push_offset),
++                     intrin, load_offset, 64 * 1024 / grf_size,
++                     state->params->pointer_block_is_one_load);
++               }
++               break;
++            }
++
++            default:
++               break;
++            }
++         }
++      }
++   }
++}
++
++static int
++opt_cmp_blocks(const void *va, const void *vb)
++{
++   const struct opt_block *a = *(const struct opt_block * const *) va;
++   const struct opt_block *b = *(const struct opt_block * const *) vb;
++
++   /* Pointers first (their space is limited separately), then by index to
++    * have a stable result.
++    */
++   if (a->key.type != b->key.type)
++      return a->key.type == PUSH_BLOCK_TYPE_POINTER ? -1 : 1;
++
++   return a->key.index < b->key.index ? -1 : a->key.index > b->key.index;
++}
++
++static void
++analyze_push_constants_ranges_optimal(nir_shader *nir,
++                                      const struct intel_device_info *devinfo,
++                                      const struct anv_pipeline_push_map *push_map,
++                                      const struct anv_push_analysis_params *params,
++                                      struct anv_push_range out_ranges[4])
++{
++   const unsigned grf_units = devinfo->grf_size / 32;
++   const unsigned K = MIN2(params->max_ranges, OPT_MAX_RANGES);
++   const unsigned L = MIN2(params->max_length / grf_units, OPT_MAX_LENGTH);
++   const unsigned pointer_L = MIN2(params->max_pointer_length / grf_units, L);
++
++   for (unsigned i = 0; i < 4; i++)
++      out_ranges[i] = (struct anv_push_range) {};
++
++   if (K == 0 || L == 0)
++      return;
++
++   struct opt_state state = {
++      .devinfo = devinfo,
++      .params = params,
++      .mem_ctx = ralloc_context(NULL),
++   };
++   util_dynarray_init(&state.blocks, state.mem_ctx);
++
++   opt_gather(&state, nir);
++
++   const unsigned n_blocks =
++      util_dynarray_num_elements(&state.blocks, struct opt_block *);
++   struct opt_block **blocks = util_dynarray_begin(&state.blocks);
++   if (n_blocks > 0)
++      qsort(blocks, n_blocks, sizeof(blocks[0]), opt_cmp_blocks);
++
++   struct opt_range ranges[OPT_MAX_RANGES];
++   const unsigned n_ranges =
++      opt_choose_ranges(state.mem_ctx, blocks, n_blocks, K, L, pointer_L,
++                        params->allow_holes, MAX2(params->load_value, 2),
++                        ranges);
++
++   for (unsigned i = 0; i < n_ranges; i++) {
++      const struct opt_block *blk = blocks[ranges[i].block];
++
++      out_ranges[i].start = ranges[i].first * grf_units;
++      out_ranges[i].length = ranges[i].count * grf_units;
++
++      if (blk->key.type == PUSH_BLOCK_TYPE_UBO) {
++         assert(blk->key.index < push_map->block_count);
++         const struct anv_pipeline_binding *binding =
++            &push_map->block_to_descriptor[blk->key.index];
++         out_ranges[i].set = binding->set;
++         out_ranges[i].index = binding->index;
++         out_ranges[i].dynamic_offset_index = binding->dynamic_offset_index;
++      } else {
++         out_ranges[i].set = ANV_DESCRIPTOR_SET_PUSH_POINTER;
++         out_ranges[i].index = blk->key.index;
++      }
++   }
++
++   ralloc_free(state.mem_ctx);
++}
++
+ void
+ anv_nir_analyze_push_constants_ranges(nir_shader *nir,
+                                       const struct intel_device_info *devinfo,
+                                       const struct anv_pipeline_push_map *push_map,
++                                      const struct anv_push_analysis_params *params,
+                                       struct anv_push_range out_ranges[4])
+ {
++   if (params->optimal) {
++      analyze_push_constants_ranges_optimal(nir, devinfo, push_map, params,
++                                            out_ranges);
++      return;
++   }
++
+    void *mem_ctx = ralloc_context(NULL);
+ 
+    struct push_analysis_state state = {
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index ae5c60d6a8e..af31a166112 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -349,6 +349,17 @@ anv_shader_init_uuid(struct anv_physical_device *device)
+    const bool push_keep_threads = device->drirc.perf.push_pointer_keep_threads;
+    _mesa_blake3_update(&ctx, &push_keep_threads, sizeof(push_keep_threads));
+ 
++   const bool push_optimal_ranges =
++      device->drirc.perf.push_pointer_optimal_ranges;
++   _mesa_blake3_update(&ctx, &push_optimal_ranges, sizeof(push_optimal_ranges));
++
++   const int push_load_value = device->drirc.perf.push_pointer_load_value;
++   _mesa_blake3_update(&ctx, &push_load_value, sizeof(push_load_value));
++
++   /* Speculative reads are only done with a scratch page. */
++   const bool scratch_page = device->has_scratch_page;
++   _mesa_blake3_update(&ctx, &scratch_page, sizeof(scratch_page));
++
+    const bool push_block_loads = device->drirc.perf.push_pointer_block_loads;
+    _mesa_blake3_update(&ctx, &push_block_loads, sizeof(push_block_loads));
+ 
+@@ -1915,6 +1926,10 @@ anv_shader_lower_push_layout(struct anv_device *device,
+                   .pointer_block_loads   = pdevice->drirc.perf.promote_cbv_push_buffer &&
+                                            pdevice->drirc.perf.push_pointer_block_loads,
+                   .speculate_pointer_loads = speculate_pointer_loads,
++                  .optimal_ranges        = pdevice->drirc.perf.push_pointer_optimal_ranges,
++                  .range_holes           = pdevice->drirc.perf.push_pointer_optimal_ranges &&
++                                           pdevice->has_scratch_page,
++                  .range_load_value      = pdevice->drirc.perf.push_pointer_load_value,
+                },
+                &shader_data->key.base,
+                &shader_data->prog_data.base,
+-- 
+2.53.0
+

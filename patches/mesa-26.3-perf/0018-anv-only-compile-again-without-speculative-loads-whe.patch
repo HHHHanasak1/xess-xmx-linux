@@ -1,0 +1,274 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 21:17:33 +0900
+Subject: [PATCH] anv: only compile again without speculative loads when that
+ can help
+
+anv_shader_keep_threads() compiled a shader again without moving the
+loads through push constant pointers whenever it was short of EU
+threads or of a SIMD variant and had nothing else to give up. That
+happened also when the shader has no such loads, where it changes
+nothing, and for most of the large fragment shaders, which are short of
+a 32-wide variant by tens of registers whatever is done with the
+constants.
+
+anv_nir_opt_pointer_block_loads() now reports how many block loads it
+flagged as speculative and how many of those it emitted in another basic
+block than the loads they replace. The shader is compiled again without
+speculation only when it has such loads and
+
+ - the loads that were moved, one register each, cover with the promoted
+   ranges what the shader is short of, or
+
+ - giving up promotion was just tried and did not help: the constants
+   that stopped being pushed went into registers through those loads.
+
+For the 581 pipelines of a Wuthering Waves frame (Xe3, offline compile)
+the CPU time spent in vkCreate*Pipelines goes from 79.6 s to 68.4 s; it
+is 51.4 s with anv_push_pointer_keep_threads off. 25 of their 1126
+shaders end up with one to three more SENDs: without speculation the
+ranges are chosen with other weights, which happened to be better for
+them. No shader ends up with fewer threads or SIMD variants than before.
+---
+ src/intel/vulkan/anv_nir.h                    | 18 ++++++-
+ .../vulkan/anv_nir_compute_push_layout.c      |  3 +-
+ .../vulkan/anv_nir_opt_pointer_block_loads.c  | 19 +++++--
+ src/intel/vulkan/anv_shader.h                 |  5 ++
+ src/intel/vulkan/anv_shader_compile.c         | 49 +++++++++++++++----
+ 5 files changed, 76 insertions(+), 18 deletions(-)
+
+diff --git a/src/intel/vulkan/anv_nir.h b/src/intel/vulkan/anv_nir.h
+index ec218b36f72..14c488eaae7 100644
+--- a/src/intel/vulkan/anv_nir.h
++++ b/src/intel/vulkan/anv_nir.h
+@@ -119,6 +119,17 @@ anv_nir_lower_descriptor_heap(nir_shader *shader,
+                               const struct vk_sampler_state* embedded_samplers,
+                               struct anv_pipeline_bind_map *map);
+ 
++/* What anv_nir_opt_pointer_block_loads() did with speculation. */
++struct anv_pointer_block_loads_info {
++   /* Block loads flagged as speculative. */
++   unsigned speculative;
++
++   /* Those that were emitted in another basic block than the first load they
++    * replace. Each of them holds one register from there on.
++    */
++   unsigned hoisted;
++};
++
+ struct anv_nir_push_layout_info {
+    bool separate_tessellation;
+    bool fragment_dynamic;
+@@ -134,10 +145,12 @@ struct anv_nir_push_layout_info {
+ 
+    /* Load what is read through push constant pointers and not promoted by
+     * 64B blocks (anv_nir_opt_pointer_block_loads()), and whether those loads
+-    * may be executed speculatively.
++    * may be executed speculatively. *pointer_block_loads_info (may be NULL)
++    * returns what was done about that.
+     */
+    bool pointer_block_loads;
+    bool speculate_pointer_loads;
++   struct anv_pointer_block_loads_info *pointer_block_loads_info;
+ 
+    /* Choose the pushed ranges with the optimal method of
+     * anv_nir_analyze_push_constants_ranges(), and whether a range may include
+@@ -152,7 +165,8 @@ bool anv_nir_shrink_push_constant_ranges(nir_shader *nir);
+ 
+ bool anv_nir_realign_cbv(nir_shader *shader, bool exact_alignment);
+ 
+-bool anv_nir_opt_pointer_block_loads(nir_shader *shader, bool speculate);
++bool anv_nir_opt_pointer_block_loads(nir_shader *shader, bool speculate,
++                                     struct anv_pointer_block_loads_info *info);
+ 
+ bool anv_nir_compute_push_layout(nir_shader *nir,
+                                  const struct anv_physical_device *pdevice,
+diff --git a/src/intel/vulkan/anv_nir_compute_push_layout.c b/src/intel/vulkan/anv_nir_compute_push_layout.c
+index b0582789bee..2c0485cc66e 100644
+--- a/src/intel/vulkan/anv_nir_compute_push_layout.c
++++ b/src/intel/vulkan/anv_nir_compute_push_layout.c
+@@ -820,7 +820,8 @@ anv_nir_compute_push_layout(nir_shader *nir,
+    if (push_info->pointer_block_loads &&
+        !brw_shader_stage_is_bindless(nir->info.stage) &&
+        anv_nir_opt_pointer_block_loads(nir,
+-                                       push_info->speculate_pointer_loads)) {
++                                       push_info->speculate_pointer_loads,
++                                       push_info->pointer_block_loads_info)) {
+       nir_opt_cse(nir);
+       progress = true;
+    }
+diff --git a/src/intel/vulkan/anv_nir_opt_pointer_block_loads.c b/src/intel/vulkan/anv_nir_opt_pointer_block_loads.c
+index d86e71a3997..c9cf474a219 100644
+--- a/src/intel/vulkan/anv_nir_opt_pointer_block_loads.c
++++ b/src/intel/vulkan/anv_nir_opt_pointer_block_loads.c
+@@ -142,7 +142,8 @@ replace_with_block(nir_builder *b, nir_intrinsic_instr *load,
+ }
+ 
+ static bool
+-opt_pointer_block_loads_impl(nir_function_impl *impl, bool speculate)
++opt_pointer_block_loads_impl(nir_function_impl *impl, bool speculate,
++                             struct anv_pointer_block_loads_info *info)
+ {
+    void *mem_ctx = ralloc_context(NULL);
+    struct hash_table *groups =
+@@ -226,12 +227,15 @@ opt_pointer_block_loads_impl(nir_function_impl *impl, bool speculate)
+           */
+          nir_intrinsic_instr *first =
+             *util_dynarray_element(&group->loads, nir_intrinsic_instr *, 0);
+-         if (!moved && first->instr.block == where)
++         if (!moved && first->instr.block == where) {
+             b.cursor = nir_before_instr(&first->instr);
+-         else
++         } else {
+             b.cursor = nir_after_block_before_jump(where);
++            info->hoisted++;
++         }
+ 
+          block_def = build_block_load(&b, group, true);
++         info->speculative++;
+       }
+ 
+       util_dynarray_foreach(&group->loads, nir_intrinsic_instr *, load_ptr) {
+@@ -258,12 +262,17 @@ opt_pointer_block_loads_impl(nir_function_impl *impl, bool speculate)
+ }
+ 
+ bool
+-anv_nir_opt_pointer_block_loads(nir_shader *shader, bool speculate)
++anv_nir_opt_pointer_block_loads(nir_shader *shader, bool speculate,
++                                struct anv_pointer_block_loads_info *info)
+ {
++   struct anv_pointer_block_loads_info local_info = {};
+    bool progress = false;
+ 
+    nir_foreach_function_impl(impl, shader)
+-      progress |= opt_pointer_block_loads_impl(impl, speculate);
++      progress |= opt_pointer_block_loads_impl(impl, speculate, &local_info);
++
++   if (info != NULL)
++      *info = local_info;
+ 
+    return progress;
+ }
+diff --git a/src/intel/vulkan/anv_shader.h b/src/intel/vulkan/anv_shader.h
+index d8e00f63047..23a9fada27a 100644
+--- a/src/intel/vulkan/anv_shader.h
++++ b/src/intel/vulkan/anv_shader.h
+@@ -131,6 +131,11 @@ struct anv_shader_data {
+    nir_shader *push_retry_nir;
+    union brw_any_prog_data push_retry_prog_data;
+    struct anv_pipeline_bind_map push_retry_bind_map;
++
++   /* What the last lowering did about the loads through push constant
++    * pointers (anv_nir_opt_pointer_block_loads() with speculation).
++    */
++   struct anv_pointer_block_loads_info pointer_block_loads_info;
+ };
+ 
+ VkResult anv_shader_create(struct anv_device *device,
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index af31a166112..2a3b60a9c23 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -1904,6 +1904,9 @@ anv_shader_lower_push_layout(struct anv_device *device,
+       (struct anv_descriptor_set_layout * const *) shader_data->info->set_layouts;
+    const uint32_t set_layout_count = shader_data->info->set_layout_count;
+ 
++   memset(&shader_data->pointer_block_loads_info, 0,
++          sizeof(shader_data->pointer_block_loads_info));
++
+    NIR_PASS(_, nir, anv_nir_compute_push_layout,
+                pdevice, shader_data->key.base.robust_flags,
+                &(struct anv_nir_push_layout_info) {
+@@ -1926,6 +1929,7 @@ anv_shader_lower_push_layout(struct anv_device *device,
+                   .pointer_block_loads   = pdevice->drirc.perf.promote_cbv_push_buffer &&
+                                            pdevice->drirc.perf.push_pointer_block_loads,
+                   .speculate_pointer_loads = speculate_pointer_loads,
++                  .pointer_block_loads_info = &shader_data->pointer_block_loads_info,
+                   .optimal_ranges        = pdevice->drirc.perf.push_pointer_optimal_ranges,
+                   .range_holes           = pdevice->drirc.perf.push_pointer_optimal_ranges &&
+                                            pdevice->has_scratch_page,
+@@ -2676,9 +2680,14 @@ anv_shader_attempt_is_better(const struct anv_shader_data *shader_data,
+  *      variant needs before the rounding, so one more compile is normally
+  *      enough.
+  *
+- *    - otherwise without moving the loads.
++ *    - otherwise without speculative loads, when they can be what the
++ *      shader is short of: a load that was moved holds one register for
++ *      longer, and when giving up promotion did not help, the constants that
++ *      stopped being pushed went into registers through those loads.
+  *
+- * At most three more compiles are tried and the best attempt wins (see
++ * A shader that is further away than that from the smaller register file is
++ * left alone, compiling it again would change nothing. At most three more
++ * compiles are tried and the best attempt wins (see
+  * anv_shader_attempt_is_better()).
+  */
+ static bool
+@@ -2707,6 +2716,7 @@ anv_shader_keep_threads(struct anv_device *device,
+    uint32_t max_pointer_push_length = UINT32_MAX;
+    bool speculate_pointer_loads =
+       anv_shader_speculate_pointer_loads(device->physical);
++   bool give_up_failed = false;
+ 
+    for (unsigned tries = 0; tries < 3; tries++) {
+       const struct genisa_stats *stats = anv_shader_vrt_stats(shader_data);
+@@ -2748,17 +2758,32 @@ anv_shader_keep_threads(struct anv_device *device,
+          break;
+ 
+       /* Give up as much promotion as the largest of the two that the
+-       * promoted ranges can pay for.
++       * promoted ranges can pay for. "missing" is the smallest of what they
++       * cannot pay for.
+        */
+-      unsigned give_up = 0;
+-      if (over * grf_units <= pointer_length)
+-         give_up = over * grf_units;
+-      if (variant_over * grf_units <= pointer_length)
+-         give_up = MAX2(give_up, variant_over * grf_units);
++      unsigned give_up = 0, missing = 0;
++      if (over > 0) {
++         if (over * grf_units <= pointer_length)
++            give_up = over * grf_units;
++         else
++            missing = over;
++      }
++      if (variant_over > 0) {
++         if (variant_over * grf_units <= pointer_length)
++            give_up = MAX2(give_up, variant_over * grf_units);
++         else
++            missing = missing ? MIN2(missing, variant_over) : variant_over;
++      }
++
++      const struct anv_pointer_block_loads_info *loads =
++         &shader_data->pointer_block_loads_info;
+ 
+       if (give_up > 0) {
+          max_pointer_push_length = pointer_length - give_up;
+-      } else if (speculate_pointer_loads) {
++      } else if (speculate_pointer_loads && loads->speculative > 0 &&
++                 (give_up_failed ||
++                  (loads->hoisted > 0 &&
++                   missing <= pointer_length / grf_units + loads->hoisted))) {
+          speculate_pointer_loads = false;
+       } else {
+          /* Nothing left to give up, or not what keeps the shader from the
+@@ -2797,11 +2822,15 @@ anv_shader_keep_threads(struct anv_device *device,
+          break;
+       }
+ 
+-      if (anv_shader_attempt_is_better(shader_data, best_simd, best_cost)) {
++      const bool better =
++         anv_shader_attempt_is_better(shader_data, best_simd, best_cost);
++      if (better) {
+          anv_shader_attempt_save(best, shader_data);
+          best_simd = anv_shader_widest_simd(shader_data);
+          best_cost = anv_shader_attempt_cost(shader_data);
+       }
++
++      give_up_failed = give_up > 0 && !better;
+    }
+ 
+    anv_shader_attempt_restore(shader_data, best);
+-- 
+2.53.0
+

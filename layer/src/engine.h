@@ -8,9 +8,11 @@
  *  - XMX_LAYER_FSR and XMX_LAYER_FILL: their rules hold for any application, so a switch that is set decides for
  *    every engine (fixed / cs opt another engine in, app / off turn the mode off for vkd3d-proton too).
  *  - XMX_LAYER_SUBMIT_BARRIER=drop is for vkd3d-proton only, set or not (xsub_refusal).
- * And only on the driver they were tested on, an unpatched Mesa: next to this project's patched driver, which injects
- * XeSS's kernels itself (the layer can be loaded with it: MESA=26.3 in a stock-mode session), an unset switch leaves
- * everything as it was too, and a switch that is set acts as on any driver.
+ * And only on the driver they were tested on, a Mesa without the XMX patches (as released, or with this project's
+ * performance series, whose layout has a slot of its own in layer.c: Lf, never Lp): next to this project's patched
+ * driver, which injects XeSS's kernels itself (the layer can be loaded with it: MESA=26.3 in a perf-mode or
+ * stock-mode session), an unset switch leaves everything as it was too, and a switch that is set acts as on any
+ * driver.
  * The two functions below are the one place that makes these tests. */
 #pragma once
 #include <stdbool.h>

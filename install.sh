@@ -18,14 +18,17 @@
 #   XMX_WAIT_PREFIX=<seconds> is how the watcher (step 4) runs this script: no downloads, the shim pass repeated cheaply
 #   for that long (a new prefix gets its driver store folder a few seconds after it appears, Steam may still be
 #   writing a Proton update), nothing else touched.
-#   The session's driver: on Xe3 (Panther Lake, Wildcat Lake) and Xe2 (Lunar Lake, Battlemage) the package's
-#   unpatched Mesa 26.3 ANV (lib/mesa-stock-<version>/, picked with MESA=stock-<version>) with the Vulkan layer
-#   VK_LAYER_XESS_xmx (layer/) for the XMX kernels ("stock"; the layer compiles every kernel for 128 GRF: on Xe2 the
-#   register count an unpatched driver gives its threads, on Xe3 the faster choice); on every other GPU (Xe-HPG: the
-#   layer does not serve it, its kernels need patches/0003's Large GRF mode) the patched driver lib/active names
-#   ("patched").
-#   XMX_DRIVER=stock or XMX_DRIVER=patched chooses instead and is kept in run/driver-mode for later runs (patched on
-#   Xe2: the kernels run at their own 256 GRF); XMX_DRIVER=auto goes back to the choice by GPU.
+#   The session's driver: on Xe3 (Panther Lake, Wildcat Lake) the package's Mesa 26.3 ANV with the performance
+#   series (lib/mesa-perf-<version>/, picked with MESA=perf-<version>: Mesa without the XMX patches and with
+#   patches/mesa-26.3-perf/, which compiles the shaders of D3D12 games differently) and the Vulkan layer
+#   VK_LAYER_XESS_xmx (layer/) for the XMX kernels ("perf"); on Xe2 (Lunar Lake, Battlemage) the package's unpatched
+#   Mesa 26.3 ANV (lib/mesa-stock-<version>/, MESA=stock-<version>) with the same layer ("stock": the series was
+#   measured on Xe3 only). The layer compiles every kernel for 128 GRF: on Xe2 the register count these two drivers
+#   give their threads, on Xe3 the faster choice. On every other GPU (Xe-HPG: the layer does not serve it, its kernels
+#   need patches/0003's Large GRF mode) the patched driver lib/active names ("patched").
+#   XMX_DRIVER=perf, XMX_DRIVER=stock or XMX_DRIVER=patched chooses instead and is kept in run/driver-mode for later
+#   runs (stock on Xe3: the driver without the series; patched on Xe2: the kernels run at their own 256 GRF);
+#   XMX_DRIVER=auto goes back to the choice by GPU.
 set -u
 PKG="$(cd "$(dirname "$0")" && pwd)"
 . "$PKG/tools/steam-libraries.sh"
@@ -41,19 +44,24 @@ for f in "$SHIM" "$PKG/lib/libvulkan_intel.so" "$PKG/tools/cm-compile.sh"; do
 done
 mkdir -p "$PKG/run"
 MODEF="$PKG/run/driver-mode"   # XMX_DRIVER of an earlier run, if one was given
-# the newest unpatched driver of the package
-STOCKV=""
-for d in "$PKG"/lib/mesa-stock-*/; do
-  [ -f "$d/libvulkan_intel.so" ] || continue
-  v=$(basename "$d"); v=${v#mesa-}
-  { [ -z "$STOCKV" ] || [ "$(printf '%s
-%s
-' "$STOCKV" "$v" | sort -V | tail -1)" = "$v" ]; } && STOCKV=$v
-done
+# the newest driver of the package of each kind that goes with the layer: unpatched (stock-<version>) and with the
+# performance series (perf-<version>)
+newest() { # <kind> -> <kind>-<version>, or nothing
+  local best="" d v
+  for d in "$PKG"/lib/mesa-"$1"-*/; do
+    [ -f "$d/libvulkan_intel.so" ] || continue
+    v=$(basename "$d"); v=${v#mesa-}
+    { [ -z "$best" ] || [ "$(printf '%s\n%s\n' "$best" "$v" | sort -V | tail -1)" = "$v" ]; } && best=$v
+  done
+  printf '%s' "$best"
+}
+STOCKV=$(newest stock)
+PERFV=$(newest perf)
 # the GPUs the layer serves: layer/gpu-ids.txt, the list compiled into the layer ("<xe3|xe2> <id>": Mesa 26.3's Panther
 # Lake, Wildcat Lake, Lunar Lake and Battlemage ids; the layer compiles every kernel for 128 GRF)
+# (XMX_PCI_DEVICES: a folder to read in place of /sys/bus/pci/devices; tests only)
 served=""
-for dev in /sys/bus/pci/devices/*; do
+for dev in "${XMX_PCI_DEVICES:-/sys/bus/pci/devices}"/*; do
   [ "$(cat "$dev/vendor" 2>/dev/null)" = 0x8086 ] || continue
   case "$(cat "$dev/class" 2>/dev/null)" in 0x03*) ;; *) continue ;; esac
   id=$(cat "$dev/device" 2>/dev/null) || continue
@@ -64,18 +72,35 @@ done
 case "${XMX_DRIVER:-}" in
   "") MODE=$(cat "$MODEF" 2>/dev/null) ;;
   auto) MODE=""; [ "$MANUAL" = 1 ] && rm -f "$MODEF" ;;
-  patched|stock) MODE=$XMX_DRIVER; [ "$MANUAL" = 1 ] && echo "$MODE" > "$MODEF" ;;
-  *) echo "XMX_DRIVER=$XMX_DRIVER: unknown (auto, patched, stock)"; exit 1 ;;
+  patched|stock|perf) MODE=$XMX_DRIVER; [ "$MANUAL" = 1 ] && echo "$MODE" > "$MODEF" ;;
+  *) echo "XMX_DRIVER=$XMX_DRIVER: unknown (auto, perf, stock, patched)"; exit 1 ;;
 esac
+case "$MODE" in ""|patched|stock|perf) ;; *) MODE="" ;; esac   # a run/driver-mode this version does not know
 if [ -z "$MODE" ]; then
   MODE=patched
-  [ -n "$served" ] && [ -n "$STOCKV" ] && [ -f "$PKG/layer/libVkLayer_xess_xmx.so" ] && MODE=stock
+  if [ -n "$served" ] && [ -f "$PKG/layer/libVkLayer_xess_xmx.so" ]; then
+    # the performance series where it was measured: Xe3. With an Xe2 GPU in the machine (alone, or next to an Xe3
+    # one: the session has one driver for both) the unpatched driver
+    case "$served" in
+      *xe2*) [ -n "$STOCKV" ] && MODE=stock ;;
+      *) if [ -n "$PERFV" ]; then MODE=perf; elif [ -n "$STOCKV" ]; then MODE=stock; fi ;;
+    esac
+  fi
 fi
+# LAYERV: the driver of a mode in which the layer has the kernels (the session's MESA), empty in patched mode
+LAYERV=""
 if [ "$MODE" = stock ]; then
   [ -n "$STOCKV" ] || { echo "XMX_DRIVER=stock needs an unpatched driver in $PKG/lib/mesa-stock-<version>/"; exit 1; }
-  [ -f "$PKG/layer/libVkLayer_xess_xmx.so" ] || { echo "XMX_DRIVER=stock needs $PKG/layer/libVkLayer_xess_xmx.so"; exit 1; }
+  LAYERV=$STOCKV
+elif [ "$MODE" = perf ]; then
+  [ -n "$PERFV" ] || { echo "XMX_DRIVER=perf needs a driver with the performance series in $PKG/lib/mesa-perf-<version>/"; exit 1; }
+  LAYERV=$PERFV
 fi
-# what the session runs, for the session check (tools/session-check.sh)
+if [ -n "$LAYERV" ]; then
+  [ -f "$PKG/layer/libVkLayer_xess_xmx.so" ] || { echo "XMX_DRIVER=$MODE needs $PKG/layer/libVkLayer_xess_xmx.so"; exit 1; }
+fi
+# what the session runs, for the session check (tools/session-check.sh); PREV: what it ran before this run
+PREV=$(cat "$PKG/run/session-driver" 2>/dev/null)
 [ "$MANUAL" = 1 ] && echo "$MODE" > "$PKG/run/session-driver"
 grep -q "\"library_path\": \"$PKG/lib/libvulkan_intel.so\"" "$PKG/run/intel_icd.json" 2>/dev/null || \
   xmx_icd_json "$PKG/lib/libvulkan_intel.so" > "$PKG/run/intel_icd.json"
@@ -125,10 +150,15 @@ if [ "${XMX_NO_ENV:-0}" != 1 ]; then
     echo "force_vk_vendor=0"
     echo "# Protons without Intel's driver store (Proton 11.0) never load the shim from the prefix; XeSS looks here first"
     echo "INTC_ALT_DRIVER_EXTENSIONS_PATH='$XMX_ALT_EXT'"
-    if [ "$MODE" = stock ]; then
-      echo "# stock mode (the default on Xe3 and Xe2; XMX_DRIVER=patched ./install.sh for the patched driver): the package's"
-      echo "# unpatched Mesa, the XMX kernels from VK_LAYER_XESS_xmx"
-      echo "MESA=$STOCKV"
+    if [ -n "$LAYERV" ]; then
+      if [ "$MODE" = perf ]; then
+        echo "# perf mode (the default on Xe3; XMX_DRIVER=stock ./install.sh for the driver without the series): the package's"
+        echo "# Mesa with the performance series, the XMX kernels from VK_LAYER_XESS_xmx"
+      else
+        echo "# stock mode (the default on Xe2; XMX_DRIVER=patched ./install.sh for the patched driver): the package's"
+        echo "# unpatched Mesa, the XMX kernels from VK_LAYER_XESS_xmx"
+      fi
+      echo "MESA=$LAYERV"
       echo "VK_ADD_LAYER_PATH=$PKG/layer"
       echo "VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx"
       echo "XMX_LAYER_HELPER=$PKG/tools/cm-compile.sh"
@@ -138,15 +168,22 @@ if [ "${XMX_NO_ENV:-0}" != 1 ]; then
   systemctl --user set-environment "VK_DRIVER_FILES=$drivers" \
     "VKD3D_DISABLE_EXTENSIONS=$XMX_VKD3D_OFF" "ANV_CM_KERNEL_DIR=$PKG/kernels" \
     "ANV_CM_HELPER=$PKG/tools/cm-compile.sh" "force_vk_vendor=0" "INTC_ALT_DRIVER_EXTENSIONS_PATH=$XMX_ALT_EXT" 2>/dev/null
-  if [ "$MODE" = stock ]; then
-    systemctl --user set-environment "MESA=$STOCKV" "VK_ADD_LAYER_PATH=$PKG/layer" \
+  if [ -n "$LAYERV" ]; then
+    systemctl --user set-environment "MESA=$LAYERV" "VK_ADD_LAYER_PATH=$PKG/layer" \
       "VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx" "XMX_LAYER_HELPER=$PKG/tools/cm-compile.sh" "XMX_IGC_DIR=$PKG/igc" 2>/dev/null
   else
     systemctl --user unset-environment MESA VK_ADD_LAYER_PATH VK_LOADER_LAYERS_ENABLE XMX_LAYER_HELPER XMX_IGC_DIR 2>/dev/null
   fi
   echo "== environment: $ENVD/50-xess-xmx.conf (applies to Steam after a reboot / re-login)"
   echo "   Vulkan drivers: $(echo "$drivers" | tr ':' ' ')"
-  if [ "$MODE" = stock ]; then
+  if [ "$MODE" = perf ]; then
+    echo "   driver: Mesa ${PERFV#perf-} with the performance series ($PKG/lib/mesa-$PERFV) + VK_LAYER_XESS_xmx (perf mode, kernels at 128 GRF)"
+    if [ "$PREV" != perf ] && [ "$MANUAL" = 1 ]; then
+      echo "   This driver is new for the session: it compiles every game's shaders again, so a game's first start on it"
+      echo "   loads longer or stutters once. The driver without the series: XMX_DRIVER=stock ./install.sh; for one"
+      echo "   game: MESA=${STOCKV:-stock-<version>} %command% (docs/drivers.md)"
+    fi
+  elif [ "$MODE" = stock ]; then
     echo "   driver: Mesa ${STOCKV#stock-} unpatched ($PKG/lib/mesa-$STOCKV) + VK_LAYER_XESS_xmx (stock mode, kernels at 128 GRF)"
   else
     echo "   driver: the patched Mesa $(cat "$PKG/lib/active" 2>/dev/null) (patched mode)"

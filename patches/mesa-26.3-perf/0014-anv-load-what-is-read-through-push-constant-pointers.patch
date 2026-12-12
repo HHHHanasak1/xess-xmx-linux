@@ -1,0 +1,641 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 20:51:47 +0900
+Subject: [PATCH] anv: load what is read through push constant pointers by 64B
+ blocks
+
+The constants read through a pointer held in the push constants (root
+CBVs of vkd3d-proton) that are not promoted to push buffers are loaded
+by every thread, one SEND per load_global_constant. In the stages that
+cannot promote (compute, there is no hardware push there on DG2+) that
+is all of them. The loads are small, often next to each other, and the
+same member is read again in blocks where nir_opt_cse cannot see the
+first load.
+
+anv_nir_opt_pointer_block_loads turns the loads at a constant offset
+from the same pointer into loads of the 64B aligned block that holds
+them, the way intel_nir_rebase_const_offset_ubo_loads does for UBOs:
+
+ - anv_push_pointer_block_loads: each load becomes a load of its block
+   where it was; CSE merges the blocks that dominate each other. The
+   CBV realignment now also runs in the compute, task and mesh stages
+   for that (it tells that the pointer is 64B aligned, so a block is a
+   cacheline and cannot reach a page the original load did not touch).
+   The ray tracing stages are left as they were.
+
+ - anv_push_pointer_hoist_loads: one load per block, in the closest
+   block that dominates all its readers and in front of the loops
+   around it. This executes loads the shader might not have executed,
+   through a pointer that might not be valid in that case, so it is
+   only done when the VM has a scratch page (reads from unmapped
+   addresses return zeros instead of faulting).
+
+Hoisting keeps the constants in registers for longer. Where that grows
+the register file enough to lose EU threads, anv_shader_keep_threads()
+compiles again without it; this now also covers compute shaders.
+
+Both options depend on anv_promote_cbv_to_push_buffers and are off by
+default.
+---
+ src/intel/vulkan/anv_drirc_gen.py             |   6 +
+ src/intel/vulkan/anv_nir.h                    |   9 +
+ .../vulkan/anv_nir_compute_push_layout.c      |  13 +
+ .../vulkan/anv_nir_opt_pointer_block_loads.c  | 269 ++++++++++++++++++
+ src/intel/vulkan/anv_shader_compile.c         | 124 +++++---
+ src/intel/vulkan/meson.build                  |   1 +
+ 6 files changed, 389 insertions(+), 33 deletions(-)
+ create mode 100644 src/intel/vulkan/anv_nir_opt_pointer_block_loads.c
+
+diff --git a/src/intel/vulkan/anv_drirc_gen.py b/src/intel/vulkan/anv_drirc_gen.py
+index 9213ec7e7d0..167fb30dcb8 100644
+--- a/src/intel/vulkan/anv_drirc_gen.py
++++ b/src/intel/vulkan/anv_drirc_gen.py
+@@ -205,6 +205,12 @@ def declare_options(android_version):
+         B("anv_push_pointer_keep_threads", False,
+           "Promote fewer push constant pointers to push buffers when the registers they take cost the shader EU threads (Xe3+)",
+           c_name="push_pointer_keep_threads"),
++        B("anv_push_pointer_block_loads", False,
++          "Load the constants read through realigned push constant pointers by 64B blocks, in all the stages",
++          c_name="push_pointer_block_loads"),
++        B("anv_push_pointer_hoist_loads", False,
++          "Load each of those blocks once, ahead of the branches and loops that read it (only done with a scratch page)",
++          c_name="push_pointer_hoist_loads"),
+         B("anv_state_cache_perf_fix", False,
+           "Whether COMMON_SLICE_CHICKEN3 bit13 should be programmed to enable BTP+BTI RCC keying",
+           c_name="state_cache_perf_fix"),
+diff --git a/src/intel/vulkan/anv_nir.h b/src/intel/vulkan/anv_nir.h
+index 539888c9704..0de5447bd5b 100644
+--- a/src/intel/vulkan/anv_nir.h
++++ b/src/intel/vulkan/anv_nir.h
+@@ -131,12 +131,21 @@ struct anv_nir_push_layout_info {
+     * thread payload. UINT32_MAX for no other limit than the hardware one.
+     */
+    uint32_t max_pointer_push_length;
++
++   /* Load what is read through push constant pointers and not promoted by
++    * 64B blocks (anv_nir_opt_pointer_block_loads()), and whether those loads
++    * may be executed speculatively.
++    */
++   bool pointer_block_loads;
++   bool speculate_pointer_loads;
+ };
+ 
+ bool anv_nir_shrink_push_constant_ranges(nir_shader *nir);
+ 
+ bool anv_nir_realign_cbv(nir_shader *shader, bool exact_alignment);
+ 
++bool anv_nir_opt_pointer_block_loads(nir_shader *shader, bool speculate);
++
+ bool anv_nir_compute_push_layout(nir_shader *nir,
+                                  const struct anv_physical_device *pdevice,
+                                  enum brw_robustness_flags robust_flags,
+diff --git a/src/intel/vulkan/anv_nir_compute_push_layout.c b/src/intel/vulkan/anv_nir_compute_push_layout.c
+index 3b629037826..cc122ffebdc 100644
+--- a/src/intel/vulkan/anv_nir_compute_push_layout.c
++++ b/src/intel/vulkan/anv_nir_compute_push_layout.c
+@@ -802,6 +802,19 @@ anv_nir_compute_push_layout(nir_shader *nir,
+          nir, lower_ubo_or_pointer_to_push_data_intel,
+          nir_metadata_control_flow, &lower_state);
+ 
++   /* What is left of the loads through push constant pointers is read by
++    * every thread, make that as few loads as possible. The new loads read the
++    * same pointers as the ones they replace, so the push constant range
++    * computed above still covers them.
++    */
++   if (push_info->pointer_block_loads &&
++       !brw_shader_stage_is_bindless(nir->info.stage) &&
++       anv_nir_opt_pointer_block_loads(nir,
++                                       push_info->speculate_pointer_loads)) {
++      nir_opt_cse(nir);
++      progress = true;
++   }
++
+    if (progress && nir_opt_dce(nir)) {
+       /* Regather the push data */
+       data = gather_push_data(nir, robust_flags, devinfo, push_info, prog_key,
+diff --git a/src/intel/vulkan/anv_nir_opt_pointer_block_loads.c b/src/intel/vulkan/anv_nir_opt_pointer_block_loads.c
+new file mode 100644
+index 00000000000..d86e71a3997
+--- /dev/null
++++ b/src/intel/vulkan/anv_nir_opt_pointer_block_loads.c
+@@ -0,0 +1,269 @@
++/* Copyright © 2026 Intel Corporation
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "anv_nir.h"
++#include "nir/nir_builder.h"
++#include "util/hash_table.h"
++#include "util/u_dynarray.h"
++
++/**
++ * Constants read through a 64-bit pointer held in the push constants (the
++ * root CBVs of vkd3d-proton) that did not get promoted to a push buffer are
++ * loaded by every thread: one SEND for each load_global_constant, usually a
++ * single vec3/vec4. A shader commonly reads several members that sit next to
++ * each other, and reads the same member again in other blocks where
++ * nir_opt_cse cannot see the first load (the two branches of an if, the
++ * bodies of two loops).
++ *
++ * This pass turns the loads at a constant offset from the same pointer into
++ * loads of the 64B aligned block that holds them, the cacheline, like
++ * intel_nir_rebase_const_offset_ubo_loads does for UBOs:
++ *
++ *    - without speculation, each load becomes a load of its block right where
++ *      it was. Identical blocks are then merged by CSE where one dominates
++ *      the other, and the vectorizer joins neighbouring blocks.
++ *
++ *    - with speculation, one load per block is emitted in the closest block
++ *      that dominates all the loads of that block, moved in front of the
++ *      loops around it. Each block is then loaded once per thread at most.
++ *
++ * What makes it valid:
++ *
++ *    - Only loads flagged ACCESS_NON_WRITEABLE are touched, and
++ *      load_global_constant already means the memory does not change while
++ *      the shader runs, so reading earlier returns the same data.
++ *
++ *    - The extra bytes of the block are in the same cacheline, hence in the
++ *      same page as bytes the load read anyway. This relies on the alignment
++ *      carried by the load: the pointer has to be known to be 64B aligned,
++ *      which is what anv_nir_realign_cbv establishes for CBVs (they are 256B
++ *      aligned).
++ *
++ *    - Speculation executes loads the shader might not have executed (the
++ *      other branch, a loop that runs zero times), through a pointer the
++ *      application might not have set up for that case. That can only be
++ *      done when a read from an unmapped address cannot fault, i.e. when the
++ *      VM has a scratch page. The caller decides.
++ */
++
++#define BLOCK_SIZE 64
++
++struct block_load_group {
++   /* Byte offset of the 64-bit pointer in the push constant data */
++   uint32_t push_offset;
++   /* Byte offset of the 64B block from the pointer */
++   uint32_t block_offset;
++
++   uint32_t align_mul;
++   enum gl_access_qualifier access;
++
++   /* Closest block dominating all the loads */
++   nir_block *lca;
++
++   struct util_dynarray loads;
++};
++
++struct block_load_key {
++   uint32_t push_offset;
++   uint32_t block_offset;
++};
++
++static uint32_t
++block_load_key_hash(const void *key)
++{
++   return _mesa_hash_data(key, sizeof(struct block_load_key));
++}
++
++static bool
++block_load_key_equal(const void *a, const void *b)
++{
++   return memcmp(a, b, sizeof(struct block_load_key)) == 0;
++}
++
++static bool
++is_block_load_candidate(nir_intrinsic_instr *intrin,
++                        uint32_t *push_offset, uint32_t *load_offset)
++{
++   if (intrin->intrinsic != nir_intrinsic_load_global_constant)
++      return false;
++
++   if (!anv_nir_is_pushable_pointer(intrin, push_offset, load_offset))
++      return false;
++
++   if (intrin->def.bit_size != 32 || (*load_offset % 4) != 0)
++      return false;
++
++   /* The alignment has to tell that the pointer itself is 64B aligned,
++    * otherwise the block is not a cacheline and could reach into the next
++    * page.
++    */
++   const uint32_t align_mul = nir_intrinsic_align_mul(intrin);
++   if (align_mul < BLOCK_SIZE || !util_is_power_of_two_nonzero(align_mul) ||
++       (*load_offset % align_mul) != nir_intrinsic_align_offset(intrin))
++      return false;
++
++   /* Has to fit in one block. */
++   const unsigned bytes = intrin->def.num_components * 4;
++   if ((*load_offset % BLOCK_SIZE) + bytes > BLOCK_SIZE)
++      return false;
++
++   return true;
++}
++
++static nir_def *
++build_block_load(nir_builder *b, const struct block_load_group *group,
++                 bool speculate)
++{
++   nir_def *ptr32 = nir_load_push_constant(b, 2, 32, nir_imm_int(b, 0),
++                                           .base = group->push_offset,
++                                           .range = 8);
++   nir_def *ptr = nir_pack_64_2x32_split(b, nir_channel(b, ptr32, 0),
++                                         nir_channel(b, ptr32, 1));
++   nir_def *addr = nir_iadd_imm(b, ptr, group->block_offset);
++
++   return nir_load_global_constant(
++      b, BLOCK_SIZE / 4, 32, addr,
++      .access = group->access | (speculate ? ACCESS_CAN_SPECULATE : 0),
++      .align_mul = group->align_mul,
++      .align_offset = group->block_offset % group->align_mul);
++}
++
++static void
++replace_with_block(nir_builder *b, nir_intrinsic_instr *load,
++                   nir_def *block, uint32_t load_offset)
++{
++   const unsigned first = (load_offset % BLOCK_SIZE) / 4;
++   const nir_component_mask_t mask =
++      nir_component_mask(load->def.num_components) << first;
++
++   b->cursor = nir_before_instr(&load->instr);
++   nir_def_replace(&load->def, nir_channels(b, block, mask));
++}
++
++static bool
++opt_pointer_block_loads_impl(nir_function_impl *impl, bool speculate)
++{
++   void *mem_ctx = ralloc_context(NULL);
++   struct hash_table *groups =
++      _mesa_hash_table_create(mem_ctx, block_load_key_hash,
++                              block_load_key_equal);
++   struct util_dynarray group_list;
++   util_dynarray_init(&group_list, mem_ctx);
++
++   nir_metadata_require(impl, nir_metadata_dominance |
++                              nir_metadata_dominance_lca);
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++
++         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++         uint32_t push_offset, load_offset;
++         if (!is_block_load_candidate(intrin, &push_offset, &load_offset))
++            continue;
++
++         struct block_load_key key = {
++            .push_offset = push_offset,
++            .block_offset = ROUND_DOWN_TO(load_offset, BLOCK_SIZE),
++         };
++         struct hash_entry *entry = _mesa_hash_table_search(groups, &key);
++         struct block_load_group *group;
++         if (entry) {
++            group = entry->data;
++         } else {
++            group = rzalloc(mem_ctx, struct block_load_group);
++            group->push_offset = key.push_offset;
++            group->block_offset = key.block_offset;
++            group->align_mul = nir_intrinsic_align_mul(intrin);
++            group->access = nir_intrinsic_access(intrin);
++            util_dynarray_init(&group->loads, mem_ctx);
++
++            struct block_load_key *stored_key =
++               ralloc(mem_ctx, struct block_load_key);
++            *stored_key = key;
++            _mesa_hash_table_insert(groups, stored_key, group);
++            util_dynarray_append(&group_list, group);
++         }
++
++         /* What all the loads of the block agree on. */
++         group->align_mul = MIN2(group->align_mul,
++                                 nir_intrinsic_align_mul(intrin));
++         group->access &= nir_intrinsic_access(intrin);
++         group->lca = group->lca ?
++            nir_dominance_lca(group->lca, block) : block;
++         util_dynarray_append(&group->loads, intrin);
++      }
++   }
++
++   bool progress = false;
++   nir_builder b = nir_builder_create(impl);
++
++   /* In the order the blocks were first seen, to keep the output stable. */
++   util_dynarray_foreach(&group_list, struct block_load_group *, group_ptr) {
++      struct block_load_group *group = *group_ptr;
++      nir_def *block_def = NULL;
++
++      if (speculate) {
++         /* In front of all the loops around the common dominator. The pointer
++          * comes from the push constants, it is available anywhere.
++          */
++         nir_block *where = group->lca;
++         bool moved = false;
++         for (nir_cf_node *node = where->cf_node.parent;
++              node != NULL && node->type != nir_cf_node_function;
++              node = node->parent) {
++            if (node->type != nir_cf_node_loop)
++               continue;
++
++            where = nir_cf_node_as_block(nir_cf_node_prev(node));
++            moved = true;
++         }
++
++         /* Before the first load of the group when the block has some, they
++          * come first in the list. Otherwise at its end.
++          */
++         nir_intrinsic_instr *first =
++            *util_dynarray_element(&group->loads, nir_intrinsic_instr *, 0);
++         if (!moved && first->instr.block == where)
++            b.cursor = nir_before_instr(&first->instr);
++         else
++            b.cursor = nir_after_block_before_jump(where);
++
++         block_def = build_block_load(&b, group, true);
++      }
++
++      util_dynarray_foreach(&group->loads, nir_intrinsic_instr *, load_ptr) {
++         nir_intrinsic_instr *load = *load_ptr;
++         uint32_t push_offset, load_offset;
++         ASSERTED bool ok =
++            anv_nir_is_pushable_pointer(load, &push_offset, &load_offset);
++         assert(ok);
++
++         nir_def *def = block_def;
++         if (def == NULL) {
++            b.cursor = nir_before_instr(&load->instr);
++            def = build_block_load(&b, group, false);
++         }
++
++         replace_with_block(&b, load, def, load_offset);
++         progress = true;
++      }
++   }
++
++   ralloc_free(mem_ctx);
++
++   return nir_progress(progress, impl, nir_metadata_control_flow);
++}
++
++bool
++anv_nir_opt_pointer_block_loads(nir_shader *shader, bool speculate)
++{
++   bool progress = false;
++
++   nir_foreach_function_impl(impl, shader)
++      progress |= opt_pointer_block_loads_impl(impl, speculate);
++
++   return progress;
++}
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index 05d2a13a240..920465f5a62 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -349,6 +349,13 @@ anv_shader_init_uuid(struct anv_physical_device *device)
+    const bool push_keep_threads = device->drirc.perf.push_pointer_keep_threads;
+    _mesa_blake3_update(&ctx, &push_keep_threads, sizeof(push_keep_threads));
+ 
++   const bool push_block_loads = device->drirc.perf.push_pointer_block_loads;
++   _mesa_blake3_update(&ctx, &push_block_loads, sizeof(push_block_loads));
++
++   const bool push_hoist_loads = device->drirc.perf.push_pointer_hoist_loads &&
++                                 device->has_scratch_page;
++   _mesa_blake3_update(&ctx, &push_hoist_loads, sizeof(push_hoist_loads));
++
+    const uint8_t code_motion = device->drirc.perf.code_motion;
+    _mesa_blake3_update(&ctx, &code_motion, sizeof(code_motion));
+ 
+@@ -1497,23 +1504,39 @@ static void
+ anv_shader_lower_push_layout(struct anv_device *device,
+                              struct anv_shader_data *shader_data,
+                              nir_shader *nir,
+-                             uint32_t max_pointer_push_length);
++                             uint32_t max_pointer_push_length,
++                             bool speculate_pointer_loads);
++
++/* Whether the loads through push constant pointers that are not promoted
++ * are executed speculatively, see anv_nir_opt_pointer_block_loads(). A read
++ * from an address that is not mapped must not fault for that.
++ */
++static bool
++anv_shader_speculate_pointer_loads(const struct anv_physical_device *pdevice)
++{
++   return pdevice->drirc.perf.push_pointer_block_loads &&
++          pdevice->drirc.perf.push_pointer_hoist_loads &&
++          pdevice->has_scratch_page;
++}
+ 
+ /* Whether the shader may be compiled again with fewer constants promoted to
+- * push buffers when the promotion costs it EU threads, see
+- * anv_shader_keep_threads().
++ * push buffers or loaded ahead of their use when that costs it EU threads,
++ * see anv_shader_keep_threads().
+  */
+ static bool
+ anv_shader_can_limit_push(const struct anv_physical_device *pdevice,
+                           nir_shader *nir)
+ {
+    /* Only platforms with a variable register file (VRT) trade registers for
+-    * threads, only the stages below promote pointers (see gather_push_data())
+-    * and only jay reports the register demand.
++    * threads and only jay reports the register demand. Pointers are promoted
++    * in the stages up to the fragment shader (see gather_push_data()), their
++    * loads can be moved in the other ones too.
+     */
+    return pdevice->drirc.perf.push_pointer_keep_threads &&
+           pdevice->info.ver >= 30 &&
+-          nir->info.stage <= MESA_SHADER_FRAGMENT &&
++          (nir->info.stage <= MESA_SHADER_FRAGMENT ||
++           (anv_shader_speculate_pointer_loads(pdevice) &&
++            !brw_shader_stage_is_bindless(nir->info.stage))) &&
+           intel_use_jay(&pdevice->info, nir);
+ }
+ 
+@@ -1677,9 +1700,15 @@ anv_shader_lower_nir(struct anv_device *device,
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
+             nir_address_format_32bit_offset);
+ 
+-   /* Realign pointers to CBV on stages that can promote to push buffers. */
++   /* Realign pointers to CBV on stages that can promote to push buffers, or
++    * on all the stages where the loads that are not promoted are grouped by
++    * blocks (see anv_nir_compute_push_layout()), which needs the alignment
++    * too.
++    */
+    if (pdevice->drirc.perf.promote_cbv_push_buffer &&
+-       nir->info.stage <= MESA_SHADER_FRAGMENT) {
++       (nir->info.stage <= MESA_SHADER_FRAGMENT ||
++        (pdevice->drirc.perf.push_pointer_block_loads &&
++         !brw_shader_stage_is_bindless(nir->info.stage)))) {
+       /* Cleanup for the analysis, we don't want any ALU */
+       cleanup_nir(nir);
+       NIR_PASS(_, nir, anv_nir_realign_cbv,
+@@ -1840,7 +1869,8 @@ anv_shader_lower_nir(struct anv_device *device,
+       shader_data->push_retry_bind_map = shader_data->bind_map;
+    }
+ 
+-   anv_shader_lower_push_layout(device, shader_data, nir, UINT32_MAX);
++   anv_shader_lower_push_layout(device, shader_data, nir, UINT32_MAX,
++                                anv_shader_speculate_pointer_loads(pdevice));
+ }
+ 
+ /* The last part of anv_shader_lower_nir(): everything that depends on what
+@@ -1848,12 +1878,15 @@ anv_shader_lower_nir(struct anv_device *device,
+  *
+  * max_pointer_push_length bounds, in units of 32B, what the ranges promoted
+  * from push constant pointers may take (UINT32_MAX for no limit).
++ * speculate_pointer_loads tells whether the loads through those pointers
++ * that are left may be moved ahead of the control flow around them.
+  */
+ static void
+ anv_shader_lower_push_layout(struct anv_device *device,
+                              struct anv_shader_data *shader_data,
+                              nir_shader *nir,
+-                             uint32_t max_pointer_push_length)
++                             uint32_t max_pointer_push_length,
++                             bool speculate_pointer_loads)
+ {
+    const struct anv_physical_device *pdevice = device->physical;
+    struct anv_descriptor_set_layout * const *set_layouts =
+@@ -1879,6 +1912,9 @@ anv_shader_lower_push_layout(struct anv_device *device,
+                                            shader_data->bind_map.surface_to_descriptor[0].set == ANV_DESCRIPTOR_SET_COLOR_ATTACHMENTS &&
+                                            shader_data->fs_color_map == NULL,
+                   .max_pointer_push_length = max_pointer_push_length,
++                  .pointer_block_loads   = pdevice->drirc.perf.promote_cbv_push_buffer &&
++                                           pdevice->drirc.perf.push_pointer_block_loads,
++                  .speculate_pointer_loads = speculate_pointer_loads,
+                },
+                &shader_data->key.base,
+                &shader_data->prog_data.base,
+@@ -2582,16 +2618,26 @@ anv_shader_attempt_cost(const struct anv_shader_data *shader_data)
+ }
+ 
+ /* Promoting constants to push buffers (see anv_nir_compute_push_layout())
+- * takes payload registers. When the registers this adds push the shader into
+- * a larger register file, it runs on fewer threads per EU, which costs more
+- * than the removed loads save unless there were many of them.
++ * takes payload registers, and loading the ones that are left ahead of their
++ * use (see anv_nir_opt_pointer_block_loads()) keeps them in registers for
++ * longer. When this pushes the shader into a larger register file, it runs
++ * on fewer threads per EU, which costs more than the removed loads save
++ * unless there were many of them.
++ *
++ * So when a shader got a register file that leaves EU threads unused, lower
++ * and compile it again with less of that:
++ *
++ *    - with exactly as much less promotion as it takes to fit the next
++ *      smaller register file, if the promoted ranges are large enough for
++ *      that. The pushed registers come on top of everything else (the
++ *      payload section of the register file cannot be reused for what the
++ *      shader is short of) and the compiler reports the registers it needs
++ *      before the rounding, so one more compile is normally enough.
+  *
+- * So when a shader got a register file that leaves EU threads unused, and
+- * giving up some of the promoted pointer ranges would be enough to fit the
+- * next smaller one, lower and compile it again with just that much less
+- * promotion. The compiler reports the registers the shader needs before the
+- * rounding, so one more compile is normally enough. The cheapest attempt
+- * wins, see anv_shader_attempt_cost().
++ *    - otherwise without moving the loads.
++ *
++ * At most three more compiles are tried, the cheapest attempt wins (see
++ * anv_shader_attempt_cost()).
+  */
+ static bool
+ anv_shader_keep_threads(struct anv_device *device,
+@@ -2609,13 +2655,17 @@ anv_shader_keep_threads(struct anv_device *device,
+    anv_shader_attempt_save(best, shader_data);
+    unsigned best_cost = anv_shader_attempt_cost(shader_data);
+ 
++   uint32_t max_pointer_push_length = UINT32_MAX;
++   bool speculate_pointer_loads =
++      anv_shader_speculate_pointer_loads(device->physical);
++
+    for (unsigned tries = 0; tries < 3; tries++) {
+       const struct genisa_stats *stats = anv_shader_vrt_stats(shader_data);
+       const unsigned pointer_length =
+          anv_shader_pointer_push_length(shader_data);
+ 
+-      /* All the threads already, or nothing to give up. */
+-      if (stats->vrt_threads >= max_threads || pointer_length == 0)
++      /* All the threads already. */
++      if (stats->vrt_threads >= max_threads)
+          break;
+ 
+       /* VRT sizes are multiples of 32 registers up to 192, then 256. */
+@@ -2624,29 +2674,41 @@ anv_shader_keep_threads(struct anv_device *device,
+       if (stats->max_live_registers <= smaller_vrt_size)
+          break;
+ 
+-      /* The pushed registers come on top of everything else (the payload
+-       * section of the register file cannot be used for anything else that
+-       * matters), so this is how much has to go. If that is more than the
+-       * promoted pointers take, they are not what keeps the shader from the
+-       * smaller register file.
+-       */
+       const unsigned over_length =
+          (stats->max_live_registers - smaller_vrt_size) * grf_units;
+-      if (over_length > pointer_length)
++      if (pointer_length > 0 && over_length <= pointer_length) {
++         max_pointer_push_length = pointer_length - over_length;
++      } else if (speculate_pointer_loads) {
++         speculate_pointer_loads = false;
++      } else {
++         /* Nothing left to give up, or not what keeps the shader from the
++          * smaller register file.
++          */
+          break;
++      }
+ 
+       nir_shader *nir = nir_shader_clone(mem_ctx, shader_data->push_retry_nir);
++
++      /* What happened to the first copy between the lowering and the
++       * compile: the interface with the other stages
++       * (anv_shaders_post_lower_gfx()) and the subgroup size
++       * (anv_fixup_subgroup_size()).
++       */
+       nir->info.inputs_read = linked_info->inputs_read;
+       nir->info.outputs_written = linked_info->outputs_written;
+       nir->info.patch_inputs_read = linked_info->patch_inputs_read;
+       nir->info.patch_outputs_written = linked_info->patch_outputs_written;
++      nir->info.min_subgroup_size = linked_info->min_subgroup_size;
++      nir->info.max_subgroup_size = linked_info->max_subgroup_size;
++      nir->info.api_subgroup_size = linked_info->api_subgroup_size;
+ 
+       shader_data->info->nir = nir;
+       shader_data->prog_data = shader_data->push_retry_prog_data;
+       shader_data->bind_map = shader_data->push_retry_bind_map;
+ 
+       anv_shader_lower_push_layout(device, shader_data, nir,
+-                                   pointer_length - over_length);
++                                   max_pointer_push_length,
++                                   speculate_pointer_loads);
+       anv_nir_apply_shader_workarounds(nir);
+ 
+       if (!anv_shader_compile_stage(device, mem_ctx, shader_data,
+@@ -2660,10 +2722,6 @@ anv_shader_keep_threads(struct anv_device *device,
+          anv_shader_attempt_save(best, shader_data);
+          best_cost = cost;
+       }
+-
+-      /* Nothing was given up, another round would not either. */
+-      if (anv_shader_pointer_push_length(shader_data) >= pointer_length)
+-         break;
+    }
+ 
+    anv_shader_attempt_restore(shader_data, best);
+diff --git a/src/intel/vulkan/meson.build b/src/intel/vulkan/meson.build
+index 21725fda1c1..8981c8772b9 100644
+--- a/src/intel/vulkan/meson.build
++++ b/src/intel/vulkan/meson.build
+@@ -224,6 +224,7 @@ libanv_files = files(
+   'anv_nir_lower_ubo_loads.c',
+   'anv_nir_lower_resource_intel.c',
+   'anv_nir_lower_unaligned_dispatch.c',
++  'anv_nir_opt_pointer_block_loads.c',
+   'anv_nir_push_constants_analysis.c',
+   'anv_nir_push_descriptor_analysis.c',
+   'anv_nir_realign_cbv.c',
+-- 
+2.53.0
+

@@ -39,6 +39,23 @@ if active not in drivers:
     sys.exit("lib/active names no driver in lib/")
 if b"xess-xmx: using the Mesa" not in open(os.path.join(libdir, "libvulkan_intel.so"), "rb").read():
     sys.exit("lib/libvulkan_intel.so must be the ICD built from icd/xmx-icd.c")
+# the drivers that go with the layer: lib/mesa-perf-<version>/ (the performance series, patches/mesa-26.3-perf/: Xe3's
+# session default) and lib/mesa-stock-<version>/ (unpatched: Xe2's default, and the way back from the series). The
+# series names its build in driverInfo ("xess-xmx-perf"). An artifact copied into the wrong folder would change what
+# a session runs without a word, so every driver is checked for the mark
+perf = [d for d in drivers if d.startswith("lib/mesa-perf-")]
+if not perf:
+    sys.exit("lib/mesa-perf-<version>/libvulkan_intel.so is needed (CI artifact libvulkan_intel-perf-<version>)")
+for d in drivers:
+    if (b"xess-xmx-perf" in open(os.path.join(root, d), "rb").read()) != (d in perf):
+        sys.exit("%s: %s" % (d, "not a build with patches/mesa-26.3-perf/" if d in perf else
+                             "a build with patches/mesa-26.3-perf/, which belongs in lib/mesa-perf-<version>/"))
+for d in perf:
+    if d.replace("lib/mesa-perf-", "lib/mesa-stock-") not in drivers:
+        sys.exit("%s needs the unpatched driver of the same version next to it (%s)"
+                 % (d, d.replace("lib/mesa-perf-", "lib/mesa-stock-")))
+if active.startswith(("lib/mesa-perf-", "lib/mesa-stock-")):
+    sys.exit("lib/active must name a patched driver (the two others need the layer)")
 # the DLLs in ffxfg/ carry AMD's file names; only this project's own builds (ffxfg/) may be packed, never AMD's files
 for dll, mark in (("ffxfg/amd_fidelityfx_framegeneration_dx12.dll", b"ffx_xefg start"),
                   ("ffxfg/amd_fidelityfx_upscaler_dx12.dll", b"ffx_xess start"), ("ffxfg/dxgi.dll", b"dxgi_xefg.log")):
@@ -71,12 +88,14 @@ files += drivers + ["lib/active"]
 # lib/bundled/: SPIRV-Tools for systems that lack it, with its license (tools/build-deps.sh)
 bundled = ["lib/bundled/" + f for f in ("libSPIRV-Tools.so", "LICENSE.SPIRV-Tools", "SOURCES.txt")]
 files += bundled
-# layer/: VK_LAYER_XESS_xmx for an unpatched ANV (stock mode, xmx-stock.sh). The release is packed in a fresh clone, so
+# layer/: VK_LAYER_XESS_xmx for an ANV without the XMX patches (perf mode, stock mode, xmx-stock.sh). The release is
+# packed in a fresh clone, so
 # libVkLayer_xess_xmx.so is the CI artifact "xmx-layer" (job "layer", layer/build.sh) copied into layer/, for the debug
 # archive (<version>-debug) "xmx-layer-debug" (XMX_LAYER_TOOLS=1, the developer tools built in); the manifest
 # is the repository's layer/VkLayer_xess_xmx.json (library_path ./libVkLayer_xess_xmx.so, next to it). At run time it
 # needs tools/cm-compile.sh and the compiler bundle (igc/), which the package has anyway. BLAKE3 is compiled into it
-# (its licences ship). layer/gpu-ids.txt: the GPUs the layer serves, which install.sh reads for its stock-mode choice
+# (its licences ship). layer/gpu-ids.txt: the GPUs the layer serves, which install.sh reads to choose the session's
+# driver
 layer = ["layer/libVkLayer_xess_xmx.so", "layer/VkLayer_xess_xmx.json", "layer/gpu-ids.txt",
          "layer/third_party/blake3/LICENSE_A2", "layer/third_party/blake3/LICENSE_CC0"]
 so = os.path.join(root, layer[0])
@@ -95,8 +114,10 @@ for dp, dn, fn in os.walk(os.path.join(root, "docs")):   # docs/ and docs/dev/
 # it); the licence and the third-party notice of dxvk-igdext, which igdext64.dll is built from; Mesa's licence
 # statement and the MIT text it names, for the drivers in lib/mesa-*/ (patches/mesa-license/: docs/license.rst and
 # licenses/MIT of the release tarballs, the same in 26.1.2 and 26.3.1)
+# patches/mesa-26.3-perf/README.md: what each patch of the performance series does and the switch that turns it off
+# (docs/drivers.md links to it)
 files += ["layer/README.md", "shim/LICENSE.md", "shim/dxvk-igdext_third-party-programs.md",
-          "patches/mesa-license/license.rst", "patches/mesa-license/licenses/MIT"]
+          "patches/mesa-license/license.rst", "patches/mesa-license/licenses/MIT", "patches/mesa-26.3-perf/README.md"]
 missing = [f for f in files if not os.path.isfile(os.path.join(root, f))]
 if missing:
     sys.exit("missing: " + ", ".join(missing))

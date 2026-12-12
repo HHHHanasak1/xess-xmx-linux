@@ -1,0 +1,440 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Mon, 7 Dec 2026 22:35:59 +0900
+Subject: [PATCH] nir/opt_uub: signed intervals for clamps and sign bits behind
+ INTEL_SHADER_TUNE pack
+
+DXIL code that quantises a float to a signed byte for a packed int8 dot
+product converts saturate(x) * 255 to an integer i, subtracts 128, clamps the
+result to [-128, 127] with imax and imin, and then rebuilds the byte from the
+sign bit and the low seven bits (ushr 31, ishl 7, iand 127, ior). The unsigned
+upper bound of i is known (255), but the pass gave up on anything that can be
+negative, so all of it survived: ten instructions per byte.
+
+Track a signed interval for the forms such clamps are made of (constants,
+iadd/imin/imax with a constant, and values whose unsigned bound fits the
+positive half of the type) and use it in three places:
+
+ - imin/imax with a constant that the interval of the other operand already
+   satisfies is that operand, or the constant when the interval lies on the
+   other side.
+ - ior(ishl(ushr(x, bits - 1), N - 1), iand(x, 2^(N-1) - 1)) with x in
+   [-2^(N-1), 2^(N-1) - 1] is iand(x, 2^N - 1): bits N - 1 and up of such an
+   x all equal its sign bit. It is x itself when x >= 0.
+ - iand(iadd(x, #c), 2^N - 1) and extract_u8/u16(iadd(x, #c), 0) with
+   uub(x) <= 2^N - 1 and c equal to 2^(N-1) modulo 2^N is ixor(x, 2^(N-1)):
+   adding the top bit of an N-bit field modulo 2^N flips it.
+
+The byte becomes ixor(i, 0x80), four instructions with the conversion.
+extract_u8/u16(x, 0) is also dropped when uub(x) already fits.
+
+Patch 2 of the fg-shaders series. There the rules were on by default and
+INTEL_SHADER_TUNE=<hash|all>:nopack turned them off; here they are
+nir_opt_uub_options::signed_range, off by default, which brw sets for
+shaders with INTEL_SHADER_TUNE=<hash|all>:pack. nopack is still accepted and
+wins over pack. Everything the patch added is behind the option, the
+extract_u8/u16 rule included (the original left its first half on with
+nopack), so that the pass is the one of unpatched Mesa without it.
+---
+ src/compiler/nir/nir.h           |   4 +
+ src/compiler/nir/nir_opt_uub.c   | 261 ++++++++++++++++++++++++++++++-
+ src/intel/compiler/brw/brw_nir.c |   3 +
+ src/intel/dev/intel_debug.c      |   2 +
+ src/intel/dev/intel_debug.h      |   7 +-
+ 5 files changed, 275 insertions(+), 2 deletions(-)
+
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+index ce7baf4700a..4e6a84efc2e 100644
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -7302,9 +7302,13 @@ typedef struct {
+     * ior_to_iadd: ior(a, #c) -> iadd(a, #c) when every set bit of c is a
+     * known zero bit of a and all users are additions or constant left
+     * shifts (index math).
++    *
++    * signed_range: the rules that reason about signed intervals (clamps that
++    * follow a bias, sign recombination, extract_u8/u16 of a small value).
+     */
+    bool shr_add_const;
+    bool ior_to_iadd;
++   bool signed_range;
+ } nir_opt_uub_options;
+ 
+ bool nir_opt_uub(nir_shader *shader, const nir_opt_uub_options *options);
+diff --git a/src/compiler/nir/nir_opt_uub.c b/src/compiler/nir/nir_opt_uub.c
+index 43b869af80b..4feba7294df 100644
+--- a/src/compiler/nir/nir_opt_uub.c
++++ b/src/compiler/nir/nir_opt_uub.c
+@@ -122,6 +122,114 @@ only_used_by_iand_const(nir_def *def, unsigned depth)
+    return true;
+ }
+ 
++/* A signed interval [lo, hi] that contains s, for the forms integer clamps are
++ * made of: constants, iadd/imin/imax with a constant operand, and anything
++ * whose unsigned upper bound fits the positive half of the type.
++ *
++ * Only with nir_opt_uub_options::signed_range; every rule that uses the
++ * interval is off without it.
++ */
++static bool
++signed_range(opt_uub_state *state, nir_scalar s, unsigned depth,
++             int64_t *lo, int64_t *hi)
++{
++   const unsigned bit_size = s.def->bit_size;
++   if (bit_size > 32 || !state->options->signed_range)
++      return false;
++
++   const int64_t int_min = u_intN_min(bit_size);
++   const int64_t int_max = u_intN_max(bit_size);
++
++   if (nir_scalar_is_const(s)) {
++      *lo = *hi = nir_scalar_as_int(s);
++      return true;
++   }
++
++   if (depth < 4 && nir_scalar_is_alu(s)) {
++      const nir_op op = nir_scalar_alu_op(s);
++
++      if (op == nir_op_iadd || op == nir_op_imin || op == nir_op_imax) {
++         nir_scalar a = nir_scalar_chase_alu_src(s, 0);
++         nir_scalar c = nir_scalar_chase_alu_src(s, 1);
++
++         if (nir_scalar_is_const(a)) {
++            nir_scalar tmp = a;
++            a = c;
++            c = tmp;
++         }
++
++         if (nir_scalar_is_const(c)) {
++            const int64_t k = nir_scalar_as_int(c);
++            int64_t a_lo = int_min, a_hi = int_max;
++            const bool known = signed_range(state, a, depth + 1, &a_lo, &a_hi);
++
++            if (op == nir_op_imax) {
++               *lo = MAX2(a_lo, k);
++               *hi = MAX2(a_hi, k);
++               return true;
++            } else if (op == nir_op_imin) {
++               *lo = MIN2(a_lo, k);
++               *hi = MIN2(a_hi, k);
++               return true;
++            } else if (known && a_lo + k >= int_min && a_hi + k <= int_max) {
++               /* No value of the interval wraps. */
++               *lo = a_lo + k;
++               *hi = a_hi + k;
++               return true;
++            }
++         }
++      }
++   }
++
++   const uint32_t bound = uub(state, s);
++   if (bound <= (uint32_t)int_max) {
++      *lo = 0;
++      *hi = bound;
++      return true;
++   }
++
++   return false;
++}
++
++/* iand(iadd(x, #c), mask) where mask is the N low bits, uub(x) <= mask and
++ * c is 2^(N-1) modulo 2^N: adding the top bit of an N-bit field modulo 2^N
++ * flips that bit, so the result is ixor(x, 2^(N-1)).
++ */
++static bool
++get_top_bit_flip_src(opt_uub_state *state, nir_scalar src, uint64_t mask,
++                     nir_scalar *x)
++{
++   if (!state->options->signed_range)
++      return false;
++
++   if (mask == 0 || (mask & (mask + 1)) != 0)
++      return false;
++
++   if (!nir_scalar_is_alu(src) || nir_scalar_alu_op(src) != nir_op_iadd)
++      return false;
++
++   const uint64_t top_bit = (mask + 1) >> 1;
++
++   for (unsigned i = 0; i < 2; i++) {
++      nir_scalar c = nir_scalar_chase_alu_src(src, i);
++      nir_scalar other = nir_scalar_chase_alu_src(src, !i);
++
++      if (!nir_scalar_is_const(c) || nir_scalar_is_const(other))
++         continue;
++
++      if ((nir_scalar_as_uint(c) & mask) != top_bit)
++         continue;
++
++      if (uub(state, other) > mask)
++         continue;
++
++      *x = other;
++      return true;
++   }
++
++   return false;
++}
++
+ /* iand(src, mask): if mask is constant with N least significant bits set and
+  * uub(src) < 2^N, the iand does nothing and can be removed.
+  *
+@@ -141,11 +249,20 @@ opt_uub_iand(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
+ 
+    unsigned first_0 = ffsll(~nir_scalar_as_uint(mask));
+    uint32_t low_mask = (1ull << (first_0 - 1)) - 1;
++   nir_scalar flip_src;
+ 
+    if (low_mask != 0 && uub(state, src) <= low_mask) {
+       b->cursor = nir_after_def(src.def);
+       nir_def_replace(&alu->def, nir_mov_scalar(b, src));
+       return true;
++   } else if (get_top_bit_flip_src(state, src, nir_scalar_as_uint(mask),
++                                   &flip_src)) {
++      b->cursor = nir_before_instr(&alu->instr);
++      nir_def *x = nir_mov_scalar(b, flip_src);
++      nir_def *top_bit = nir_imm_intN_t(b, (nir_scalar_as_uint(mask) + 1) >> 1,
++                                        x->bit_size);
++      nir_def_replace(&alu->def, nir_ixor(b, x, top_bit));
++      return true;
+    } else if (get_disjoint_add_src(state, &src, nir_scalar_as_uint(mask))) {
+       nir_src_rewrite(&alu->src[!const_src_idx].src, src.def);
+       alu->src[!const_src_idx].swizzle[0] = src.comp;
+@@ -179,6 +296,126 @@ opt_uub_iand(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
+    return false;
+ }
+ 
++/* extract_u8/u16(src, 0) is iand(src, 0xff/0xffff): remove it when
++ * uub(src) fits, or turn extract(iadd(x, #c), 0) into ixor (see
++ * get_top_bit_flip_src). Unpatched Mesa has no rule for these opcodes, so
++ * both parts are behind nir_opt_uub_options::signed_range.
++ */
++static bool
++opt_uub_extract(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
++{
++   assert(alu->op == nir_op_extract_u8 || alu->op == nir_op_extract_u16);
++
++   if (!state->options->signed_range)
++      return false;
++
++   nir_scalar srcs[2];
++   get_srcs(alu, srcs);
++
++   if (!nir_scalar_is_const(srcs[1]) || nir_scalar_as_uint(srcs[1]) != 0)
++      return false;
++
++   const uint64_t mask = alu->op == nir_op_extract_u8 ? 0xff : 0xffff;
++   nir_scalar flip_src;
++
++   if (uub(state, srcs[0]) <= mask) {
++      b->cursor = nir_after_def(srcs[0].def);
++      nir_def_replace(&alu->def, nir_mov_scalar(b, srcs[0]));
++      return true;
++   } else if (get_top_bit_flip_src(state, srcs[0], mask, &flip_src)) {
++      b->cursor = nir_before_instr(&alu->instr);
++      nir_def *x = nir_mov_scalar(b, flip_src);
++      nir_def *top_bit = nir_imm_intN_t(b, (mask + 1) >> 1, x->bit_size);
++      nir_def_replace(&alu->def, nir_ixor(b, x, top_bit));
++      return true;
++   }
++
++   return false;
++}
++
++/* ior(ishl(ushr(x, bit_size - 1), N - 1), iand(x, 2^(N-1) - 1)) rebuilds an
++ * N-bit two's complement value from the sign bit and the low N - 1 bits. When
++ * x is known to lie in [-2^(N-1), 2^(N-1) - 1] its bits N - 1 and up all
++ * equal the sign bit, so this is iand(x, 2^N - 1), or x itself when x >= 0.
++ */
++static bool
++opt_uub_ior(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
++{
++   assert(alu->op == nir_op_ior);
++
++   if (!state->options->signed_range)
++      return false;
++
++   const unsigned bit_size = alu->def.bit_size;
++   nir_scalar srcs[2];
++   get_srcs(alu, srcs);
++
++   for (unsigned i = 0; i < 2; i++) {
++      nir_scalar sign_part = srcs[i];
++      nir_scalar low_part = srcs[!i];
++
++      if (!nir_scalar_is_alu(sign_part) ||
++          nir_scalar_alu_op(sign_part) != nir_op_ishl ||
++          !nir_scalar_is_alu(low_part) ||
++          nir_scalar_alu_op(low_part) != nir_op_iand)
++         continue;
++
++      nir_scalar sign = nir_scalar_chase_alu_src(sign_part, 0);
++      nir_scalar shl_amount = nir_scalar_chase_alu_src(sign_part, 1);
++
++      if (!nir_scalar_is_const(shl_amount) ||
++          !nir_scalar_is_alu(sign) ||
++          nir_scalar_alu_op(sign) != nir_op_ushr)
++         continue;
++
++      nir_scalar x = nir_scalar_chase_alu_src(sign, 0);
++      nir_scalar shr_amount = nir_scalar_chase_alu_src(sign, 1);
++
++      if (!nir_scalar_is_const(shr_amount) ||
++          (nir_scalar_as_uint(shr_amount) & (bit_size - 1)) != bit_size - 1)
++         continue;
++
++      /* Width of the rebuilt field, sign bit included. */
++      const unsigned n = (nir_scalar_as_uint(shl_amount) & (bit_size - 1)) + 1;
++      if (n < 2 || n >= bit_size)
++         continue;
++
++      nir_scalar and_srcs[2] = {
++         nir_scalar_chase_alu_src(low_part, 0),
++         nir_scalar_chase_alu_src(low_part, 1),
++      };
++      const unsigned mask_idx = nir_scalar_is_const(and_srcs[0]) ? 0 : 1;
++
++      if (!nir_scalar_is_const(and_srcs[mask_idx]) ||
++          nir_scalar_as_uint(and_srcs[mask_idx]) != BITFIELD64_MASK(n - 1) ||
++          !nir_scalar_equal(and_srcs[!mask_idx], x))
++         continue;
++
++      int64_t lo, hi;
++      if (!signed_range(state, x, 0, &lo, &hi) ||
++          lo < -(INT64_C(1) << (n - 1)) || hi > (INT64_C(1) << (n - 1)) - 1)
++         continue;
++
++      b->cursor = nir_before_instr(&alu->instr);
++      nir_def *val;
++      nir_scalar flip_src;
++
++      if (lo >= 0) {
++         val = nir_mov_scalar(b, x);
++      } else if (get_top_bit_flip_src(state, x, BITFIELD64_MASK(n), &flip_src)) {
++         val = nir_ixor(b, nir_mov_scalar(b, flip_src),
++                        nir_imm_intN_t(b, INT64_C(1) << (n - 1), bit_size));
++      } else {
++         val = nir_iand_imm(b, nir_mov_scalar(b, x), BITFIELD64_MASK(n));
++      }
++
++      nir_def_replace(&alu->def, val);
++      return true;
++   }
++
++   return false;
++}
++
+ static nir_op
+ invert_cmp(nir_op op)
+ {
+@@ -274,6 +511,24 @@ opt_uub_minmax(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
+    nir_op op = alu->op;
+ 
+    if (op == nir_op_imin || op == nir_op_imax) {
++      /* A clamp that the signed interval of src already satisfies, e.g.
++       * imax(iadd(x, #-128), #-128) with uub(x) = 255.
++       */
++      int64_t lo, hi;
++      if (signed_range(state, src, 0, &lo, &hi)) {
++         const int64_t k = nir_scalar_as_int(const_src);
++         const bool is_max = op == nir_op_imax;
++         const bool keeps_src = is_max ? lo >= k : hi <= k;
++         const bool keeps_const = is_max ? hi <= k : lo >= k;
++
++         if (keeps_src || keeps_const) {
++            b->cursor = nir_after_instr(&alu->instr);
++            nir_def_replace(&alu->def,
++                            nir_mov_scalar(b, keeps_src ? src : const_src));
++            return true;
++         }
++      }
++
+       /* If src could be negative, there's nothing we can prove. */
+       if (util_sign_extend(src_uub, src.def->bit_size) < 0)
+          return false;
+@@ -758,11 +1013,15 @@ opt_uub(nir_builder *b, nir_alu_instr *alu, void *data)
+       FALLTHROUGH;
+    case nir_op_ior:
+       if (alu->op == nir_op_ior && alu->def.bit_size <= 32 &&
+-          opt_uub_ior_to_iadd(b, alu, state))
++          (opt_uub_ior(b, alu, state) ||
++           opt_uub_ior_to_iadd(b, alu, state)))
+          return true;
+       FALLTHROUGH;
+    case nir_op_ixor:
+       return alu->def.bit_size == 64 && opt_uub_alu_u2u64_recursive(b, alu, state);
++   case nir_op_extract_u8:
++   case nir_op_extract_u16:
++      return alu->def.bit_size <= 32 && opt_uub_extract(b, alu, state);
+    case nir_op_ult:
+    case nir_op_uge:
+    case nir_op_ilt:
+diff --git a/src/intel/compiler/brw/brw_nir.c b/src/intel/compiler/brw/brw_nir.c
+index 8c3edc0cec8..f29f85f9aef 100644
+--- a/src/intel/compiler/brw/brw_nir.c
++++ b/src/intel/compiler/brw/brw_nir.c
+@@ -2297,12 +2297,15 @@ brw_nir_optimize(brw_pass_tracker *pt, bool run_code_motion)
+ 
+    /* The rules of nir_opt_uub that INTEL_SHADER_TUNE turns on for this
+     * shader. None without an entry: that is the pass of unpatched Mesa.
++    * nopack wins over pack.
+     */
+    const uint32_t tune = brw_nir_tune_flags(nir);
+ 
+    OPT(nir_opt_uub, &(nir_opt_uub_options){
+       .shr_add_const = (tune & INTEL_SHADER_TUNE_SHRADD) != 0,
+       .ior_to_iadd = (tune & INTEL_SHADER_TUNE_ORADD) != 0,
++      .signed_range = (tune & INTEL_SHADER_TUNE_PACK) != 0 &&
++                      (tune & INTEL_SHADER_TUNE_NO_PACK) == 0,
+    });
+    OPT(nir_opt_fp_math_ctrl);
+ 
+diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
+index 92f5084184f..a8c7347f00f 100644
+--- a/src/intel/dev/intel_debug.c
++++ b/src/intel/dev/intel_debug.c
+@@ -263,6 +263,8 @@ parse_shader_tune(const char *str)
+             t.flags |= INTEL_SHADER_TUNE_VRT_ALWAYS;
+          } else if (strcmp(tok, "vrtnogeom") == 0) {
+             t.flags |= INTEL_SHADER_TUNE_VRT_NOGEOM;
++         } else if (strcmp(tok, "pack") == 0) {
++            t.flags |= INTEL_SHADER_TUNE_PACK;
+          } else {
+             ok = false;
+          }
+diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
+index 510dff1bf9d..fb76dc14062 100644
+--- a/src/intel/dev/intel_debug.h
++++ b/src/intel/dev/intel_debug.h
+@@ -163,7 +163,8 @@ extern uint64_t intel_threads_per_eu_srchash;
+  *    grf=N        VRT register file size (32, 64, 96, 128, 160, 192, 256)
+  *    threads=T    the same, given as threads per EU (4..10)
+  *    hoist        run brw_nir_opt_hoist_consumers on this shader
+- *    nopack       keep the int8 quantise/pack sequences as they are
++ *    nopack       keep the int8 quantise/pack sequences as they are (the
++ *                 default here; it wins over pack in the same entry)
+  *    verbose      report on stderr what the passes above did
+  *
+  * Switches of the test driver, all off unless named (the code is the one of
+@@ -177,6 +178,9 @@ extern uint64_t intel_threads_per_eu_srchash;
+  *                 keep it if threads / cycles is better
+  *    vrtalways    vrtretry, keeping the smallest size that fits
+  *    vrtnogeom    vrtretry, fragment and compute shaders only
++ *    pack         nir_opt_uub: signed interval rules (clamps that follow a
++ *                 bias, sign recombination: the int8 quantise/pack sequences
++ *                 become an xor)
+  */
+ #define INTEL_SHADER_TUNE_HOIST      (1u << 0)
+ #define INTEL_SHADER_TUNE_NO_PACK    (1u << 1)
+@@ -187,6 +191,7 @@ extern uint64_t intel_threads_per_eu_srchash;
+ #define INTEL_SHADER_TUNE_VRT_RETRY  (1u << 6)
+ #define INTEL_SHADER_TUNE_VRT_ALWAYS (1u << 7)
+ #define INTEL_SHADER_TUNE_VRT_NOGEOM (1u << 8)
++#define INTEL_SHADER_TUNE_PACK       (1u << 9)
+ 
+ struct intel_shader_tune {
+    uint64_t source_hash;
+-- 
+2.53.0
+

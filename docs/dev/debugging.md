@@ -169,7 +169,7 @@ Written by `./install.sh` to `~/.config/environment.d/50-xess-xmx.conf` or by `.
 | `ANV_CM_KERNEL_DIR`, `ANV_CM_HELPER` | The patched driver's kernel folder (`<package>/kernels`) and compiler helper (`<package>/tools/cm-compile.sh`). |
 | `INTC_ALT_DRIVER_EXTENSIONS_PATH` | Points XeSS at the prefix folder containing the shim (`C:\windows\system32\driverstore\filerepository\igd_faux.inf_1`). Proton Experimental exposes a driver store in the registry and needs no help; Proton 11.0 has none, and without this variable XeSS never loads the shim there (no XMX, frame generation capped at 2x). GE-Proton sets its own value (`C:\Windows\System32`) for every game. |
 
-*(On the Xe3 and Xe2 GPUs of `layer/gpu-ids.txt`, where `./install.sh` defaults to `stock` mode, `50-xess-xmx.conf` also sets `MESA=stock-26.3.1`, `VK_ADD_LAYER_PATH=<package>/layer`, `VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx`, `XMX_LAYER_HELPER=<package>/tools/cm-compile.sh`, and `XMX_IGC_DIR=<package>/igc`.)*
+*(On the Xe3 and Xe2 GPUs of `layer/gpu-ids.txt`, where `./install.sh` defaults to `perf` mode (Xe3) or `stock` mode (Xe2), `50-xess-xmx.conf` also sets `MESA=perf-26.3.1` or `MESA=stock-26.3.1`, `VK_ADD_LAYER_PATH=<package>/layer`, `VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx`, `XMX_LAYER_HELPER=<package>/tools/cm-compile.sh`, and `XMX_IGC_DIR=<package>/igc`.)*
 
 ### Launch-Option Shorthands (`tools/proton-hook.py`)
 
@@ -198,8 +198,10 @@ Run by Proton through the `user_settings.py` that `./install.sh` places into eve
 
 | Variable | Effect |
 |---|---|
-| `MESA=<version>` | Makes `lib/libvulkan_intel.so` (`icd/xmx-icd.c`) load that driver from `lib/mesa-<version>/` instead of the default in `lib/active` (`26.1`, `26.3`, `stock-26.3`; a prefix is enough). Prints `xess-xmx: using the Mesa ... driver` to `stderr`, or `no such driver` and loads the default. Caveat: setting `MESA=stock-26.3` in a patched session loads the unpatched driver without enabling `VK_LAYER_XESS_xmx`, so that game runs without XMX (on DP4a). |
+| `MESA=<version>` | Makes `lib/libvulkan_intel.so` (`icd/xmx-icd.c`) load that driver from `lib/mesa-<version>/` instead of the default in `lib/active` (`26.1`, `26.3`, `stock-26.3`, `perf-26.3`; a prefix is enough). Prints `xess-xmx: using the Mesa ... driver` to `stderr`, or `no such driver` and loads the default. Caveat: setting `MESA=stock-26.3` or `MESA=perf-26.3` in a patched session loads a driver without the XMX patches without enabling `VK_LAYER_XESS_xmx`, so that game runs without XMX (on DP4a). |
 | `INTEL_DEBUG=no-jay` | On Mesa 26.3: compiles the game's own shaders with the old `brw` compiler instead of Jay. |
+| `ANV_PERF_LOG=1` | On the driver with the performance series (`lib/mesa-perf-26.3.1/`): one line on `stderr` for each Vulkan instance that finds the GPU, which says what the driver compiles with, defaults included, e.g. `anv perf: engine vkd3d: INTEL_SHADER_TUNE=all:idx:vrtretry:pack (default) INTEL_JAY_NO_SIMD32_MRT=1 (default) anv_promote_cbv_to_push_buffers=true anv_push_pointer_keep_threads=true anv_push_pointer_optimal_ranges=true anv_push_pointer_block_loads=true anv_push_pointer_hoist_loads=true scratch_page=true jay=true`. The line also comes whenever one of the series' variables is set. Other drivers ignore it. |
+| `INTEL_SHADER_TUNE`, `INTEL_JAY_NO_SIMD32_MRT`, `anv_shader_tune_defaults`, `anv_push_pointer_*` | The switches of the performance series, on that driver only ([its README](../../patches/mesa-26.3-perf/README.md#switches)); with `anv_promote_cbv_to_push_buffers=false` the driver compiles the constants as Mesa 26.3.1 does. `anv_promote_cbv_to_push_buffers` itself is Mesa's own option, which every 26.3 driver reads |
 
 ### Shim (`igdext64.dll`) and `ControlLib.dll` (Game Environment)
 
@@ -351,7 +353,7 @@ Available only when `ffxfg/` is compiled with `/DFFXFG_DEBUG` ([building.md](bui
 
 | Script | Arguments / Variables |
 |---|---|
-| `install.sh`, `uninstall.sh` | `STEAM_DIR` (default: the first of `~/.local/share/Steam`, `~/.steam/steam`, `~/.steam/root`, `~/.steam/debian-installation` that holds a Steam install); `install.sh` only: `XMX_DRIVER=auto\|patched\|stock` (session driver mode, saved in `run/driver-mode`; `stock` is accepted on any GPU if `lib/mesa-stock-*` and `layer/libVkLayer_xess_xmx.so` exist, though on a GPU the layer does not serve, Xe-HPG or an ID outside `layer/gpu-ids.txt`, it declines its self-test and XeSS runs on DP4a), `XMX_NO_ENV=1` (no session environment and no session check; the shim, hook, and watcher stay), `XMX_WAIT_PREFIX=<s>` (used by `xess-xmx-shim.service`). |
+| `install.sh`, `uninstall.sh` | `STEAM_DIR` (default: the first of `~/.local/share/Steam`, `~/.steam/steam`, `~/.steam/root`, `~/.steam/debian-installation` that holds a Steam install); `install.sh` only: `XMX_DRIVER=auto\|perf\|stock\|patched` (session driver mode, saved in `run/driver-mode`; `perf` and `stock` are accepted on any GPU if `lib/mesa-perf-*` or `lib/mesa-stock-*` and `layer/libVkLayer_xess_xmx.so` exist, though on a GPU the layer does not serve, Xe-HPG or an ID outside `layer/gpu-ids.txt`, it declines its self-test and XeSS runs on DP4a), `XMX_NO_ENV=1` (no session environment and no session check; the shim, hook, and watcher stay), `XMX_WAIT_PREFIX=<s>` (used by `xess-xmx-shim.service`). |
 | `enable.sh`, `disable.sh` | `XMX_APPID` or `XMX_PREFIX` (one is required), `XMX_CONF` (default `~/.config/xess-xmx.conf`, read by `xmx-launch.sh`), `XMX_GAME` (refuse to run while that process runs), `STEAM_DIR`. |
 | `xmx-stock.sh` | `XMX_STOCK_ICD=<json>[:<json>]` (custom Intel ICD(s) to use instead of the system's), `XMX_ICD_DIRS` (colon-separated ICD search directories, for tests). |
 | `tools/switch-driver.sh [version]` | No argument: lists the package's drivers (`*` = default in `lib/active`); with a version or prefix: tests it and makes it the default. |

@@ -347,7 +347,15 @@ main(int argc, char **argv)
    uint8_t *td = so_export(VK_SHADER_CODE_TYPE_SPIRV_EXT, spv, sn, &tn, &r);
    CHECK_VK(r);
    struct anvbin t;
-   if (!LT || !anvbin_parse(LT, td, tn, 80, 0, 0, &t, err, sizeof(err))) { printf("FAIL template parse: %s\n", err); return 1; }
+   static struct anv_layout LB;   /* the layout of this driver's build, when it is not Mesa as released */
+   const enum anvbin_build build = LT ? anvbin_detect(LT, td, tn, 80, &LB, &t, err, sizeof(err)) : ANVBIN_BUILD_NONE;
+   if (build == ANVBIN_BUILD_NONE) { printf("FAIL template parse: %s\n", LT ? err : "no layout table"); return 1; }
+   if (build != ANVBIN_BUILD_MESA) {
+      LT = &LB;
+      t.L = LT;
+   }
+   printf("driver build: %s (prog_data %u bytes, push ranges %u bytes)\n", anvbin_build_name(build), LT->pd_size,
+          LT->push_ranges_size);
    size_t wn;
    uint8_t *w = anvbin_write(&t, &wn);
    const bool rt = w && wn == tn && !memcmp(w, td, tn);

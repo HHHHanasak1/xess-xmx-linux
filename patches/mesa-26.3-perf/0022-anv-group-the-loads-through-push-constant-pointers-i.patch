@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Tue, 8 Dec 2026 14:50:09 +0900
+Subject: [PATCH] anv: group the loads through push constant pointers in
+ compute only, beside the stages that promote
+
+anv_push_pointer_block_loads and anv_push_pointer_hoist_loads acted in
+every stage but the ray tracing ones. The shaders they were compiled and
+run with are vertex, tessellation, geometry, fragment and compute shaders
+(the 1888 pipelines of the offline suite, and the game they come from). No
+task or mesh shader was among them, so nothing is known about the passes,
+or about the retry of anv_push_pointer_keep_threads, in those two stages.
+
+Name the stages (anv_nir_stage_has_pointer_block_loads()) and use that in
+the three places that asked for "not a ray tracing stage": the realignment
+of the pointers, the pass, and the stages keep_threads may compile again
+for hoisted loads. Task and mesh shaders now load as unpatched Mesa makes
+them, with every option. Nothing changes for the other stages.
+
+Downstream only (xess-xmx performance series), not for upstream.
+---
+ src/intel/vulkan/anv_nir.h                     | 13 +++++++++++++
+ src/intel/vulkan/anv_nir_compute_push_layout.c |  2 +-
+ src/intel/vulkan/anv_shader_compile.c          |  4 ++--
+ 3 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/src/intel/vulkan/anv_nir.h b/src/intel/vulkan/anv_nir.h
+index 14c488eaae7..3f922af36b5 100644
+--- a/src/intel/vulkan/anv_nir.h
++++ b/src/intel/vulkan/anv_nir.h
+@@ -168,6 +168,19 @@ bool anv_nir_realign_cbv(nir_shader *shader, bool exact_alignment);
+ bool anv_nir_opt_pointer_block_loads(nir_shader *shader, bool speculate,
+                                      struct anv_pointer_block_loads_info *info);
+ 
++/* The stages in which the loads through push constant pointers that are not
++ * promoted to push buffers are grouped by blocks: the ones in which a pointer
++ * can be promoted, and compute. The pass itself does not care about the
++ * stage, but no task or mesh shader has been compiled or run with it, and
++ * ray tracing shaders never were in its scope: those stages load as
++ * unpatched Mesa makes them.
++ */
++static inline bool
++anv_nir_stage_has_pointer_block_loads(mesa_shader_stage stage)
++{
++   return stage <= MESA_SHADER_FRAGMENT || stage == MESA_SHADER_COMPUTE;
++}
++
+ bool anv_nir_compute_push_layout(nir_shader *nir,
+                                  const struct anv_physical_device *pdevice,
+                                  enum brw_robustness_flags robust_flags,
+diff --git a/src/intel/vulkan/anv_nir_compute_push_layout.c b/src/intel/vulkan/anv_nir_compute_push_layout.c
+index 2c0485cc66e..1a9addbdc03 100644
+--- a/src/intel/vulkan/anv_nir_compute_push_layout.c
++++ b/src/intel/vulkan/anv_nir_compute_push_layout.c
+@@ -818,7 +818,7 @@ anv_nir_compute_push_layout(nir_shader *nir,
+     * computed above still covers them.
+     */
+    if (push_info->pointer_block_loads &&
+-       !brw_shader_stage_is_bindless(nir->info.stage) &&
++       anv_nir_stage_has_pointer_block_loads(nir->info.stage) &&
+        anv_nir_opt_pointer_block_loads(nir,
+                                        push_info->speculate_pointer_loads,
+                                        push_info->pointer_block_loads_info)) {
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index c1535635302..f159acfa9fe 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -1556,7 +1556,7 @@ anv_shader_can_limit_push(const struct anv_physical_device *pdevice,
+           pdevice->info.ver >= 30 &&
+           (nir->info.stage <= MESA_SHADER_FRAGMENT ||
+            (anv_shader_speculate_pointer_loads(pdevice) &&
+-            !brw_shader_stage_is_bindless(nir->info.stage))) &&
++            anv_nir_stage_has_pointer_block_loads(nir->info.stage))) &&
+           intel_use_jay(&pdevice->info, nir);
+ }
+ 
+@@ -1728,7 +1728,7 @@ anv_shader_lower_nir(struct anv_device *device,
+    if (pdevice->drirc.perf.promote_cbv_push_buffer &&
+        (nir->info.stage <= MESA_SHADER_FRAGMENT ||
+         (pdevice->drirc.perf.push_pointer_block_loads &&
+-         !brw_shader_stage_is_bindless(nir->info.stage)))) {
++         anv_nir_stage_has_pointer_block_loads(nir->info.stage)))) {
+       /* Cleanup for the analysis, we don't want any ALU */
+       cleanup_nir(nir);
+       NIR_PASS(_, nir, anv_nir_realign_cbv,
+-- 
+2.53.0
+

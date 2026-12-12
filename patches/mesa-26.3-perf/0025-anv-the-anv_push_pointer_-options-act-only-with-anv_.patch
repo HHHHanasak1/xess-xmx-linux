@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Tue, 8 Dec 2026 15:42:10 +0900
+Subject: [PATCH] anv: the anv_push_pointer_* options act only with
+ anv_promote_cbv_to_push_buffers
+
+With anv_promote_cbv_to_push_buffers=false and the other options of the
+series at the default this build gives them for vkd3d-proton, 11 of the
+3741 executables of the offline suite (1888 pipelines of one game, engine
+vkd3d, Xe3) still differed from a compile with all five options off:
+anv_push_pointer_optimal_ranges also chooses the pushed ranges of ordinary
+uniform buffers, and it does so without the promotion. One option on at a
+time with the promotion off: keep_threads, block_loads and hoist_loads
+change nothing, optimal_ranges changes those 11.
+
+That state was never run on a device: the options were measured together
+with the promotion, or all off. Turn the five anv_push_pointer_* booleans
+off where the promotion is off, when the options of a device are read.
+anv_promote_cbv_to_push_buffers=false alone is then the constants handling
+of unpatched Mesa, and the two switches
+anv_shader_tune_defaults=false anv_promote_cbv_to_push_buffers=false
+give the code of a build without the series. Nothing changes while the
+promotion is on.
+
+Downstream only (xess-xmx performance series), not for upstream.
+---
+ src/intel/vulkan/anv_physical_device.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+index e469fb5039d..3d262b3bf3d 100644
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -203,6 +203,23 @@ anv_physical_device_init_drirc(struct anv_physical_device *device)
+       return device->drirc_status;
+    }
+ 
++   /* The anv_push_pointer_* options change what is done with the constants
++    * that anv_promote_cbv_to_push_buffers promotes, and they were only ever
++    * run together with it. One of them acts without it all the same:
++    * anv_push_pointer_optimal_ranges also chooses the pushed ranges of
++    * ordinary uniform buffers. Without the promotion they are all off, so
++    * that anv_promote_cbv_to_push_buffers=false alone gives the constants
++    * handling of unpatched Mesa. The cache key and the report of
++    * anv_report_perf_switches() take the values from here.
++    */
++   if (!device->drirc.perf.promote_cbv_push_buffer) {
++      device->drirc.perf.push_pointer_exact_alignment = false;
++      device->drirc.perf.push_pointer_keep_threads = false;
++      device->drirc.perf.push_pointer_optimal_ranges = false;
++      device->drirc.perf.push_pointer_block_loads = false;
++      device->drirc.perf.push_pointer_hoist_loads = false;
++   }
++
+    if (instance->vk.app_info.engine_name &&
+        !strcmp(instance->vk.app_info.engine_name, "DXVK")) {
+       /* Since 2.3.1+, DXVK uses the application version to signal D3D9. */
+-- 
+2.53.0
+

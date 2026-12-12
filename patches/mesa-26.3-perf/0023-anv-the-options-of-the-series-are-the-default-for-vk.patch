@@ -1,0 +1,579 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Tue, 8 Dec 2026 14:55:58 +0900
+Subject: [PATCH] anv: the options of the series are the default for
+ vkd3d-proton
+
+What was measured in a game is this set, given in the game's environment:
+
+  anv_promote_cbv_to_push_buffers=true
+  anv_push_pointer_keep_threads=true anv_push_pointer_optimal_ranges=true
+  anv_push_pointer_block_loads=true anv_push_pointer_hoist_loads=true
+  INTEL_SHADER_TUNE=all:idx:vrtretry:pack
+  INTEL_JAY_NO_SIMD32_MRT=1
+
+Make it what the driver does for an application whose engine is vkd3d
+(vkd3d-proton), with nothing in the environment and whatever driconf files
+the system has. For any other application the driver still compiles what
+unpatched Mesa compiles.
+
+The driconf options: a built-in configuration
+(driConfigFileParseParams::builtinConfig) sets the five for the engine,
+so they are defaults in driconf's own sense: a configuration file
+overrides them, and so does the environment variable of an option
+(anv_promote_cbv_to_push_buffers=false turns the constants handling off as
+a whole). The driver cannot rely on 00-anv-defaults.conf for this: it reads
+the files of the system's Mesa, and SteamOS 3.11 has those of 26.1.2. The
+file gets the same entries for a build without xmlconfig.
+
+The two environment variables are per process, an engine is per instance,
+and one process can hold a DXVK and a vkd3d-proton instance (DXVK's DXGI
+makes one before the D3D12 device exists). So their defaults go where
+Mesa's own per-application compiler choice goes (devinfo->no_jay): the new
+driconf option anv_shader_tune_defaults, set by the same built-in
+configuration, becomes intel_device_info::shader_tune_default and
+::jay_no_simd32_mrt_default, and brw_nir, jay and the shader cache key ask
+intel_shader_tune_flags_for() / intel_jay_no_simd32_mrt_for(), which give
+the variable when it is set and the default of the device when not. Set,
+INTEL_SHADER_TUNE is all there is, as before: an entry list replaces the
+default, "off" (or "none") is a list with no entry.
+INTEL_JAY_NO_SIMD32_MRT=0 turns that rule off.
+
+Limits of the defaults, each because nothing else was compiled or run:
+- vertex, tessellation, geometry, fragment and compute shaders only; the
+  default INTEL_SHADER_TUNE flags do not apply to task, mesh and ray
+  tracing shaders;
+- only where Jay compiles the shaders (Xe2 / Xe3, not with
+  INTEL_DEBUG=no-jay or anv_disable_jay): otherwise the built-in
+  configuration is not used at all;
+- the five options that add reads through pointers a shader may not have
+  dereferenced only for a device whose VM has a scratch page
+  (anv_enable_scratch_page=false on xe leaves anv_shader_tune_defaults
+  alone and the constants handling as the configuration files have it).
+The last two depend on options of the device, so the options are parsed a
+second time when the first pass shows that less than the whole built-in
+configuration holds.
+
+The cache key has the effective values: the hash of INTEL_SHADER_TUNE when
+it is set, else the default flags of the device if it has any; the
+effective INTEL_JAY_NO_SIMD32_MRT; the driconf options as before.
+
+Downstream only (xess-xmx performance series), not for upstream.
+---
+ src/intel/compiler/brw/brw_nir.c       |  16 ++--
+ src/intel/compiler/jay/jay_from_nir.c  |   7 +-
+ src/intel/compiler/jay/jay_nir.c       |   6 +-
+ src/intel/dev/intel_debug.c            |  58 ++++++++++-
+ src/intel/dev/intel_debug.h            |  42 +++++++-
+ src/intel/dev/intel_device_info.py     |   4 +
+ src/intel/vulkan/00-anv-defaults.conf  |   9 +-
+ src/intel/vulkan/anv_drirc_gen.py      |   3 +
+ src/intel/vulkan/anv_physical_device.c | 128 +++++++++++++++++++++----
+ src/intel/vulkan/anv_shader_compile.c  |  20 +++-
+ 10 files changed, 255 insertions(+), 38 deletions(-)
+
+diff --git a/src/intel/compiler/brw/brw_nir.c b/src/intel/compiler/brw/brw_nir.c
+index f29f85f9aef..1b31a6b86c3 100644
+--- a/src/intel/compiler/brw/brw_nir.c
++++ b/src/intel/compiler/brw/brw_nir.c
+@@ -2240,13 +2240,17 @@ brw_nir_lower_phis_to_scalar_cb(const nir_instr *instr, const void *_)
+ #define LOOP_OPT BRW_NIR_LOOP_PASS
+ #define LOOP_OPT_NOT_IDEMPOTENT BRW_NIR_LOOP_PASS_NOT_IDEMPOTENT
+ 
+-/* The INTEL_SHADER_TUNE flags of a shader (0 without an entry). The source
+- * hash is the first 64 bits of the source BLAKE3, as in ANV and prog_data.
++/* The INTEL_SHADER_TUNE flags of a shader: those of its entry, or without
++ * the variable the default of the device (0 unless the driver gave it one).
++ * The source hash is the first 64 bits of the source BLAKE3, as in ANV and
++ * prog_data.
+  */
+ static uint32_t
+-brw_nir_tune_flags(const nir_shader *nir)
++brw_nir_tune_flags(const struct intel_device_info *devinfo,
++                   const nir_shader *nir)
+ {
+-   return intel_shader_tune_flags(
++   return intel_shader_tune_flags_for(
++      devinfo, nir->info.stage,
+       ((const uint64_t *)nir->info.source_blake3)[0]);
+ }
+ 
+@@ -2299,7 +2303,7 @@ brw_nir_optimize(brw_pass_tracker *pt, bool run_code_motion)
+     * shader. None without an entry: that is the pass of unpatched Mesa.
+     * nopack wins over pack.
+     */
+-   const uint32_t tune = brw_nir_tune_flags(nir);
++   const uint32_t tune = brw_nir_tune_flags(pt->compiler->devinfo, nir);
+ 
+    OPT(nir_opt_uub, &(nir_opt_uub_options){
+       .shr_add_const = (tune & INTEL_SHADER_TUNE_SHRADD) != 0,
+@@ -2661,7 +2665,7 @@ brw_preprocess_nir(const struct brw_compiler *compiler, nir_shader *nir,
+     * without an entry for this shader.
+     */
+    nir->info.tune_sub_and_to_andnot =
+-      (brw_nir_tune_flags(nir) & INTEL_SHADER_TUNE_ANDNOT) != 0;
++      (brw_nir_tune_flags(devinfo, nir) & INTEL_SHADER_TUNE_ANDNOT) != 0;
+ 
+    /* Geometry stages run at a fixed SIMD width, and raytracing shaders
+     * currently run at that same narrower width (see brw_compile_bs.cpp).
+diff --git a/src/intel/compiler/jay/jay_from_nir.c b/src/intel/compiler/jay/jay_from_nir.c
+index 6ee7e073fe9..3286583b6a5 100644
+--- a/src/intel/compiler/jay/jay_from_nir.c
++++ b/src/intel/compiler/jay/jay_from_nir.c
+@@ -5265,7 +5265,8 @@ jay_compile(const struct intel_device_info *devinfo,
+     *
+     *  - INTEL_SHADER_TUNE=<hash|all>:vrtretry turns it on for a shader;
+     *    vrtalways and vrtnogeom there imply it and select the variants of
+-    *    jay_retry_lower_vrt().
++    *    jay_retry_lower_vrt(). Without the variable a driver can have made
++    *    it the default of the device (intel_shader_tune_flags_for()).
+     *  - JAY_DEBUG=vrtalways or vrtnogeom do the same for every shader.
+     *  - JAY_DEBUG=novrtretry turns it off whatever else is set.
+     *
+@@ -5276,7 +5277,9 @@ jay_compile(const struct intel_device_info *devinfo,
+    const unsigned jay_dbg = debug_get_option_jay_debug();
+    const struct intel_shader_tune *tune =
+       intel_shader_tune_lookup(prog_data->base.source_hash);
+-   const uint32_t tune_flags = tune != NULL ? tune->flags : 0;
++   const uint32_t tune_flags =
++      intel_shader_tune_flags_for(devinfo, nir->info.stage,
++                                  prog_data->base.source_hash);
+    const bool vrt_always = (tune_flags & INTEL_SHADER_TUNE_VRT_ALWAYS) ||
+                            (jay_dbg & JAY_DBG_VRTALWAYS);
+    const bool vrt_nogeom = (tune_flags & INTEL_SHADER_TUNE_VRT_NOGEOM) ||
+diff --git a/src/intel/compiler/jay/jay_nir.c b/src/intel/compiler/jay/jay_nir.c
+index cd148604966..2f10635351a 100644
+--- a/src/intel/compiler/jay/jay_nir.c
++++ b/src/intel/compiler/jay/jay_nir.c
+@@ -1105,8 +1105,10 @@ jay_select_simd(const struct intel_device_info *devinfo, nir_shader *nir)
+       undesirable_modes |= 32;
+    }
+ 
+-   /* Experiment: no SIMD32 variant for multiple render targets (IGC). */
+-   if (intel_jay_no_simd32_mrt &&
++   /* No SIMD32 variant for multiple render targets (IGC's rule), with
++    * INTEL_JAY_NO_SIMD32_MRT=1 or as the default of the device.
++    */
++   if (intel_jay_no_simd32_mrt_for(devinfo) &&
+        nir->info.stage == MESA_SHADER_FRAGMENT &&
+        util_bitcount64(nir->info.outputs_written &
+                        BITFIELD64_RANGE(FRAG_RESULT_DATA0, 8)) > 1) {
+diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
+index 570d184b69c..21d1793a210 100644
+--- a/src/intel/dev/intel_debug.c
++++ b/src/intel/dev/intel_debug.c
+@@ -194,13 +194,14 @@ uint32_t intel_debug_bkp_after_dispatch_count = 0;
+ uint32_t intel_threads_per_eu_min = -1;
+ uint32_t intel_threads_per_eu_set = -1;
+ uint64_t intel_threads_per_eu_srchash = -1;
+-bool intel_jay_no_simd32_mrt = false;
++int intel_jay_no_simd32_mrt = -1;
+ bool intel_force_probe_jay = false;
+ 
+ #define INTEL_SHADER_TUNE_MAX 32
+ static struct intel_shader_tune shader_tunes[INTEL_SHADER_TUNE_MAX];
+ static unsigned num_shader_tunes = 0;
+ static uint64_t shader_tune_key = 0;
++static bool shader_tune_set = false;
+ 
+ static void
+ parse_shader_tune(const char *str)
+@@ -208,12 +209,21 @@ parse_shader_tune(const char *str)
+    if (str == NULL || str[0] == '\0')
+       return;
+ 
++   /* From here on the variable is all there is: the default of a device
++    * (intel_shader_tune_flags_for()) applies to no shader.
++    */
++   shader_tune_set = true;
++
+    /* FNV-1a over the text: any change of the variable changes the cache key */
+    uint64_t key = 0xcbf29ce484222325ull;
+    for (const char *c = str; *c; c++)
+       key = (key ^ (uint8_t)*c) * 0x100000001b3ull;
+    shader_tune_key = key ? key : 1;
+ 
++   /* No entry: every shader is compiled as unpatched Mesa compiles it. */
++   if (strcmp(str, "off") == 0 || strcmp(str, "none") == 0)
++      return;
++
+    char *copy = strdup(str);
+    char *next_entry = NULL;
+    for (char *entry = strtok_r(copy, ",;", &next_entry); entry != NULL;
+@@ -308,6 +318,33 @@ intel_shader_tune_key(void)
+    return shader_tune_key;
+ }
+ 
++bool
++intel_shader_tune_is_set(void)
++{
++   return shader_tune_set;
++}
++
++uint32_t
++intel_shader_tune_flags_for(const struct intel_device_info *devinfo,
++                            mesa_shader_stage stage, uint64_t source_hash)
++{
++   if (shader_tune_set)
++      return intel_shader_tune_flags(source_hash);
++
++   /* The default of the device, in the stages it was compiled and run with:
++    * no task, mesh or ray tracing shader was among them.
++    */
++   return stage <= MESA_SHADER_FRAGMENT || stage == MESA_SHADER_COMPUTE ?
++          devinfo->shader_tune_default : 0;
++}
++
++bool
++intel_jay_no_simd32_mrt_for(const struct intel_device_info *devinfo)
++{
++   return intel_jay_no_simd32_mrt >= 0 ? intel_jay_no_simd32_mrt != 0 :
++                                         devinfo->jay_no_simd32_mrt_default;
++}
++
+ static void
+ process_intel_debug_variable_once(void)
+ {
+@@ -389,9 +426,24 @@ process_intel_debug_variable_once(void)
+    /* INTEL_JAY_NO_SIMD32_MRT=1: Jay compiles no SIMD32 variant for fragment
+     * shaders that write more than one colour output. IGC has this rule
+     * ("don't compile SIMD32 for MRT as we may trash the render cache").
++    * =0: it compiles one. Not set: the default of the device
++    * (intel_jay_no_simd32_mrt_for()).
+     */
+-   intel_jay_no_simd32_mrt =
+-      debug_get_bool_option("INTEL_JAY_NO_SIMD32_MRT", false);
++   intel_jay_no_simd32_mrt = -1;
++   const char *no_simd32_mrt = os_get_option("INTEL_JAY_NO_SIMD32_MRT");
++   if (no_simd32_mrt != NULL && no_simd32_mrt[0] != '\0') {
++      /* The same words as every other boolean variable; one that is none of
++       * them comes back as whatever default it is given.
++       */
++      const bool off = debug_parse_bool_option(no_simd32_mrt, false);
++      const bool on = debug_parse_bool_option(no_simd32_mrt, true);
++      if (off == on) {
++         intel_jay_no_simd32_mrt = on;
++      } else {
++         fprintf(stderr, "INTEL_JAY_NO_SIMD32_MRT = %s is neither 0 nor 1. "
++                 "Ignoring\n", no_simd32_mrt);
++      }
++   }
+ }
+ 
+ static const struct debug_named_value use_jay_options[] = {
+diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
+index 98053a1b914..521fc539914 100644
+--- a/src/intel/dev/intel_debug.h
++++ b/src/intel/dev/intel_debug.h
+@@ -150,8 +150,10 @@ extern uint64_t intel_shader_dump_filter;
+ extern uint32_t intel_threads_per_eu_min;
+ extern uint32_t intel_threads_per_eu_set;
+ extern uint64_t intel_threads_per_eu_srchash;
+-/* INTEL_JAY_NO_SIMD32_MRT, see process_intel_debug_variable_once(). */
+-extern bool intel_jay_no_simd32_mrt;
++/* INTEL_JAY_NO_SIMD32_MRT: 0 or 1, -1 while the variable is not set. See
++ * process_intel_debug_variable_once() and intel_jay_no_simd32_mrt_for().
++ */
++extern int intel_jay_no_simd32_mrt;
+ 
+ /* INTEL_SHADER_TUNE: per-shader overrides for A/B tests, keyed by the 64-bit
+  * source hash (the statistic "Source hash"; for a vkd3d-proton shader the
+@@ -218,6 +220,42 @@ intel_shader_tune_flags(uint64_t source_hash)
+ /** A hash of the whole variable for cache keys, 0 when it is not set. */
+ extern uint64_t intel_shader_tune_key(void);
+ 
++struct intel_device_info;
++
++/* The options a driver can make the default of a device
++ * (intel_device_info::shader_tune_default), for every shader of the stages
++ * intel_shader_tune_flags_for() names: what INTEL_SHADER_TUNE=
++ * all:idx:vrtretry:pack asks for.
++ */
++#define INTEL_SHADER_TUNE_DEFAULT_FLAGS (INTEL_SHADER_TUNE_ANDNOT |    \
++                                         INTEL_SHADER_TUNE_SHRADD |    \
++                                         INTEL_SHADER_TUNE_ORADD |     \
++                                         INTEL_SHADER_TUNE_VRT_RETRY | \
++                                         INTEL_SHADER_TUNE_PACK)
++
++/** Whether INTEL_SHADER_TUNE is set. Its entries are then all there is: the
++ * default of a device applies to no shader. "off" (also "none") is a variable
++ * without an entry.
++ */
++extern bool intel_shader_tune_is_set(void);
++
++/** The INTEL_SHADER_TUNE_* flags a shader of this device is compiled with:
++ * those of its entry (or of the "all" entry) while the variable is set, else
++ * the default of the device for a vertex, tessellation, geometry, fragment
++ * or compute shader and none for the other stages.
++ */
++extern uint32_t
++intel_shader_tune_flags_for(const struct intel_device_info *devinfo,
++                            mesa_shader_stage stage, uint64_t source_hash);
++
++/** Whether Jay leaves out the SIMD32 variant of the fragment shaders of this
++ * device that have several render targets: INTEL_JAY_NO_SIMD32_MRT while it
++ * is set, else the default of the device
++ * (intel_device_info::jay_no_simd32_mrt_default).
++ */
++extern bool
++intel_jay_no_simd32_mrt_for(const struct intel_device_info *devinfo);
++
+ #define INTEL_SIMD(type, size)        (!!(intel_simd & (DEBUG_ ## type ## _SIMD ## size)))
+ 
+ /* VS, TCS, TES and GS stages are dispatched in one size */
+diff --git a/src/intel/dev/intel_device_info.py b/src/intel/dev/intel_device_info.py
+index ffcc4677d3c..df243bdccb0 100644
+--- a/src/intel/dev/intel_device_info.py
++++ b/src/intel/dev/intel_device_info.py
+@@ -461,6 +461,10 @@ Struct("intel_device_info",
+         Member("bool", "no_hw"),
+         Member("bool", "probe_forced", comment="Device needed INTEL_FORCE_PROBE"),
+         Member("bool", "no_jay", comment="Driver requested brw over Jay (e.g. per-app driconf)"),
++        Member("uint32_t", "shader_tune_default",
++               comment="INTEL_SHADER_TUNE_* flags of every shader while INTEL_SHADER_TUNE is not set (a driver's default, e.g. per-app driconf)"),
++        Member("bool", "jay_no_simd32_mrt_default",
++               comment="INTEL_JAY_NO_SIMD32_MRT while that variable is not set (a driver's default, e.g. per-app driconf)"),
+         Member("intel_device_info_mem_desc", "mem"),
+         Member("intel_device_info_pat_desc", "pat"),
+ 
+diff --git a/src/intel/vulkan/00-anv-defaults.conf b/src/intel/vulkan/00-anv-defaults.conf
+index 192299d0cce..776fd65e499 100644
+--- a/src/intel/vulkan/00-anv-defaults.conf
++++ b/src/intel/vulkan/00-anv-defaults.conf
+@@ -91,12 +91,19 @@
+         </engine>
+         <!-- What goes with anv_promote_cbv_to_push_buffers for the root CBVs
+              of vkd3d-proton. DXVK has no such pointers and the way its UBO
+-             ranges are chosen stays as it was. -->
++             ranges are chosen stays as it was.
++             anv_shader_tune_defaults: the compiler options that were
++             measured together with them.
++             The driver has the same six options, with
++             anv_promote_cbv_to_push_buffers, as a built-in configuration
++             (anv_physical_device.c), because a build with xmlconfig reads the
++             files of the system's Mesa, not this one. -->
+         <engine engine_name_match="vkd3d">
+             <option name="anv_push_pointer_keep_threads" value="true" />
+             <option name="anv_push_pointer_optimal_ranges" value="true" />
+             <option name="anv_push_pointer_block_loads" value="true" />
+             <option name="anv_push_pointer_hoist_loads" value="true" />
++            <option name="anv_shader_tune_defaults" value="true" />
+         </engine>
+         <!-- Needed to avoid XeSS code paths. -->
+         <application name="Marvel's Spider-Man Remastered" executable="Spider-Man.exe">
+diff --git a/src/intel/vulkan/anv_drirc_gen.py b/src/intel/vulkan/anv_drirc_gen.py
+index 2766524fa42..a08e715924c 100644
+--- a/src/intel/vulkan/anv_drirc_gen.py
++++ b/src/intel/vulkan/anv_drirc_gen.py
+@@ -217,6 +217,9 @@ def declare_options(android_version):
+         B("anv_push_pointer_hoist_loads", False,
+           "Load each of those blocks once, ahead of the branches and loops that read it (only done with a scratch page)",
+           c_name="push_pointer_hoist_loads"),
++        B("anv_shader_tune_defaults", False,
++          "Without INTEL_SHADER_TUNE compile vertex, tessellation, geometry, fragment and compute shaders as INTEL_SHADER_TUNE=all:idx:vrtretry:pack does, and without INTEL_JAY_NO_SIMD32_MRT as with INTEL_JAY_NO_SIMD32_MRT=1",
++          c_name="shader_tune_defaults"),
+         B("anv_state_cache_perf_fix", False,
+           "Whether COMMON_SLICE_CHICKEN3 bit13 should be programmed to enable BTP+BTI RCC keying",
+           c_name="state_cache_perf_fix"),
+diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+index b9222882982..493c8b1ffcb 100644
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -86,6 +86,67 @@ anv_drirc_shader_cb(const void *hash_data,
+       UNREACHABLE("invalid shader option");
+ }
+ 
++/* The defaults of this build for vkd3d-proton (the xess-xmx performance
++ * series), as driconf documents that are parsed in front of the
++ * configuration files (driConfigFileParseParams::builtinConfig): a
++ * configuration file and the environment variable of an option override
++ * them. They cannot be left to 00-anv-defaults.conf: the driver reads the
++ * files of the system's Mesa, which need not be this one. That file has the
++ * same options, for a build without xmlconfig.
++ *
++ * anv_shader_tune_defaults changes what the compiler makes of a shader and
++ * adds no read of memory. The other five make the command streamer and, with
++ * anv_push_pointer_hoist_loads, the shader read the constants of root CBVs
++ * through pointers the shader may not have dereferenced
++ * (anv_nir_analyze_push_constants_ranges(),
++ * anv_nir_opt_pointer_block_loads()): they are a default only for a device
++ * whose VM gets a scratch page, where a read of unmapped memory returns
++ * zeros.
++ */
++#define ANV_BUILTIN_DRICONF(options)                                         \
++   "<driconf>\n"                                                             \
++   "<device driver=\"anv\">\n"                                               \
++   "<engine engine_name_match=\"vkd3d\">\n"                                  \
++   options                                                                   \
++   "</engine>\n"                                                             \
++   "</device>\n"                                                             \
++   "</driconf>\n"
++
++#define ANV_BUILTIN_DRICONF_TUNE                                             \
++   "<option name=\"anv_shader_tune_defaults\" value=\"true\" />\n"
++
++#define ANV_BUILTIN_DRICONF_PUSH                                             \
++   "<option name=\"anv_promote_cbv_to_push_buffers\" value=\"true\" />\n"     \
++   "<option name=\"anv_push_pointer_keep_threads\" value=\"true\" />\n"       \
++   "<option name=\"anv_push_pointer_optimal_ranges\" value=\"true\" />\n"     \
++   "<option name=\"anv_push_pointer_block_loads\" value=\"true\" />\n"        \
++   "<option name=\"anv_push_pointer_hoist_loads\" value=\"true\" />\n"
++
++/* Whether the VM of the device gets a scratch page. Needs the driconf options
++ * of the device.
++ */
++static bool
++anv_physical_device_wants_scratch_page(const struct anv_physical_device *device)
++{
++   /* The ring buffer mechanism for page fault reporting is not supported until
++    * PVC (unsupported by our Mesa driver), so we keep the scratch page enabled
++    * for anything before Xe2 since debugging it would be impossible.
++    */
++   return device->info.ver < 20 ||
++          device->info.kmd_type == INTEL_KMD_TYPE_I915 ||
++          device->drirc.features.scratch_page;
++}
++
++/* Whether Jay compiles the shaders of the device: the series was compiled
++ * and run with Jay only. Needs the driconf options of the device.
++ */
++static bool
++anv_physical_device_uses_jay(const struct anv_physical_device *device)
++{
++   return (device->info.ver == 20 || device->info.ver == 30) &&
++          !INTEL_DEBUG(DEBUG_NO_JAY) && !device->drirc.perf.disable_jay;
++}
++
+ static VkResult
+ anv_physical_device_init_drirc(struct anv_physical_device *device)
+ {
+@@ -93,17 +154,43 @@ anv_physical_device_init_drirc(struct anv_physical_device *device)
+ 
+    device->drirc_status = VK_SUCCESS;
+ 
+-   anv_parse_dri_options(&device->drirc,
+-                         &(driConfigFileParseParams) {
+-                            .driverName = "anv",
+-                            .deviceVersion = device->info.verx10,
+-                            .applicationName = instance->vk.app_info.app_name,
+-                            .applicationVersion = instance->vk.app_info.app_version,
+-                            .engineName = instance->vk.app_info.engine_name,
+-                            .engineVersion = instance->vk.app_info.engine_version,
+-                            .shaderOptionCallback = anv_drirc_shader_cb,
+-                            .shaderOptionCallbackData = device,
+-                         });
++   static const char builtin_all[] =
++      ANV_BUILTIN_DRICONF(ANV_BUILTIN_DRICONF_TUNE ANV_BUILTIN_DRICONF_PUSH);
++   static const char builtin_tune[] =
++      ANV_BUILTIN_DRICONF(ANV_BUILTIN_DRICONF_TUNE);
++
++   driConfigFileParseParams params = {
++      .driverName = "anv",
++      .deviceVersion = device->info.verx10,
++      .applicationName = instance->vk.app_info.app_name,
++      .applicationVersion = instance->vk.app_info.app_version,
++      .engineName = instance->vk.app_info.engine_name,
++      .engineVersion = instance->vk.app_info.engine_version,
++      .builtinConfig = builtin_all,
++      .shaderOptionCallback = anv_drirc_shader_cb,
++      .shaderOptionCallbackData = device,
++   };
++
++   anv_parse_dri_options(&device->drirc, &params);
++
++   /* Which of the built-in defaults hold for this device is known only with
++    * its options: none where Jay does not compile the shaders (another
++    * generation, INTEL_DEBUG=no-jay, anv_disable_jay), and without a scratch
++    * page only the one that adds no read. The built-in configuration names
++    * neither anv_disable_jay nor anv_enable_scratch_page, so it has no say
++    * in this. Parse again with what holds; the shader options of the files
++    * land on the entries the first pass made.
++    */
++   const char *builtin =
++      !anv_physical_device_uses_jay(device) ? NULL :
++      !anv_physical_device_wants_scratch_page(device) ? builtin_tune :
++      builtin_all;
++   if (device->drirc_status == VK_SUCCESS && builtin != builtin_all) {
++      driDestroyOptionCache(&device->drirc.options);
++      driDestroyOptionInfo(&device->drirc.available_options);
++      params.builtinConfig = builtin;
++      anv_parse_dri_options(&device->drirc, &params);
++   }
+ 
+    if (device->drirc_status != VK_SUCCESS) {
+       driDestroyOptionCache(&device->drirc.options);
+@@ -3237,19 +3324,24 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+    device->always_flush_cache = INTEL_DEBUG(DEBUG_STALL) ||
+       device->drirc.debug.always_flush_cache;
+ 
+-   /* The ring buffer mechanism for page fault reporting is not supported until
+-    * PVC (unsupported by our Mesa driver), so we keep the scratch page enabled
+-    * for anything before Xe2 since debugging it would be impossible.
+-    */
+-   device->has_scratch_page =
+-      device->info.ver < 20 || device->info.kmd_type == INTEL_KMD_TYPE_I915 ||
+-      device->drirc.features.scratch_page;
++   device->has_scratch_page = anv_physical_device_wants_scratch_page(device);
+ 
+    device->can_get_vm_faults =
+       !device->has_scratch_page && xe_gem_supports_get_vm_faults(device->local_fd);
+ 
+    device->info.no_jay = device->drirc.perf.disable_jay;
+ 
++   /* What the compiler does with the shaders of this device while
++    * INTEL_SHADER_TUNE and INTEL_JAY_NO_SIMD32_MRT are not set
++    * (anv_shader_tune_defaults: the built-in configuration above turns it on
++    * for vkd3d-proton).
++    */
++   device->info.shader_tune_default =
++      device->drirc.perf.shader_tune_defaults ?
++      INTEL_SHADER_TUNE_DEFAULT_FLAGS : 0;
++   device->info.jay_no_simd32_mrt_default =
++      device->drirc.perf.shader_tune_defaults;
++
+    device->compiler = brw_compiler_create(NULL, &device->info);
+    if (device->compiler == NULL) {
+       result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index f159acfa9fe..3a7d9ee45fb 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -385,8 +385,10 @@ anv_shader_init_uuid(struct anv_physical_device *device)
+    const bool slm_robust = device->drirc.debug.slm_robust_vectorization;
+    _mesa_blake3_update(&ctx, &slm_robust, sizeof(slm_robust));
+ 
+-   /* INTEL_JAY_NO_SIMD32_MRT changes the generated code. */
+-   const bool jay_no_simd32_mrt = intel_jay_no_simd32_mrt;
++   /* INTEL_JAY_NO_SIMD32_MRT, or the default of the device without it,
++    * changes the generated code.
++    */
++   const bool jay_no_simd32_mrt = intel_jay_no_simd32_mrt_for(&device->info);
+    _mesa_blake3_update(&ctx, &jay_no_simd32_mrt, sizeof(jay_no_simd32_mrt));
+ 
+    const bool r11g11b10_wa = device->drirc.debug.r11g11b10_atomic_swap_wa;
+@@ -398,10 +400,20 @@ anv_shader_init_uuid(struct anv_physical_device *device)
+    const bool emulate_divergent_barriers = device->drirc.debug.emulate_divergent_barriers;
+    _mesa_blake3_update(&ctx, &emulate_divergent_barriers, sizeof(emulate_divergent_barriers));
+ 
+-   /* INTEL_SHADER_TUNE changes generated code per shader. */
++   /* INTEL_SHADER_TUNE changes generated code per shader, and so do the
++    * options the device compiles every shader with while the variable is
++    * not set. Nothing is added without either.
++    */
+    const uint64_t shader_tune = intel_shader_tune_key();
+-   if (shader_tune != 0)
++   if (shader_tune != 0) {
+       _mesa_blake3_update(&ctx, &shader_tune, sizeof(shader_tune));
++   } else if (device->info.shader_tune_default != 0) {
++      static const char label[] = "INTEL_SHADER_TUNE default";
++      const uint32_t shader_tune_default = device->info.shader_tune_default;
++      _mesa_blake3_update(&ctx, label, sizeof(label));
++      _mesa_blake3_update(&ctx, &shader_tune_default,
++                          sizeof(shader_tune_default));
++   }
+ 
+    /* Debug knobs that change the generated code and that unpatched Mesa
+     * leaves out of the key, so that a binary compiled under another setting
+-- 
+2.53.0
+

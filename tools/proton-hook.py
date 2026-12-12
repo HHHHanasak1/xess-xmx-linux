@@ -26,8 +26,9 @@
 #   XESS_HEAP=1 %command%   vkd3d-proton in its descriptor heap mode (VK_EXT_descriptor_heap, which the session turns
 #                           off), served by the layer as well: VK_EXT_descriptor_heap is taken out of
 #                           VKD3D_DISABLE_EXTENSIONS (heap_mode). Less CPU time per frame, a little more GPU time in
-#                           XeSS' kernels (docs/launch-options.md). Only for the layer on an unpatched Mesa (stock
-#                           mode, xmx-stock.sh): the patched driver binds the kernels in the classic descriptor heap only
+#                           XeSS' kernels (docs/launch-options.md). Only for the layer on a Mesa without the XMX
+#                           patches (perf mode, stock mode, xmx-stock.sh): the patched driver binds the kernels in the
+#                           classic descriptor heap only
 #   XESS_LOG=1 %command%    the shim's trace and the XeLL, XeSS-FG and ControlLib.dll logs (IGDEXT_TRACE=1
 #                           IGDEXT_XELL_LOG=1 IGDEXT_XEFG_LOG=1 XESS_FG_LOG=1)
 #   XESS_LOG=2 %command%    a whole report: also Proton's log (PROTON_LOG=1; it has the game's stderr, where the
@@ -656,18 +657,19 @@ def add_env(key, value, has):
 def patched_driver(env):
     """whether the game runs on one of the package's patched drivers, which inject XeSS' kernels into vkd3d-proton's
     classic descriptor heap only: always without the layer (patched mode, enable.sh), and with it where the package's
-    Intel driver is in the driver list and MESA does not pick one of its unpatched builds (stock-<version>, or a prefix
-    of that such as "stock"), e.g. MESA=26.3 in the launch options of a game in a stock-mode session. The layer on an
-    unpatched Mesa (stock mode, xmx-stock.sh with the system's) serves vkd3d-proton's VK_EXT_descriptor_heap mode as
-    well"""
+    Intel driver is in the driver list and MESA does not pick one of its builds without the XMX patches
+    (stock-<version>, perf-<version>, or a prefix of one such as "stock" or "perf"), e.g. MESA=26.3 in the launch
+    options of a game in a perf-mode or stock-mode session. The layer on a Mesa without the XMX patches (perf mode,
+    stock mode, xmx-stock.sh with the system's) serves vkd3d-proton's VK_EXT_descriptor_heap mode as well"""
     if "VK_LAYER_XESS_xmx" not in env.get("VK_LOADER_LAYERS_ENABLE", ""):
         return True
     ours = os.path.realpath(os.path.join(PKG, "run", "intel_icd.json"))
     icds = (env.get("VK_DRIVER_FILES") or env.get("VK_ICD_FILENAMES") or "").split(":")
-    # MESA is a version or a prefix of one (icd/xmx-icd.c): "stock" names the unpatched build as "stock-26.3.1" does
+    # MESA is a version or a prefix of one (icd/xmx-icd.c): "stock" or "perf" names that build as "stock-26.3.1" or
+    # "perf-26.3.1" does
     mesa = env.get("MESA", "")
-    stock = bool(mesa) and (mesa.startswith("stock-") or "stock-".startswith(mesa))
-    return any(j and os.path.realpath(j) == ours for j in icds) and not stock
+    unpatched = bool(mesa) and any(mesa.startswith(b) or b.startswith(mesa) for b in ("stock-", "perf-"))
+    return any(j and os.path.realpath(j) == ours for j in icds) and not unpatched
 
 
 def heap_mode(env):
@@ -682,8 +684,8 @@ def heap_mode(env):
         return False
     if patched_driver(env):
         say("XESS_HEAP=1: this game runs on the package's patched driver, which binds XeSS' kernels in vkd3d-proton's "
-            "classic descriptor heap only, so %s stays off (the layer on an unpatched Mesa serves both: stock mode, "
-            "xmx-stock.sh)" % HEAP_EXT)
+            "classic descriptor heap only, so %s stays off (the layer on a Mesa without the XMX patches serves both: "
+            "perf mode, stock mode, xmx-stock.sh)" % HEAP_EXT)
         return False
     return True
 

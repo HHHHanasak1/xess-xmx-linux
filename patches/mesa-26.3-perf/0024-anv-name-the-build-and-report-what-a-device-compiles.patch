@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Tue, 8 Dec 2026 15:00:03 +0900
+Subject: [PATCH] anv: name the build and report what a device compiles with
+
+driverInfo gets " xess-xmx-perf" behind the version ("Mesa 26.3.1
+(git-...) xess-xmx-perf"): this build serializes shaders differently from
+the release it is made of (struct anv_push_range is 12 bytes) and compiles
+the shaders of vkd3d-proton differently, and a log that quotes the driver
+should show which one ran. What looks at the start of the string for the
+Mesa version still finds it.
+
+The line the test driver printed for its environment switches becomes a
+report of what the device compiles with, defaults included:
+
+  anv perf: engine vkd3d: INTEL_SHADER_TUNE=all:idx:vrtretry:pack (default)
+  INTEL_JAY_NO_SIMD32_MRT=1 (default) anv_promote_cbv_to_push_buffers=true
+  anv_push_pointer_keep_threads=true anv_push_pointer_optimal_ranges=true
+  anv_push_pointer_block_loads=true anv_push_pointer_hoist_loads=true
+  scratch_page=true jay=true
+
+It is printed once per physical device when ANV_PERF_LOG is set (and not
+0) or when one of the series' variables is in the environment, and not at
+all otherwise. The defaults depend on the engine of the application, on
+the compiler and on the scratch page, which the environment alone does
+not show.
+
+INTEL_SHADER_TUNE loses "hoist" and "verbose": the pass they belonged to
+is not part of this series, and an option that is accepted and does
+nothing is worse than the "entry ignored" message.
+
+Downstream only (xess-xmx performance series), not for upstream.
+---
+ src/intel/dev/intel_debug.c            |  4 --
+ src/intel/dev/intel_debug.h            | 26 ++++----
+ src/intel/vulkan/anv_physical_device.c |  7 +-
+ src/intel/vulkan/anv_shader_compile.c  | 91 ++++++++++++++++++--------
+ 4 files changed, 85 insertions(+), 43 deletions(-)
+
+diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
+index 21d1793a210..c6a6c3a079f 100644
+--- a/src/intel/dev/intel_debug.c
++++ b/src/intel/dev/intel_debug.c
+@@ -252,12 +252,8 @@ parse_shader_tune(const char *str)
+          } else if (sscanf(tok, "threads=%u", &v) == 1) {
+             ok = v >= 4 && v <= 10;
+             t.grf = ok ? ROUND_DOWN_TO(1024 / v, 32) : 0;
+-         } else if (strcmp(tok, "hoist") == 0) {
+-            t.flags |= INTEL_SHADER_TUNE_HOIST;
+          } else if (strcmp(tok, "nopack") == 0) {
+             t.flags |= INTEL_SHADER_TUNE_NO_PACK;
+-         } else if (strcmp(tok, "verbose") == 0) {
+-            t.flags |= INTEL_SHADER_TUNE_VERBOSE;
+          } else if (strcmp(tok, "andnot") == 0) {
+             t.flags |= INTEL_SHADER_TUNE_ANDNOT;
+          } else if (strcmp(tok, "shradd") == 0) {
+diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
+index 521fc539914..8c60ac930d8 100644
+--- a/src/intel/dev/intel_debug.h
++++ b/src/intel/dev/intel_debug.h
+@@ -155,24 +155,27 @@ extern uint64_t intel_threads_per_eu_srchash;
+  */
+ extern int intel_jay_no_simd32_mrt;
+ 
+-/* INTEL_SHADER_TUNE: per-shader overrides for A/B tests, keyed by the 64-bit
+- * source hash (the statistic "Source hash"; for a vkd3d-proton shader the
++/* INTEL_SHADER_TUNE: compiler options per shader, keyed by the 64-bit source
++ * hash (the statistic "Source hash"; for a vkd3d-proton shader the
+  * hexadecimal number in its name "<hash>.dxil").
+  *
+  *    INTEL_SHADER_TUNE=<hash>:<opt>[:<opt>...][,<hash>:<opt>...]
++ *    INTEL_SHADER_TUNE=off
+  *
+  * <hash> is hexadecimal (0x optional), or "all" (also "*") for every shader;
+- * an entry with a hash wins over the "all" entry. Options:
++ * an entry with a hash wins over the "all" entry, and "off" (also "none") is
++ * a variable without an entry. While the variable is set, its entries are
++ * all there is. While it is not, a driver can give a device a default
++ * (INTEL_SHADER_TUNE_DEFAULT_FLAGS, intel_shader_tune_flags_for()); ANV does
++ * for vkd3d-proton.
++ *
++ * Overrides for single shaders, never a default:
+  *    simd=16|32   dispatch width of a compute, task or mesh shader
+  *    grf=N        VRT register file size (32, 64, 96, 128, 160, 192, 256)
+  *    threads=T    the same, given as threads per EU (4..10)
+- *    hoist        run brw_nir_opt_hoist_consumers on this shader
+- *    nopack       keep the int8 quantise/pack sequences as they are (the
+- *                 default here; it wins over pack in the same entry)
+- *    verbose      report on stderr what the passes above did
+  *
+- * Switches of the test driver, all off unless named (the code is the one of
+- * unpatched Mesa without them):
++ * Options of the xess-xmx performance series; a shader that has none of them
++ * is compiled as unpatched Mesa compiles it:
+  *    andnot       nir_opt_algebraic: a - (a & b) -> a & ~b
+  *    shradd       nir_opt_uub: (a + #c) >> #s -> (a >> #s) + #(c >> s)
+  *    oradd        nir_opt_uub: a | #c -> a + #c for disjoint bits, index math
+@@ -185,10 +188,10 @@ extern int intel_jay_no_simd32_mrt;
+  *    pack         nir_opt_uub: signed interval rules (clamps that follow a
+  *                 bias, sign recombination: the int8 quantise/pack sequences
+  *                 become an xor)
++ *    nopack       keeps those sequences as they are; it wins over pack in
++ *                 the same entry
+  */
+-#define INTEL_SHADER_TUNE_HOIST      (1u << 0)
+ #define INTEL_SHADER_TUNE_NO_PACK    (1u << 1)
+-#define INTEL_SHADER_TUNE_VERBOSE    (1u << 2)
+ #define INTEL_SHADER_TUNE_ANDNOT     (1u << 3)
+ #define INTEL_SHADER_TUNE_SHRADD     (1u << 4)
+ #define INTEL_SHADER_TUNE_ORADD      (1u << 5)
+@@ -232,6 +235,7 @@ struct intel_device_info;
+                                          INTEL_SHADER_TUNE_ORADD |     \
+                                          INTEL_SHADER_TUNE_VRT_RETRY | \
+                                          INTEL_SHADER_TUNE_PACK)
++#define INTEL_SHADER_TUNE_DEFAULT_TEXT "all:idx:vrtretry:pack"
+ 
+ /** Whether INTEL_SHADER_TUNE is set. Its entries are then all there is: the
+  * default of a device applies to no shader. "off" (also "none") is a variable
+diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+index 493c8b1ffcb..e469fb5039d 100644
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -1493,8 +1493,13 @@ get_properties_1_2(const struct anv_physical_device *pdevice,
+    snprintf(p->driverName, VK_MAX_DRIVER_NAME_SIZE,
+             "Intel open-source Mesa driver");
+    memset(p->driverInfo, 0, sizeof(p->driverInfo));
++   /* The serialized shaders of this build differ from those of the Mesa
++    * release it is made of (struct anv_push_range) and it compiles the
++    * shaders of vkd3d-proton differently: say so behind the version, where
++    * a prefix match on "Mesa <version>" still holds.
++    */
+    snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
+-            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
++            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1 " xess-xmx-perf");
+ 
+    p->conformanceVersion = (VkConformanceVersion) {
+       .major = 1,
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index 3a7d9ee45fb..cc0afe9ae67 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -224,44 +224,81 @@ set_layouts_get_layout_type(struct anv_descriptor_set_layout * const *set_layout
+    return ANV_SHADER_BINDING_MODE_UNKNOWN;
+ }
+ 
+-/* One line on stderr with the environment switches of the test driver that
+- * this process was started with, so that a run can be checked for having
+- * received them (a game gets its environment through several launchers).
+- * Nothing is printed while none is set. The driconf options report
+- * themselves ("ATTENTION: default value of option ... overridden by
+- * environment").
++/* One line on stderr with what this device compiles with of the xess-xmx
++ * performance series, so that a run can be checked for it: a game gets its
++ * environment through several launchers, and the defaults depend on the
++ * engine of the application, on the compiler and on the scratch page (see
++ * anv_physical_device_init_drirc()). Printed when ANV_PERF_LOG is set and
++ * not 0, or when one of the variables below is in the environment; nothing
++ * is printed otherwise.
+  */
+ static void
+-anv_report_test_switches(void)
++anv_report_perf_switches(const struct anv_physical_device *device)
+ {
+-   static const char *const names[] = {
++   static const char *const variables[] = {
+       "INTEL_SHADER_TUNE",
+-      "JAY_DEBUG",
+-      "INTEL_JAY_VRT_MODE",
+-      "INTEL_JAY_VRT_SLACK",
+       "INTEL_JAY_NO_SIMD32_MRT",
+-      "INTEL_PUSH_MAX_REGS",
+-      "INTEL_COARSE_Z_FP32",
+-      "INTEL_CONST_LSC_CACHE",
+-      "INTEL_CONST_LOAD_LATENCY",
++      "JAY_DEBUG",
+       "INTEL_THREADS_PER_EU_SET",
+       "INTEL_THREADS_PER_EU_MIN",
+       "INTEL_THREADS_PER_EU_SRCHASH",
++      "anv_promote_cbv_to_push_buffers",
++      "anv_push_pointer_exact_alignment",
++      "anv_push_pointer_keep_threads",
++      "anv_push_pointer_optimal_ranges",
++      "anv_push_pointer_load_value",
++      "anv_push_pointer_block_loads",
++      "anv_push_pointer_hoist_loads",
++      "anv_shader_tune_defaults",
+    };
+-   bool any = false;
+-
+-   for (unsigned i = 0; i < ARRAY_SIZE(names); i++) {
+-      const char *value = os_get_option(names[i]);
+-      if (value == NULL || value[0] == '\0')
+-         continue;
++   const char *log = os_get_option("ANV_PERF_LOG");
++   bool report = log != NULL && log[0] != '\0' && strcmp(log, "0") != 0;
+ 
+-      fprintf(stderr, "%s%s=%s", any ? " " : "anv test switches: ",
+-              names[i], value);
+-      any = true;
++   for (unsigned i = 0; i < ARRAY_SIZE(variables) && !report; i++) {
++      const char *value = os_get_option(variables[i]);
++      report = value != NULL && value[0] != '\0';
+    }
+ 
+-   if (any)
+-      fprintf(stderr, "\n");
++   if (!report)
++      return;
++
++   const char *engine = device->instance->vk.app_info.engine_name;
++   const bool tune_set = intel_shader_tune_is_set();
++   const char *tune =
++      tune_set ? os_get_option("INTEL_SHADER_TUNE") :
++      device->info.shader_tune_default != 0 ? INTEL_SHADER_TUNE_DEFAULT_TEXT :
++      "off";
++
++   fprintf(stderr,
++           "anv perf: engine %s: INTEL_SHADER_TUNE=%s%s "
++           "INTEL_JAY_NO_SIMD32_MRT=%d%s "
++           "anv_promote_cbv_to_push_buffers=%s "
++           "anv_push_pointer_keep_threads=%s "
++           "anv_push_pointer_optimal_ranges=%s "
++           "anv_push_pointer_block_loads=%s "
++           "anv_push_pointer_hoist_loads=%s "
++           "scratch_page=%s jay=%s",
++           engine != NULL ? engine : "(none)",
++           tune, tune_set ? "" : " (default)",
++           intel_jay_no_simd32_mrt_for(&device->info),
++           intel_jay_no_simd32_mrt >= 0 ? "" : " (default)",
++           device->drirc.perf.promote_cbv_push_buffer ? "true" : "false",
++           device->drirc.perf.push_pointer_keep_threads ? "true" : "false",
++           device->drirc.perf.push_pointer_optimal_ranges ? "true" : "false",
++           device->drirc.perf.push_pointer_block_loads ? "true" : "false",
++           device->drirc.perf.push_pointer_hoist_loads ? "true" : "false",
++           device->has_scratch_page ? "true" : "false",
++           intel_use_jay_for_stage(&device->info,
++                                   MESA_SHADER_FRAGMENT) ? "true" : "false");
++
++   /* The debug variables of the compiler that the cache key takes in. */
++   for (unsigned i = 2; i < 6; i++) {
++      const char *value = os_get_option(variables[i]);
++      if (value != NULL && value[0] != '\0')
++         fprintf(stderr, " %s=%s", variables[i], value);
++   }
++
++   fprintf(stderr, "\n");
+ }
+ 
+ /* Whether anv_nir_realign_cbv() gives the loads through a root CBV pointer
+@@ -444,7 +481,7 @@ anv_shader_init_uuid(struct anv_physical_device *device)
+    _mesa_blake3_final(&ctx, blake3);
+    memcpy(device->shader_binary_uuid, blake3, sizeof(device->shader_binary_uuid));
+ 
+-   anv_report_test_switches();
++   anv_report_perf_switches(device);
+ }
+ 
+ static const struct nir_shader_compiler_options *
+-- 
+2.53.0
+

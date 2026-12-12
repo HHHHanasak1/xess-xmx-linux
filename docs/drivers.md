@@ -1,22 +1,23 @@
 # Drivers
 
-The release archive includes three builds of **Mesa ANV** (Intel's open-source Vulkan driver) in `lib/mesa-<version>/`. All three run the same Intel XeSS C-for-Metal (CM) kernels.
+The release archive includes four builds of **Mesa ANV** (Intel's open-source Vulkan driver) in `lib/mesa-<version>/`. All four run the same Intel XeSS C-for-Metal (CM) kernels.
 
-When a game starts, the session's Vulkan ICD (Installable Client Driver, the file the Vulkan loader reads to find a GPU driver) points to `lib/libvulkan_intel.so` (built from `icd/xmx-icd.c`). That file is a small forwarding ICD that loads one of the three drivers based on your session mode, `lib/active`, or the `MESA` launch option.
+When a game starts, the session's Vulkan ICD (Installable Client Driver, the file the Vulkan loader reads to find a GPU driver) points to `lib/libvulkan_intel.so` (built from `icd/xmx-icd.c`). That file is a small forwarding ICD that loads one of the four drivers based on your session mode, `lib/active`, or the `MESA` launch option.
 
 For initial installation and `xmx-stock.sh` (running a single game on your Linux distribution's own driver), see [install.md](install.md). For building the drivers by hand and maintaining the patch series, see [dev/building.md](dev/building.md).
 
 ---
 
-## The Three Drivers in the Archive
+## The Four Drivers in the Archive
 
 | Driver in `lib/` | Description | How it is selected |
 |---|---|---|
-| **Mesa 26.3.1 unpatched** (`lib/mesa-stock-26.3.1/`) | Upstream Mesa 26.3.1 without this project's XMX patches. This project's Vulkan layer `VK_LAYER_XESS_xmx` (`layer/libVkLayer_xess_xmx.so`) injects the XMX kernels from outside the driver. It performs like the patched 26.3.0 driver on Xe3 ([performance.md](performance.md)) and needs no XMX patch carried across Mesa versions. It carries three fixes of Mesa 26.3.1 bugs, as the patched 26.3.1 driver does: `patches/mesa-26.3/0007` (upstream's fix for a GPU hang in some fragment shaders on Jay, [dev/building.md](dev/building.md#0007-jay-avoid-lowering-helper-predicationpatch-2631-also-in-the-unpatched-driver)) and `0006` and `0008` (two kinds of compute shader that reach Jay with leftover variable accesses, where the driver crashed or not depending on the compiler it was built with). `0009` leaves five RE Engine games on Jay, where Mesa 26.3.1 compiles them with `brw` until XeSS is shimmed and the Intel GPU shown, which the package does ([dev/building.md](dev/building.md#0009-anv-re-engine-games-keep-jaypatch-2631-also-in-the-unpatched-driver)). On Xe2 the layer compiles every kernel for 128 GRF (see below); Xe2 stock mode is untested on real hardware. | Session default on **Xe3** (Panther Lake, Wildcat Lake) and **Xe2** (Battlemage, Lunar Lake): the IDs Mesa 26.3 lists, `layer/gpu-ids.txt` |
+| **Mesa 26.3.1 with the performance series** (`lib/mesa-perf-26.3.1/`) | The unpatched build of the next row with `patches/mesa-26.3-perf/` on top: 25 patches of this project, not part of Mesa, that change how the driver compiles the shaders of D3D12 games, so that they take less GPU time ([below](#the-performance-series-perf-mode)). It has none of the XMX patches either: `VK_LAYER_XESS_xmx` runs the kernels, as on the unpatched build. Measured on Xe3 only. | Session default on **Xe3** (Panther Lake, Wildcat Lake: the IDs Mesa 26.3 lists, `layer/gpu-ids.txt`); on Xe2 with `XMX_DRIVER=perf`, or per game with `MESA=perf-26.3.1` |
+| **Mesa 26.3.1 unpatched** (`lib/mesa-stock-26.3.1/`) | Upstream Mesa 26.3.1 without this project's XMX patches. This project's Vulkan layer `VK_LAYER_XESS_xmx` (`layer/libVkLayer_xess_xmx.so`) injects the XMX kernels from outside the driver. It performs like the patched 26.3.0 driver on Xe3 ([performance.md](performance.md)) and needs no XMX patch carried across Mesa versions. It carries three fixes of Mesa 26.3.1 bugs, as the patched 26.3.1 driver does: `patches/mesa-26.3/0007` (upstream's fix for a GPU hang in some fragment shaders on Jay, [dev/building.md](dev/building.md#0007-jay-avoid-lowering-helper-predicationpatch-2631-also-in-the-unpatched-driver)) and `0006` and `0008` (two kinds of compute shader that reach Jay with leftover variable accesses, where the driver crashed or not depending on the compiler it was built with). `0009` leaves five RE Engine games on Jay, where Mesa 26.3.1 compiles them with `brw` until XeSS is shimmed and the Intel GPU shown, which the package does ([dev/building.md](dev/building.md#0009-anv-re-engine-games-keep-jaypatch-2631-also-in-the-unpatched-driver)). On Xe2 the layer compiles every kernel for 128 GRF (see below); Xe2 stock mode is untested on real hardware. | Session default on **Xe2** (Battlemage, Lunar Lake: the IDs Mesa 26.3 lists, `layer/gpu-ids.txt`); on Xe3 with `XMX_DRIVER=stock`, or per game with `MESA=stock-26.3.1` |
 | **Mesa 26.3.1 patched** (`lib/mesa-26.3.1/`) | Mesa 26.3.1 with `patches/mesa-26.3/` applied (initial 26.3 patches by @kas5852, [#19](https://github.com/HHHHanasak1/xess-xmx-linux/issues/19)). 256-register CM kernels on Xe-HPG and Xe2 require hardware Large GRF Mode, which only the driver can switch (`patches/0003`). That patch was contributed in [#16](https://github.com/HHHHanasak1/xess-xmx-linux/issues/16) for Xe2 and extended to Xe-HPG in [#31](https://github.com/HHHHanasak1/xess-xmx-linux/issues/31), [#32](https://github.com/HHHHanasak1/xess-xmx-linux/issues/32), and [#39](https://github.com/HHHHanasak1/xess-xmx-linux/issues/39). Xe-HPG needs it: its SIMD8 kernel set spills at 128 GRF, so `VK_LAYER_XESS_xmx` does not serve Xe-HPG. On Xe2 it runs the kernels at their own 256 GRF, where the layer uses 128. | Session default on **Xe-HPG** (Alchemist) and every PCI ID the layer does not serve, including Panther Lake and Wildcat Lake IDs outside that list; on Xe2 with `XMX_DRIVER=patched` |
 | **Mesa 26.1.2 patched** (`lib/mesa-26.1.2/`) | Mesa 26.1.2 with `patches/` applied. This is the driver from earlier releases and is the same Mesa version as SteamOS's own. | Per game (`MESA=26.1`), chosen with `tools/switch-driver.sh 26.1`, or switched to by the session check if 26.3.1 fails to load |
 
-On both 26.3.1 drivers, Mesa's new shader compiler backend **Jay** (the default on Xe2 and Xe3) makes the games' own shaders much faster ([performance.md](performance.md)).
+On the three 26.3.1 drivers, Mesa's new shader compiler backend **Jay** (the default on Xe2 and Xe3) makes the games' own shaders much faster ([performance.md](performance.md)).
 
 Each driver has the per-engine and per-game defaults of its own Mesa version (`driconf`) built in and reads no `drirc` file, so it behaves the same on every distribution. Up to release 20261207 the drivers read the system's `/usr/share/drirc.d` instead, which on SteamOS holds Mesa 26.1.2's file: the 26.3.1 drivers then ran without what Mesa 26.2 and 26.3 added. What this changes for games, and how to set an option for one game, is in [launch-options.md](launch-options.md#mesas-per-game-defaults).
 
@@ -38,16 +39,20 @@ When you run `./install.sh`, it checks your GPU's PCI device ID against the IDs 
 * **Xe2:** Lunar Lake `0x6420`, `0x64A0`, `0x64B0` and Battlemage `0xE202`, `0xE209`, `0xE20B`–`0xE20D`, `0xE210`–`0xE212`, `0xE215`, `0xE216`, `0xE220`–`0xE223`, the IDs Mesa 26.3 lists.
 
 Then `install.sh` selects the session mode automatically:
-* **`stock` mode (default on Xe3 and Xe2):** Sets `MESA=stock-26.3.1` and `VK_ADD_LAYER_PATH=<package>/layer` in `~/.config/environment.d/50-xess-xmx.conf`. It also sets `VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx`, `XMX_LAYER_HELPER`, and `XMX_IGC_DIR` there. On Xe2, an unpatched driver runs every thread with 128 GRF, because nothing turns on Large GRF Mode. So the layer compiles every kernel for 128 GRF there. An offline compile of all 337 XeSS SIMD16 kernel bodies at 128 GRF for Battlemage and Lunar Lake needed no spilling. It cost about 0.6% more instructions on average, and 5–9% in a few convolution kernels. **Xe2 stock mode has not been tested on real Xe2 hardware yet**; if XeSS misbehaves there, use `XMX_DRIVER=patched ./install.sh` and report it.
+* **`perf` mode (default on Xe3):** Sets `MESA=perf-26.3.1` in `~/.config/environment.d/50-xess-xmx.conf` and the same layer variables as `stock` mode below. The session runs on Mesa 26.3.1 with the performance series, and `VK_LAYER_XESS_xmx` runs the kernels at 128 GRF as in `stock` mode. The first start of each game in this mode compiles its shaders again, with the longer loading or the stutter of a first start: the series compiles them differently, and the driver never loads a shader that another build or another setting compiled. In a machine that also has an Xe2 GPU of the list, and with a package that has no `lib/mesa-perf-<version>/`, the session uses `stock` mode.
+* **`stock` mode (default on Xe2):** Sets `MESA=stock-26.3.1` and `VK_ADD_LAYER_PATH=<package>/layer` in `~/.config/environment.d/50-xess-xmx.conf`. It also sets `VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx`, `XMX_LAYER_HELPER`, and `XMX_IGC_DIR` there. On Xe2, an unpatched driver runs every thread with 128 GRF, because nothing turns on Large GRF Mode. So the layer compiles every kernel for 128 GRF there. An offline compile of all 337 XeSS SIMD16 kernel bodies at 128 GRF for Battlemage and Lunar Lake needed no spilling. It cost about 0.6% more instructions on average, and 5–9% in a few convolution kernels. **Xe2 stock mode has not been tested on real Xe2 hardware yet**; if XeSS misbehaves there, use `XMX_DRIVER=patched ./install.sh` and report it.
 * **`patched` mode (default on Xe-HPG and any other PCI ID):** Leaves `MESA` unset in the session environment so `lib/libvulkan_intel.so` loads the patched driver named in `lib/active` (`26.3.1` by default). On Xe2 it runs the kernels with their own 256 GRF (`patches/0003`). There the layer leaves Vulkan XeSS games to the patched driver as well.
 
 To override the automatic choice and save it in `run/driver-mode` for future runs of `install.sh`, run one of the following and then **log out and back in** (or reboot):
 
 ```bash
+XMX_DRIVER=perf ./install.sh      # use perf-26.3.1 + VK_LAYER_XESS_xmx (the default on Xe3; untested on real Xe2 hardware)
 XMX_DRIVER=patched ./install.sh   # use the patched driver named in lib/active for the whole session
 XMX_DRIVER=stock ./install.sh     # use stock-26.3.1 + VK_LAYER_XESS_xmx (on a GPU other than the Xe3 / Xe2 IDs above the layer declines its self-test and XeSS runs on DP4a)
 XMX_DRIVER=auto ./install.sh      # remove run/driver-mode and return to the automatic choice by GPU
 ```
+
+A mode chosen this way stays through later runs of `install.sh` and through updates of the package: a session that was set to `stock` on Xe3 keeps the unpatched driver until `XMX_DRIVER=auto` or `XMX_DRIVER=perf`.
 
 ### 2. Switching the Default Patched Driver (`tools/switch-driver.sh`)
 
@@ -63,16 +68,20 @@ A version prefix (`26.1`, `26.3`, `26.1.2`) is enough: the script picks an exact
 
 Switching with `tools/switch-driver.sh` takes effect at the next game start—no re-login is needed. Running games keep the driver they already loaded.
 
-*(Note: on Xe3 and Xe2 in the default `stock` mode, `~/.config/environment.d/50-xess-xmx.conf` exports `MESA=stock-26.3.1`, which overrides `lib/active`. There, either set `MESA=` per game below or switch the session to `XMX_DRIVER=patched ./install.sh` first.)*
+*(Note: in `perf` and `stock` mode, the defaults on Xe3 and Xe2, `~/.config/environment.d/50-xess-xmx.conf` exports `MESA=perf-26.3.1` or `MESA=stock-26.3.1`, which overrides `lib/active`. There, either set `MESA=` per game below or switch the session to `XMX_DRIVER=patched ./install.sh` first. `tools/switch-driver.sh` lists those two drivers too, but does not make one of them the default of a patched session: without the layer they run no kernel.)*
 
 ### 3. Per-Game Driver Choice (`MESA` and `INTEL_DEBUG`)
 
-To pick a patched driver for a single game, put `MESA=<version>` in its Steam launch options (**Properties → General → Launch options**). This takes effect on the next game start without logging out and overrides both `lib/active` and the session's `MESA`:
+To pick a driver for a single game, put `MESA=<name>` in its Steam launch options (**Properties → General → Launch options**). This takes effect on the next game start without logging out and overrides both `lib/active` and the session's `MESA`:
 
 ```text
 MESA=26.1 %command%   # run this game on the patched Mesa 26.1.2 driver
 MESA=26.3 %command%   # run this game on the patched Mesa 26.3.1 driver
+MESA=stock-26.3.1 %command%   # run this game on the unpatched Mesa 26.3.1 driver (no performance series)
+MESA=perf-26.3.1 %command%    # run this game on Mesa 26.3.1 with the performance series
 ```
+
+The last two need the layer, which a `perf` or `stock` session loads for every game; in a `patched` session they leave XeSS on DP4a.
 
 When `MESA` is set, `lib/libvulkan_intel.so` prints `xess-xmx: using the Mesa <version> driver` to the game's standard error (`PROTON_LOG=1`). If no matching driver exists in `lib/`, it prints `xess-xmx: MESA=...: no such driver in ..., using the default` and loads the default driver.
 
@@ -83,6 +92,30 @@ INTEL_DEBUG=no-jay %command%
 ```
 
 To run one game on your distribution's own unpatched system Mesa ANV instead of any driver in `lib/`, use `/path/to/package/xmx-stock.sh %command%` ([install.md](install.md), [launch-options.md](launch-options.md)).
+
+---
+
+## The Performance Series (`perf` Mode)
+
+Mesa 26.3.1 with the performance series is the unpatched build with `patches/mesa-26.3-perf/` on top: 25 patches of this project, not part of Mesa, that change how the driver compiles the shaders of a D3D12 game (a game that runs on vkd3d-proton). The game draws the same pictures; its shaders take less GPU time. [patches/mesa-26.3-perf/README.md](../patches/mesa-26.3-perf/README.md) lists every patch, where it comes from and how it was checked.
+
+**Measured 2026-12-08, Wuthering Waves, XeSS SR + FG 4x, Arc B390** (ONEXPLAYER 3, SteamOS; a test build of the same changes, each turned on by its variable, against that build without them, which did not promote the constants: see the first row): together with the layer's three modes ([launch-options.md](launch-options.md#what-is-on-by-default)), the whole set took 3.2% (at night) to 5.1% (by day) less GPU time per present. The spot runs above the panel's refresh rate at 4x, so these runs show GPU time, not more displayed frames.
+
+| On by default | What it does | Measured (as above) | To turn it off |
+|---|---|---|---|
+| The game's constants handed over with the draw | A D3D12 shader reads its constant buffers through pointers. Mesa 26.3 can hand the constants a shader reads to it together with the draw, so that the shader does not fetch them from memory. Mesa 26.3.1 turns that on for vkd3d-proton by itself (its own driconf defaults, which every driver of the package carries, the unpatched one too). The series refines it: fewer constants are handed over where their registers would cost the shader threads, the ranges handed over are the ones that save the most reads, and the rest is read in blocks of 64 bytes, once, ahead of the branches that use it | 2.2% less GPU time in the game's graphics pipelines; 5 to 7.6% less per call in the game's largest compute shader. No more frames a second at that spot. Measured against no promotion at all (the drivers read SteamOS's driconf files then); against the unpatched driver as it is now, which promotes by itself, only the refinements are the series' own, and they were not measured by themselves | `anv_promote_cbv_to_push_buffers=false %command%`; one refinement: `anv_push_pointer_keep_threads=false`, `anv_push_pointer_optimal_ranges=false`, `anv_push_pointer_block_loads=false` or `anv_push_pointer_hoist_loads=false` |
+| Shorter code for packing (`pack`) and for index arithmetic (`idx`) | Rewrites in the compiler that give the same result for every input: a quantise-and-pack sequence becomes one xor, and three patterns of index arithmetic lose an instruction or a register | `pack`: 6.1% less per call in the largest pass of XeSS frame generation that Mesa compiles. `idx` was on in every run of the whole set and was not measured by itself | `INTEL_SHADER_TUNE=all:idx:vrtretry %command%` (without `pack`), `INTEL_SHADER_TUNE=all:vrtretry:pack %command%` (without `idx`) |
+| One more compile for a smaller register file (`vrtretry`) | On Xe3 a shader that needs fewer registers runs on more threads at once. Where a second compile for the next smaller register file fits without spilling, and the compiler's own estimate calls it faster, that one is kept | On in every run of the whole set; not measured by itself | `INTEL_SHADER_TUNE=all:idx:pack %command%` |
+| No 32-wide variant for fragment shaders with several render targets | Mesa compiles a fragment shader for 16 and for 32 pixels at a time. For a shader that writes more than one colour target only the 16-wide one is made | 6.4% less GPU time in the pipelines of that kind | `INTEL_JAY_NO_SIMD32_MRT=0 %command%` |
+
+* **Only for vkd3d-proton, on Xe3 and Xe2.** The defaults hold for a program whose Vulkan engine name is `vkd3d`, where Mesa's compiler Jay compiles the shaders (not with `INTEL_DEBUG=no-jay`). DXVK, native Vulkan games, launchers and the desktop compile as on the unpatched driver, and so does every program on another GPU generation.
+* **The whole series off.** For one game: `MESA=stock-26.3.1 %command%` runs it on the unpatched driver; `anv_shader_tune_defaults=false anv_promote_cbv_to_push_buffers=false %command%` keeps the driver and makes it compile as the unpatched one does with `anv_promote_cbv_to_push_buffers=false` (the first turns the two code generation rows and the rule for several render targets off, the second the constants, Mesa's own promotion included, which the unpatched driver has on). For the session: `XMX_DRIVER=stock ./install.sh`, then log out and in.
+* **`INTEL_SHADER_TUNE` replaces the default list**, it does not add to it: name the options to keep. `INTEL_SHADER_TUNE=off` is none of them.
+* **A changed switch compiles the game's shaders again once.** Each setting, and each build of the driver, has its own entries in Mesa's shader cache and in vkd3d-proton's. Going back finds the old entries.
+* **Compile time.** The series makes the compiler work more: the offline suite of this project (1888 pipelines of one game) took 11% (73.7 s against 66.5 s of user time; release builds, three runs each) more CPU time to compile with the series on.
+* **Reads ahead of the shader.** The constants part makes the GPU read constant buffer memory before the shader would, and bytes next to the ones it reads. That is done only while the device has a scratch page (Mesa's default on these GPUs; a read of unmapped memory returns zeros there), and the part is not a default without one (`anv_enable_scratch_page=false`).
+* **What the driver says.** With `ANV_PERF_LOG=1 %command%`, and whenever one of the variables above is set, the driver prints one line on the game's standard error (`PROTON_LOG=1`) for each Vulkan instance that finds the GPU: `anv perf: engine vkd3d: INTEL_SHADER_TUNE=all:idx:vrtretry:pack (default) INTEL_JAY_NO_SIMD32_MRT=1 (default) anv_promote_cbv_to_push_buffers=true ... scratch_page=true jay=true`.
+* **Not measured:** any other game; real Xe2 hardware (the defaults hold there too when the driver is chosen with `XMX_DRIVER=perf`, but two of the refinements exist for Xe3 only, and offline a few more shaders spill registers on Xe2 with the series than without); task, mesh and ray tracing shaders, which the series compiles as before. The patched drivers do not have the series.
 
 ---
 
@@ -99,12 +132,12 @@ To prevent this, `install.sh` enables the systemd user unit `xess-xmx-check.serv
 2. **Cleans stale cached `.cmk` kernels:**
    Computes the current compiler toolchain generation hashes for the patched drivers and stores them in `~/.cache/xess-xmx/kernel-gens`. If an update changed the toolchain generation, it removes the patched drivers' old `*_*_<old_gen>.cmk` files from `~/.cache/xess-xmx/kernels/` (the layer's `.cml` files are not removed; new ones get new names).
 3. **Verifies that the driver loads and finds the GPU:**
-   * Checks that `run/intel_icd.json` and the library it points to exist (and in `stock` mode, that `layer/libVkLayer_xess_xmx.so` exists).
-   * Loads the active driver (`lib/mesa-<active>/libvulkan_intel.so` in patched mode, or `lib/mesa-stock-<version>/libvulkan_intel.so` in stock mode) in Python with `RTLD_NOW` so every dynamic symbol must resolve.
+   * Checks that `run/intel_icd.json` and the library it points to exist (and in `perf` and `stock` mode, that `layer/libVkLayer_xess_xmx.so` exists).
+   * Loads the active driver (`lib/mesa-<active>/libvulkan_intel.so` in patched mode, `lib/mesa-perf-<version>/libvulkan_intel.so` in perf mode, or `lib/mesa-stock-<version>/libvulkan_intel.so` in stock mode) in Python with `RTLD_NOW` so every dynamic symbol must resolve.
    * Runs `vulkaninfo --summary` (if `vulkaninfo` is installed) with `VK_DRIVER_FILES` set to the package's ICD and checks that `deviceName` is found.
 4. **Switches or falls back on failure:**
    * **In `patched` mode:** If the active patched driver fails to load or enumerate the GPU, `session-check.sh` switches to the other patched driver of the package (`lib/mesa-26.1.2/` or `lib/mesa-26.3.1/`) via `tools/switch-driver.sh`. If it passes, it becomes the new default in `lib/active` automatically; if none loads, the session falls back to the system's drivers.
-   * **In `stock` mode, when no patched driver loads, or when the package folder was deleted or moved without running `uninstall.sh`:** The script falls back to the system's drivers. To do so, it overwrites `VK_DRIVER_FILES` in the user systemd environment with the system's stock Vulkan ICDs (`/usr/share/vulkan/icd.d/*.json`, etc.). It also clears `VKD3D_DISABLE_EXTENSIONS`, `ANV_CM_KERNEL_DIR`, and `ANV_CM_HELPER`. It clears `MESA`, `VK_ADD_LAYER_PATH`, and `VK_LOADER_LAYERS_ENABLE` only when they were set, that is in `stock` mode. Your session and games start normally on the system's stock Intel driver, and the shim's self-test puts XeSS on its generic DP4a path.
+   * **In `perf` or `stock` mode, when no patched driver loads, or when the package folder was deleted or moved without running `uninstall.sh`:** The script falls back to the system's drivers. To do so, it overwrites `VK_DRIVER_FILES` in the user systemd environment with the system's stock Vulkan ICDs (`/usr/share/vulkan/icd.d/*.json`, etc.). It also clears `VKD3D_DISABLE_EXTENSIONS`, `ANV_CM_KERNEL_DIR`, and `ANV_CM_HELPER`. It clears `MESA`, `VK_ADD_LAYER_PATH`, and `VK_LOADER_LAYERS_ENABLE` only when they were set, that is in `perf` and `stock` mode. Your session and games start normally on the system's stock Intel driver, and the shim's self-test puts XeSS on its generic DP4a path.
 
 ### Checking Driver Status
 
@@ -125,7 +158,7 @@ You can also run the check manually without changing the session environment (th
 
 ## Rebuilding a Driver After a System Update
 
-If a system update (such as a new SteamOS update) breaks the prebuilt drivers in the archive—or if your distribution ships `libwayland-client` older than 1.24 (Debian 13, Ubuntu 24.04)—use `tools/rebuild-driver.sh` to build a patched driver against your system's libraries. On Xe3 and Xe2 in `stock` mode (the default there), the rebuilt patched driver is used only after you switch the session to it with `XMX_DRIVER=patched ./install.sh` and log in again.
+If a system update (such as a new SteamOS update) breaks the prebuilt drivers in the archive—or if your distribution ships `libwayland-client` older than 1.24 (Debian 13, Ubuntu 24.04)—use `tools/rebuild-driver.sh` to build a patched driver against your system's libraries. In `perf` and `stock` mode (the defaults on Xe3 and Xe2), the rebuilt patched driver is used only after you switch the session to it with `XMX_DRIVER=patched ./install.sh` and log in again. The script builds the patched drivers only; the two drivers that go with the layer are built the way CI builds them ([dev/building.md](dev/building.md)).
 
 ### What `tools/rebuild-driver.sh` Does
 
