@@ -3,8 +3,9 @@
 # stock, perf, the choice by GPU, again, as the watcher), tools/switch-driver.sh, tools/session-check.sh and its copy
 # outside the package,
 # enable.sh / disable.sh / xmx-launch.sh, xmx-stock.sh, tools/fsr-fg.sh and uninstall.sh.
-# The sandbox is a temporary folder with a made-up HOME, a Steam tree (two libraries, three Protons, four prefixes, two
-# games) and a package made of this tree's scripts plus stand-ins for the binaries. systemctl, vulkaninfo, pgrep and
+# The sandbox is a temporary folder with a made-up HOME, a Steam tree (two libraries, three Protons, prefixes as Proton
+# Experimental, proton-cachyos and Proton 11.0 leave them, two games) and a package made of this tree's scripts plus
+# stand-ins for the binaries. systemctl, vulkaninfo, pgrep and
 # curl are stubs that log their calls: nothing outside the folder is changed, and no network, GPU or root is needed
 # (a C compiler is: the stand-in drivers are real, empty shared objects, so that the driver check can load them).
 # At the end the Steam libraries must be, file for file, what they would be had the package never been installed.
@@ -103,13 +104,18 @@ export PATH="$S/bin:$PATH"
 
 # ---- Steam: the main library and a second one. Protons: one with its own igdext64.dll, one without (and with the
 # user's own user_settings.py), one in compatibilitytools.d. Prefixes: 111 with a stock igdext64.dll, 222 (second
-# library) with "DriverStore" and somebody else's ControlLib.dll, 333 without the driver store folder
+# library) with "DriverStore" and somebody else's ControlLib.dll, 333 as Proton 11.0 leaves one (the driver store of
+# Proton's template, with Wine's own drivers, and no igd_faux.inf_1 folder), 444 still being made (no driver store yet)
 IGD=files/lib/wine/igdext/x86_64-windows
 FAUX=drive_c/windows/system32/driverstore/filerepository/igd_faux.inf_1
+WINEINF=drive_c/windows/system32/driverstore/filerepository/winebus.inf_1
+MARK=.made-by-xess-xmx
 mkdir -p "$ST/steamapps/common/Proton 10.0/$IGD" "$ST/steamapps/common/Proton 11.0" "$ST/compatibilitytools.d/GE-Proton10-20/$IGD" \
   "$ST/steamapps/compatdata/111/pfx/$FAUX" "$ST/steamapps/compatdata/111/pfx/drive_c/igdext_kernels" \
   "$L2/steamapps/compatdata/222/pfx/drive_c/windows/system32/DriverStore/FileRepository/igd_faux.inf_1" \
-  "$ST/steamapps/compatdata/333/pfx/drive_c/windows/system32" "$L2/steamapps/common/Game Two/bin" "$L2/steamapps/common/Game [3] x*y/bin"
+  "$ST/steamapps/compatdata/333/pfx/$WINEINF" "$ST/steamapps/compatdata/444/pfx/drive_c/windows/system32" \
+  "$L2/steamapps/common/Game Two/bin" "$L2/steamapps/common/Game [3] x*y/bin"
+echo "Wine's winebus.inf" > "$ST/steamapps/compatdata/333/pfx/$WINEINF/winebus.inf"
 printf '"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"%s"\n\t}\n\t"1"\n\t{\n\t\t"path"\t\t"%s"\n\t}\n}\n' "$ST" "$L2" > "$ST/steamapps/libraryfolders.vdf"
 touch "$ST/steam.sh" "$ST/steamapps/common/Proton 10.0/proton" "$ST/steamapps/common/Proton 11.0/proton" "$ST/compatibilitytools.d/GE-Proton10-20/proton"
 echo "stock igdext of Proton 10" > "$ST/steamapps/common/Proton 10.0/$IGD/igdext64.dll"
@@ -130,6 +136,7 @@ mkdir "$S/ref" && cp -a "$ST" "$S/ref/Steam" && cp -a "$L2" "$S/ref/lib2"
 rm -rf "$S/ref/Steam/steamapps/compatdata/111/pfx/drive_c/igdext_kernels"
 P10="$ST/steamapps/common/Proton 10.0"; GE="$ST/compatibilitytools.d/GE-Proton10-20"
 P111="$ST/steamapps/compatdata/111/pfx"; P222="$L2/steamapps/compatdata/222/pfx"; P333="$ST/steamapps/compatdata/333/pfx"
+P444="$ST/steamapps/compatdata/444/pfx"; P555="$L2/steamapps/compatdata/555/pfx"
 ENVF="$HOME/.config/environment.d/50-xess-xmx.conf"; UNITS="$HOME/.config/systemd/user"; O="$S/out"; mkdir "$O"
 tree_state() { ( cd "$S" && find home/.local home/.config lib2 \( -type f -o -type l \) -exec sha256sum {} + 2>/dev/null | sort -k2 ); }
 
@@ -156,7 +163,14 @@ ok "prefix 111: the marker set aside for XESS_HEAP=1 gone" test ! -e "$P111/driv
 ok "prefix 222 (DriverStore): shim in" cmp "$PKG/igdext64.dll" "$P222/drive_c/windows/system32/DriverStore/FileRepository/igd_faux.inf_1/igdext64.dll"
 ok "prefix 222: no second driver store folder made" test ! -e "$P222/drive_c/windows/system32/driverstore"
 ok "prefix 222: somebody else's ControlLib.dll stays" is "$P222/drive_c/windows/system32/ControlLib.dll" "somebody else's ControlLib"
-ok "prefix 333: no driver store folder made" test ! -e "$P333/drive_c/windows/system32/driverstore"
+ok "prefix 111: Proton's folder not marked as the package's" test ! -e "$P111/$FAUX/$MARK"
+ok "prefix 222: Proton's folder not marked as the package's" test ! -e "$P222/drive_c/windows/system32/DriverStore/FileRepository/igd_faux.inf_1/$MARK"
+ok "prefix 333 (Proton 11.0): folder made, shim in" cmp "$PKG/igdext64.dll" "$P333/$FAUX/igdext64.dll"
+ok "prefix 333: the folder marked as the package's" test -f "$P333/$FAUX/$MARK"
+ok "prefix 333: ControlLib.dll in" cmp "$PKG/ControlLib.dll" "$P333/drive_c/windows/system32/ControlLib.dll"
+ok "prefix 333: Wine's drivers stay" is "$P333/$WINEINF/winebus.inf" "Wine's winebus.inf"
+ok "prefix 444 (still being made): no driver store made" test ! -e "$P444/drive_c/windows/system32/driverstore"
+ok "prefix 444: no ControlLib.dll yet" test ! -e "$P444/drive_c/windows/system32/ControlLib.dll"
 for p in "$P10" "$ST/steamapps/common/Proton 11.0" "$GE"; do
   ok "hook in ${p##*/}" has "$p/user_settings.py" "xess-xmx proton hook"
 done
@@ -324,17 +338,35 @@ ok "session check copy, package gone: the session goes on" run "$O/stub3" bash "
 ok "session check copy, package gone: the system's drivers" grep -q "^systemctl --user set-environment VK_DRIVER_FILES=.* MESA= VK_ADD_LAYER_PATH= VK_LOADER_LAYERS_ENABLE=\$" "$CALLS"
 mv "$PKG.gone" "$PKG"
 
-# ---- 6. the watcher's run: a Proton update brought its own igdext64.dll back, a prefix got its driver store folder
+# ---- 6. the watcher's run: a Proton update brought its own igdext64.dll back, prefix 444 has its driver store now
+# (made by Proton 11.0: no igd_faux.inf_1 folder), and a new prefix 555 of the second library has the folder (made by
+# Proton Experimental: the folder without the file)
+wine_inf() { mkdir -p "$1/$WINEINF" && echo "Wine's winebus.inf" > "$1/$WINEINF/winebus.inf"; }   # <pfx>: Proton's template
 for t in "$ST" "$S/ref/Steam"; do
   echo "stock igdext of Proton 10, updated" > "$t/steamapps/common/Proton 10.0/$IGD/igdext64.dll"
-  mkdir -p "$t/steamapps/compatdata/333/pfx/$FAUX"
+  wine_inf "$t/steamapps/compatdata/444/pfx"
 done
+mkdir -p "$P555/$FAUX" "$S/ref/lib2/steamapps/compatdata/555/pfx/$FAUX"
 ok "install.sh as the watcher" run "$O/watch" env XMX_NO_ENV=1 XMX_WAIT_PREFIX=1 bash "$PKG/install.sh"
 ok "watcher: shim back in Proton 10" cmp "$PKG/igdext64.dll" "$P10/$IGD/igdext64.dll"
 ok "watcher: the new original kept" is "$P10/$IGD/igdext64.dll.stock" "stock igdext of Proton 10, updated"
-ok "watcher: shim in the new prefix" cmp "$PKG/igdext64.dll" "$P333/$FAUX/igdext64.dll"
-ok "watcher: ControlLib.dll in the new prefix" cmp "$PKG/ControlLib.dll" "$P333/drive_c/windows/system32/ControlLib.dll"
+ok "watcher: prefix 444 (Proton 11.0): folder made, shim in" cmp "$PKG/igdext64.dll" "$P444/$FAUX/igdext64.dll"
+ok "watcher: prefix 444: the folder marked as the package's" test -f "$P444/$FAUX/$MARK"
+ok "watcher: prefix 444: ControlLib.dll in" cmp "$PKG/ControlLib.dll" "$P444/drive_c/windows/system32/ControlLib.dll"
+ok "watcher: prefix 555 (Proton's folder): shim in" cmp "$PKG/igdext64.dll" "$P555/$FAUX/igdext64.dll"
+ok "watcher: prefix 555: Proton's folder not marked" test ! -e "$P555/$FAUX/$MARK"
+ok "watcher: prefix 555: ControlLib.dll in" cmp "$PKG/ControlLib.dll" "$P555/drive_c/windows/system32/ControlLib.dll"
 ok "watcher: the environment file is not written" cmp "$O/env1" "$ENVF"
+# the watcher waiting: a prefix whose driver store appears after the first pass gets the folder from the poll
+P666="$ST/steamapps/compatdata/666/pfx"
+mkdir -p "$P666/drive_c/windows/system32" "$S/ref/Steam/steamapps/compatdata/666/pfx/drive_c/windows/system32"
+env XMX_NO_ENV=1 XMX_WAIT_PREFIX=4 bash "$PKG/install.sh" > "$O/watch2" 2>&1 < /dev/null &
+sleep 1
+wine_inf "$P666"; wine_inf "$S/ref/Steam/steamapps/compatdata/666/pfx"
+ok "install.sh as the watcher, waiting" wait $!
+ok "watcher, waiting: folder made in the new prefix, shim in" cmp "$PKG/igdext64.dll" "$P666/$FAUX/igdext64.dll"
+ok "watcher, waiting: the folder marked as the package's" test -f "$P666/$FAUX/$MARK"
+ok "watcher, waiting: ControlLib.dll in" cmp "$PKG/ControlLib.dll" "$P666/drive_c/windows/system32/ControlLib.dll"
 
 # ---- 7. per game: enable.sh, xmx-launch.sh, disable.sh, on a prefix of another launcher
 OTHER="$S/other/pfx"; CONF="$S/other/launch.conf"; mkdir -p "$OTHER/drive_c/windows/system32"
@@ -414,6 +446,11 @@ ok "uninstall: environment file gone" test ! -e "$ENVF"
 ok "uninstall: units gone" test -z "$(ls "$UNITS" 2>/dev/null)"
 ok "uninstall: session check copy gone" test ! -e "$HOME/.config/xess-xmx"
 ok "uninstall: session variables dropped" grep -q "^systemctl --user unset-environment VK_DRIVER_FILES " "$CALLS"
+for id in 333 444 666; do
+  p="$ST/steamapps/compatdata/$id/pfx"
+  ok "uninstall: the folder made in prefix $id gone, Wine's drivers there" test ! -e "$p/$FAUX" -a -f "$p/$WINEINF/winebus.inf"
+done
+ok "uninstall: Proton's folders stay (prefixes 111, 222, 555)" test -d "$P111/$FAUX" -a -d "$P222/drive_c/windows/system32/DriverStore/FileRepository/igd_faux.inf_1" -a -d "$P555/$FAUX"
 ok "uninstall: main library untouched by the package" diff -r "$ST" "$S/ref/Steam"
 ok "uninstall: second library untouched by the package" diff -r "$L2" "$S/ref/lib2"
 ok "uninstall.sh again" run "$O/uninstall2" bash "$PKG/uninstall.sh"

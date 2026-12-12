@@ -4,8 +4,8 @@
 # install plus the libraries listed in steamapps/libraryfolders.vdf (SD card, second disk). Sourced or executed.
 #   steam_libraries [steam dir]      default: steam_root
 # Sourced, it also provides what the scripts of the package share: steam_root, steam_prefix_of, prefix_shim_dirs,
-# xmx_icd_json, xmx_driver_files, and the constants and tests at the end (XMX_VKD3D_OFF, XMX_ALT_EXT, XMX_SYSTOOLS,
-# xmx_have_compiler, xmx_is_shim, xmx_is_controllib).
+# xmx_icd_json, xmx_driver_files, and the constants and tests at the end (XMX_VKD3D_OFF, XMX_ALT_EXT, XMX_FAUX_MARK,
+# XMX_SYSTOOLS, xmx_have_compiler, xmx_is_shim, xmx_is_controllib).
 # The Steam install folder: $STEAM_DIR, else the first that exists of ~/.local/share/Steam (Valve's installer,
 # SteamOS, Arch), ~/.steam/steam and ~/.steam/root (links every Steam client keeps; Debian's and Ubuntu's steam package
 # installs to ~/.steam/debian-installation), with links resolved, so it matches the paths in libraryfolders.vdf
@@ -89,6 +89,9 @@ xmx_driver_files() {
 XMX_VKD3D_OFF=VK_EXT_descriptor_buffer,VK_EXT_descriptor_heap,VK_KHR_present_wait2
 # the prefix folder that holds the shim, as XeSS sees it (INTC_ALT_DRIVER_EXTENSIONS_PATH)
 XMX_ALT_EXT='C:\windows\system32\driverstore\filerepository\igd_faux.inf_1'
+# the mark install.sh leaves in that folder where it made the folder itself (no Proton made one: Proton 11.0), so that
+# uninstall.sh removes it again
+XMX_FAUX_MARK=.made-by-xess-xmx
 # Protons installed by a distribution package (CachyOS: proton-cachyos) - usually only root can write there
 XMX_SYSTOOLS="/usr/share/steam/compatibilitytools.d /usr/local/share/steam/compatibilitytools.d"
 # true when the package folder has its compiler bundle (tools/get-igc.sh)

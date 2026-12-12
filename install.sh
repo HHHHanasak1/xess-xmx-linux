@@ -8,16 +8,16 @@
 #      gets the package's ANV as its Vulkan ICD (the session's driver, below) and the kernel path; no per-game launch
 #      options needed any more
 #   3. the shim igdext64.dll goes into every Proton that bundles its own igdext (Proton Experimental copies that file
-#      into the prefix at each launch) and into every existing prefix that already has the igd_faux driver store;
-#      ControlLib.dll (XESS_FG) goes into those prefixes, and the launch-option hook (user_settings.py, which runs
-#      tools/proton-hook.py) into every Proton
+#      into the prefix at each launch) and into the igd_faux driver store folder of every existing prefix, which is
+#      made here where no Proton made one (Proton 11.0 makes none); ControlLib.dll (XESS_FG) goes into every prefix,
+#      and the launch-option hook (user_settings.py, which runs tools/proton-hook.py) into every Proton
 #   4. a user path unit re-installs them whenever a Proton update replaces its bundled copy or a new prefix appears
 #   5. a user unit checks before each graphical session that the driver still loads (tools/session-check.sh)
 # Re-run after Steam installs a new Proton or after a game created a new prefix. uninstall.sh reverts everything.
 # Environment: XMX_NO_ENV=1 skips step 2 and the session check (keep using enable.sh / launch options per game).
 #   XMX_WAIT_PREFIX=<seconds> is how the watcher (step 4) runs this script: no downloads, the shim pass repeated cheaply
-#   for that long (a new prefix gets its driver store folder a few seconds after it appears, Steam may still be
-#   writing a Proton update), nothing else touched.
+#   for that long (a new prefix gets its driver store a few seconds after it appears, Steam may still be writing a
+#   Proton update), nothing else touched.
 #   The session's driver: on Xe3 (Panther Lake, Wildcat Lake) the package's Mesa 26.3 ANV with the performance
 #   series (lib/mesa-perf-<version>/, picked with MESA=perf-<version>: Mesa without the XMX patches and with
 #   patches/mesa-26.3-perf/, which compiles the shaders of D3D12 games differently) and the Vulkan layer
@@ -278,10 +278,11 @@ install_controllib() { # <prefix system32>: ControlLib.dll, the stand-in for Int
   cmp -s "$PKG/ControlLib.dll" "$s" && return
   cp "$PKG/ControlLib.dll" "$s" && n=$((n + 1)) && echo "   ControlLib.dll -> $s"
 }
-shim_pass() { # every Proton that bundles the library, and every prefix that has the driver store folder.
+shim_pass() { # every Proton that bundles the library, and every prefix.
   # With "poll": the same places, but each file is read (cmp) or written only when a bash test says it must be - the
   # watcher's loop below asks this every few seconds, and a full pass forks several times per Proton and prefix
   local poll=${1:-} f d lib s
+  local -a dirs repo
   # Protons: Valve's in every library, the user's own (compatibilitytools.d), a distribution's (XMX_SYSTOOLS). The hook goes
   # into every Proton, also one without its own igdext (Proton 11.0): the launch options work the same there
   while IFS= read -r lib; do
@@ -300,22 +301,33 @@ shim_pass() { # every Proton that bundles the library, and every prefix that has
       [ -z "$poll" ] || [ ! -f "$d/user_settings.py" ] && install_hook "${d%/}"
     done
   done
-  # prefixes in every library (a new one has the folder a few seconds after compatdata/<id> appears, without the
-  # file; Proton Experimental copies its own igdext64.dll over ours at each launch). Any case: Wine finds a file
-  # case-insensitively, and a prefix can hold both "driverstore" and "DriverStore" (proton-cachyos makes the latter,
-  # with its own igdext64.dll); the shim goes into each, whichever Wine picks. The brackets make bash glob those
-  # components, nocaseglob applies only to globbed ones
-  shopt -s nocaseglob
+  # prefixes in every library: the shim into the driver store folder igd_faux.inf_1, ControlLib.dll into system32.
+  # Any case: Wine finds a file case-insensitively, and a prefix can hold both "driverstore" and "DriverStore"
+  # (proton-cachyos makes the latter, with its own igdext64.dll); the shim goes into each, whichever Wine picks. The
+  # brackets make bash glob those components, nocaseglob applies only to globbed ones.
+  # Proton Experimental makes the folder at each launch (a new prefix has it a few seconds after compatdata/<id>
+  # appears, without the file) and copies its own igdext64.dll over ours. Proton 11.0 has no Intel driver store and
+  # makes none: the folder is made here, in the driverstore/filerepository that every prefix has from Proton's
+  # template (Wine's own drivers are there), with the mark that tells uninstall.sh to remove it again; XeSS finds the
+  # shim there through INTC_ALT_DRIVER_EXTENSIONS_PATH. A prefix without that folder yet is still being made
+  shopt -s nocaseglob nullglob
   while IFS= read -r lib; do
-    for d in "$lib"/steamapps/compatdata/*/pfx/drive_c/windows/system32/[d]riverstore/[f]ilerepository/[i]gd_faux.inf_1; do
-      [ -d "$d" ] || continue
-      if [ ! -f "$d/igdext64.dll" ]; then put_shim "$d/igdext64.dll"
-      elif [ -z "$poll" ] || changed "$d/igdext64.dll"; then install_shim "$d/igdext64.dll"; fi
-      s=${d%/*/*/*}
+    for s in "$lib"/steamapps/compatdata/*/pfx/drive_c/windows/system32; do
+      dirs=("$s"/[d]riverstore/[f]ilerepository/[i]gd_faux.inf_1)
+      if [ ${#dirs[@]} = 0 ]; then
+        repo=("$s"/[d]riverstore/[f]ilerepository)
+        { [ ${#repo[@]} != 0 ] && mkdir "${repo[0]}/igd_faux.inf_1" 2>/dev/null; } || continue
+        : > "${repo[0]}/igd_faux.inf_1/$XMX_FAUX_MARK"
+        dirs=("${repo[0]}/igd_faux.inf_1")
+      fi
+      for d in "${dirs[@]}"; do
+        if [ ! -f "$d/igdext64.dll" ]; then put_shim "$d/igdext64.dll"
+        elif [ -z "$poll" ] || changed "$d/igdext64.dll"; then install_shim "$d/igdext64.dll"; fi
+      done
       [ -z "$poll" ] || { [ -f "$PKG/ControlLib.dll" ] && [ ! -f "$s/ControlLib.dll" ]; } && install_controllib "$s"
     done
   done <<< "$LIBS"
-  shopt -u nocaseglob
+  shopt -u nocaseglob nullglob
 }
 shim_pass
 echo "== shim: $n file(s) updated"
@@ -326,10 +338,10 @@ if [ -n "$READONLY" ] && [ "$MANUAL" = 1 ]; then
   echo "   (again after every update of that package):"
   printf '%s\n' "${READONLY#?}" | while IFS= read -r f; do echo "     sudo cp '$f' '$f.stock' && sudo cp '$SHIM' '$f'"; done
 fi
-# started by the watcher: keep looking for a while. A new prefix gets its driver store folder a few seconds after
+# started by the watcher: keep looking for a while. A new prefix gets its driver store a few seconds after
 # compatdata/<id> appears, and Steam may write a Proton update's files after the event that started this run - the path
 # unit does not report changes while its service is running, so they have to be picked up here. The poll costs no
-# forks; there is no telling when Steam is done, so the whole time is waited
+# forks (but where it makes a prefix's folder); there is no telling when Steam is done, so the whole time is waited
 if [ "$MANUAL" = 0 ]; then
   end=$(( SECONDS + XMX_WAIT_PREFIX ))
   while [ "$SECONDS" -lt "$end" ]; do
