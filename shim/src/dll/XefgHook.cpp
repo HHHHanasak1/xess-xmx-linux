@@ -5,6 +5,8 @@
 // generation is on, and the swap chain it hands the game (XefgAnswers.cpp).
 #include "XellHook.h"
 #include "FgLatency.h"
+#include <d3d12.h>
+#include <dxgi1_6.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -156,8 +158,11 @@ typedef int32_t (*PFN_XefgD3D12Props)(void* ctx, const void* init, uint32_t w, u
 typedef int32_t (*PFN_XefgBuild)(void* ctx, void* lib, uint8_t blocking, uint32_t flags);
 static PFN_XefgD3D12Props g_fgD3D12Props; static PFN_XefgBuild g_fgBuild;
 
+static void XefgIntelVendor(void* device);
+
 static int32_t Hook_XefgCreate(void* dev, void** ctx)
 {
+    XefgIntelVendor(dev);   // before XeSS-FG looks at the vendor, inside the creation
     int32_t r = g_fgCreate(dev, ctx);
     FLog("xefgSwapChainD3D12CreateContext -> %d ctx %p", r, ctx ? *ctx : nullptr);
     if (r == 0 && ctx && *ctx)
@@ -378,6 +383,97 @@ static int32_t Hook_XefgSetEnabled(void* ctx, uint32_t enable)
     return r;
 }
 
+// An Intel GPU that DXVK reports with another vendor id. Proton 11.0's DXVK (2.7.1) reports an Intel GPU as AMD's
+// (0x1002) to a process that has libxess loaded when it creates a DXGI factory (its log: "Detected XeSS usage, hiding
+// Intel GPU Vendor"; dxgi.hideIntelGpu does not change that), for example Death Stranding 2, which loads XeSS at its
+// start. XeSS-FG reads the vendor from the DXGI adapter description when it creates a context, and without 0x8086 it
+// never asks Intel's Control Library (ControlLib.dll) for its frame generation override: 2x at most, whatever XESS_FG
+// says. So the adapter's GetDesc* answer XeSS-FG and XeLL, and only them, with 0x8086 when the description is Intel's;
+// the game keeps seeing what DXVK reports. The frame generation DLL does the same on the FSR routes (ffxfg,
+// FFX_XEFG_VENDOR). Only with XESS_FG and a libxess_fg.dll 1.3 or newer: XeSS-FG 1.1.0.19 (Cyberpunk 2077's own)
+// crashed at startup when it was given Intel's vendor id. IGDEXT_XEFG_VENDOR=0 turns it off.
+typedef HRESULT (STDMETHODCALLTYPE* PFN_GetDesc)(IDXGIAdapter*, void*);
+static PFN_GetDesc g_origGetDesc[4];
+static const int kGetDescSlot[4] = { 8, 10, 11, 18 };   // GetDesc, GetDesc1, GetDesc2, GetDesc3
+static bool g_fgVendor = false;
+static volatile LONG g_fgVendorDone = 0;
+
+static bool CalledByXess(void* ret)
+{
+    HMODULE m = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR) ret, &m) || !m)
+        return false;
+    return m == GetModuleHandleW(L"libxess_fg.dll") || m == GetModuleHandleW(L"libxell.dll");
+}
+
+// DXGI_ADAPTER_DESC, DESC1, DESC2 and DESC3 all start with Description[128] followed by VendorId
+template <int I> static HRESULT STDMETHODCALLTYPE Hook_GetDesc(IDXGIAdapter* a, void* desc)
+{
+    const HRESULT hr = g_origGetDesc[I](a, desc);
+    if (SUCCEEDED(hr) && desc && CalledByXess(_ReturnAddress()))
+    {
+        auto* d = (DXGI_ADAPTER_DESC*) desc;
+        if (d->VendorId != 0x8086 && wcsncmp(d->Description, L"Intel", 5) == 0) d->VendorId = 0x8086;
+    }
+    return hr;
+}
+
+// the file version of a loaded module from its version resource: major << 16 | minor, 0 when it has none
+static DWORD ModuleVersion(HMODULE m)
+{
+    HRSRC r = FindResourceW(m, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(16));   // VS_VERSION_INFO, RT_VERSION
+    HGLOBAL g = r ? LoadResource(m, r) : nullptr;
+    const uint8_t* p = g ? (const uint8_t*) LockResource(g) : nullptr;
+    const DWORD n = r ? SizeofResource(m, r) : 0;
+    for (DWORD i = 0; p && i + 16 <= n; i += 4)   // VS_FIXEDFILEINFO: its signature, then dwFileVersionMS
+        if (*(const DWORD*) (p + i) == 0xFEEF04BD) return *(const DWORD*) (p + i + 8);
+    return 0;
+}
+
+// once, at the first D3D12 device after libxess_fg.dll is loaded: XeSS-FG checks the vendor inside its context's
+// creation, after its extension request (XefgNoteDevice)
+static void XefgIntelVendor(void* device)
+{
+    if (!g_fgVendor || !device || g_fgVendorDone) return;
+    HMODULE fg = GetModuleHandleW(L"libxess_fg.dll");
+    if (!fg || InterlockedExchange(&g_fgVendorDone, 1)) return;
+    const DWORD v = ModuleVersion(fg);
+    if (v < 0x00010003)
+    {
+        FLog("libxess_fg.dll %lu.%lu: XeSS-FG gets the vendor DXVK reports (Intel's only from 1.3 on)", v >> 16, v & 0xffff);
+        return;
+    }
+    IDXGIFactory4* f = nullptr;
+    IDXGIAdapter1* a = nullptr;
+    DXGI_ADAPTER_DESC1 d = {};
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return;
+    if (SUCCEEDED(f->EnumAdapterByLuid(((ID3D12Device*) device)->GetAdapterLuid(), IID_PPV_ARGS(&a))) &&
+        SUCCEEDED(a->GetDesc1(&d)) && d.VendorId != 0x8086 && wcsncmp(d.Description, L"Intel", 5) == 0 &&
+        SelfModule(GET_MODULE_HANDLE_EX_FLAG_PIN))
+    {
+        static void* const hooks[4] = { (void*) Hook_GetDesc<0>, (void*) Hook_GetDesc<1>, (void*) Hook_GetDesc<2>,
+                                        (void*) Hook_GetDesc<3> };
+        IDXGIAdapter4* a4 = nullptr;
+        const int slots = SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&a4))) ? 4 : 2;   // IDXGIAdapter1: GetDesc, GetDesc1
+        if (a4) a4->Release();
+        void** vt = *(void***) a;   // DXVK's adapters share one virtual table
+        for (int i = 0; i < slots; ++i)
+        {
+            DWORD old;
+            void** slot = &vt[kGetDescSlot[i]];
+            if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) continue;
+            g_origGetDesc[i] = (PFN_GetDesc) *slot;
+            *slot = hooks[i];
+            VirtualProtect(slot, sizeof(void*), old, &old);
+        }
+        FLog("GPU '%ls' reported with vendor %04x: XeSS-FG and XeLL get 8086 (libxess_fg.dll %lu.%lu)", d.Description,
+             d.VendorId, v >> 16, v & 0xffff);
+    }
+    if (a) a->Release();
+    f->Release();
+}
+
 static bool g_fgWanted = false;
 static volatile LONG g_fgHooked = 0;
 static SRWLOCK g_fgHookLock = SRWLOCK_INIT;
@@ -449,6 +545,7 @@ void XefgNoteDevice(const void* dev)
     if (!g_fgWanted) return;
     if (dev) g_fgDevice = const_cast<void*>(dev);
     XefgInstallHooks();
+    XefgIntelVendor(g_fgDevice);
 }
 
 static DWORD WINAPI XefgThread(LPVOID)
@@ -472,6 +569,7 @@ void StartXefgHook()
     char b[8];
     g_fgLog = GetEnvironmentVariableA("IGDEXT_XEFG_LOG", b, sizeof(b)) > 0 && atoi(b);
     bool raise = GetEnvironmentVariableA("XESS_FG", b, sizeof(b)) > 0 && atoi(b) >= 2;   // also 2..4: the game's own number
+    g_fgVendor = raise && !(GetEnvironmentVariableA("IGDEXT_XEFG_VENDOR", b, sizeof(b)) > 0 && atoi(b) == 0);
     g_latSwitch = fglat::ReadLatencySwitch();
     g_imgSwitch = fglat::ReadImagesSwitch();
     if (g_latSwitch.bad) FLog("%s is none of auto, off and 1 to %d: ignored", fglat::kLatencySwitch, fglat::kVkd3dLatencyMax);
