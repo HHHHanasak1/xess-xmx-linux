@@ -141,7 +141,7 @@ In the game folder that contains `amd_fidelityfx_upscaler_dx12.dll` (back up the
 1. Rename the downloaded plugin DLL to `amd_fidelityfx_upscaler_dx12.dll` (OptiScaler itself is not required; if you use OptiScaler, replace the `amd_fidelityfx_upscaler_dx12.dll` that OptiScaler loads).
 2. Copy `Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll` from AMD's FSR SDK 2.4.0 (FSR 4.1.2) into the same folder and rename it to `fsr-original.dll`. (`install.sh` and `tools/get-ffx.sh` already download this file to `<package>/ffx/amd_fidelityfx_upscaler_dx12.dll`, so you can copy it from there.) The plugin reads the FSR 4 weights from `fsr-original.dll`.
 3. Copy `C:\Windows\System32\cabinet.dll` from a Windows installation into the same folder, and add `WINEDLLOVERRIDES=cabinet=n,b` to the game's launch options. The plugin decompresses its kernels using the Windows Cabinet compression API (`Cabinet.dll` ordinals 40, 43, and 45), which Wine does not implement; without native `cabinet.dll`, the game aborts with `unimplemented function Cabinet.dll.40` (Proton Experimental) or hangs (GE-Proton).
-4. If the Proton log says `igdext64.dll with required DX12 exports was not found` (for example, in a prefix without the driver store folder `igd_faux.inf_1`, which `install.sh` does not create), copy `<package>/igdext64.dll` next to the plugin.
+4. If the Proton log says `igdext64.dll with required DX12 exports was not found` (for example, in a prefix of another launcher, outside the Steam libraries where `install.sh` puts the shim), copy `<package>/igdext64.dll` next to the plugin.
 
 ### Plugin Environment Variables and Benchmarks
 
