@@ -121,7 +121,6 @@ static BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*)
     TR(g_validityNow = EnvInt("FFX_XEFG_VALIDITY", 1) != 0);
     g_oflow = EnvInt("FFX_XEFG_OFLOW", 0);
     g_times = EnvInt("FFX_XEFG_TIMES", 0) != 0;
-    g_async = EnvInt("FFX_XEFG_ASYNC", 1) != 0;   // on unless FFX_XEFG_ASYNC=0 (XESS_ASYNC=0)
     if (GetEnvironmentVariableA("FFX_XEFG_CAP", env, MAX_PATH))
         g_capAuto = !_stricmp(env, "auto");
     else
@@ -145,6 +144,14 @@ static BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*)
             }
         }   // longer than 31 characters: ignored, as the shim does (auto)
     }
+    // FFX_XEFG_ASYNC: on unless FFX_XEFG_ASYNC=0 (XESS_ASYNC=0), but off by default under a frame cap (FFX_XEFG_CAP,
+    // the default with the optical flow, or XeLL's fixed cap): XeLL's sleep would run on our thread after the game's
+    // Present has returned, inside the game's next frame, whose Present waits for it (Resident Evil 4 with OFLOW_FG at
+    // 2x, 2026-12-11: 29 ms from the start of a frame to the end of its Present against 15-19 ms on the game's thread,
+    // at the same frame rate). FFX_XEFG_ASYNC=1 (XESS_ASYNC=1) turns it on there too.
+    const bool capped = g_ffxCap || g_lat == 2;
+    const bool asyncSet = GetEnvironmentVariableA("FFX_XEFG_ASYNC", env, MAX_PATH) > 0;
+    g_async = EnvInt("FFX_XEFG_ASYNC", capped ? 0 : 1) != 0;
     // With the optical flow too, where the frame cap paces the frames (Resident Evil 4 at 3x, 2026-11-11: with the swap
     // chain's own answers the game ran with an idle GPU part of the time, 30.3 ms a frame with a 95th percentile of
     // 42 ms; with these answers 27.7 ms and 32 ms, under the same cap. At 2x there is no difference.)
@@ -177,6 +184,9 @@ static BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*)
         g_pollCache ? "as of the last Present (no wait)" : "by the swap chain");
     if (g_lat == 1 && !g_ffxCap && g_latMarginMs != 0)
         Log("  each frame starts %.1f ms earlier", g_latMarginMs);
+    if (capped && !asyncSet)
+        Log("FFX_XEFG_ASYNC: off under the frame cap (%s), the proxy's Present on the game's thread; FFX_XEFG_ASYNC=1 "
+            "(XESS_ASYNC=1) turns it on", g_ffxCap ? "FFX_XEFG_CAP" : "XeLL's fixed cap");
     if (!g_hudless || g_mvNdc || !g_sleep || !g_ownWait || !g_validityNow)
         Log("inputs: HUD-less %d, NDC mv %d, validity only now %d", g_hudless, g_mvNdc, g_validityNow);
     if (g_hdr10AbSec > 0)
