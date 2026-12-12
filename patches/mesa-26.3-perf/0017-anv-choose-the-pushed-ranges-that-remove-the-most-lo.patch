@@ -28,7 +28,10 @@ the buffers):
    exact value), so short gaps are bridged and long ones are not;
 
  - pointer loads are considered anywhere in the 64KiB a constant buffer
-   can have;
+   can have, and, as in Mesa's own choice, only with
+   anv_enable_push_pointer_promotion (Mesa 26.3.2's switch for the
+   promotion of pointers, off by default and on for vkd3d-proton and
+   DXVK in Mesa's own defaults);
 
  - a load in a loop counts for more, unless the loads that are left get
    merged and hoisted anyway (anv_push_pointer_hoist_loads), in which
@@ -41,15 +44,15 @@ Without the option the choice is the same as before.
  src/intel/vulkan/anv_drirc_gen.py             |   6 +
  src/intel/vulkan/anv_nir.h                    |  45 ++
  .../vulkan/anv_nir_compute_push_layout.c      |  22 +-
- .../vulkan/anv_nir_push_constants_analysis.c  | 485 ++++++++++++++++++
+ .../vulkan/anv_nir_push_constants_analysis.c  | 490 ++++++++++++++++++
  src/intel/vulkan/anv_shader_compile.c         |  15 +
- 5 files changed, 567 insertions(+), 6 deletions(-)
+ 5 files changed, 572 insertions(+), 6 deletions(-)
 
 diff --git a/src/intel/vulkan/anv_drirc_gen.py b/src/intel/vulkan/anv_drirc_gen.py
-index 167fb30dcb8..ce5e861cfc0 100644
+index 60c58600..3ac16777 100644
 --- a/src/intel/vulkan/anv_drirc_gen.py
 +++ b/src/intel/vulkan/anv_drirc_gen.py
-@@ -205,6 +205,12 @@ def declare_options(android_version):
+@@ -209,6 +209,12 @@ def declare_options(android_version):
          B("anv_push_pointer_keep_threads", False,
            "Promote fewer push constant pointers to push buffers when the registers they take cost the shader EU threads (Xe3+)",
            c_name="push_pointer_keep_threads"),
@@ -63,7 +66,7 @@ index 167fb30dcb8..ce5e861cfc0 100644
            "Load the constants read through realigned push constant pointers by 64B blocks, in all the stages",
            c_name="push_pointer_block_loads"),
 diff --git a/src/intel/vulkan/anv_nir.h b/src/intel/vulkan/anv_nir.h
-index 0de5447bd5b..ec218b36f72 100644
+index 638ac5f6..10d40e04 100644
 --- a/src/intel/vulkan/anv_nir.h
 +++ b/src/intel/vulkan/anv_nir.h
 @@ -138,6 +138,14 @@ struct anv_nir_push_layout_info {
@@ -122,14 +125,14 @@ index 0de5447bd5b..ec218b36f72 100644
 +};
 +
  void anv_nir_analyze_push_constants_ranges(nir_shader *nir,
-                                            const struct intel_device_info *devinfo,
+                                            const struct anv_physical_device *pdevice,
                                             const struct anv_pipeline_push_map *push_map,
 +                                           const struct anv_push_analysis_params *params,
                                             struct anv_push_range out_ranges[4]);
  
  enum anv_pipeline_behavior anv_nir_clear_shader_analysis(nir_shader *shader);
 diff --git a/src/intel/vulkan/anv_nir_compute_push_layout.c b/src/intel/vulkan/anv_nir_compute_push_layout.c
-index cc122ffebdc..b0582789bee 100644
+index 2d0884a0..5f11b3b6 100644
 --- a/src/intel/vulkan/anv_nir_compute_push_layout.c
 +++ b/src/intel/vulkan/anv_nir_compute_push_layout.c
 @@ -708,12 +708,6 @@ anv_nir_compute_push_layout(nir_shader *nir,
@@ -138,7 +141,7 @@ index cc122ffebdc..b0582789bee 100644
  
 -   struct anv_push_range analysis_ranges[4] = {};
 -   if (data.push_ubo_ranges || data.push_pointer_ranges) {
--      anv_nir_analyze_push_constants_ranges(nir, devinfo, push_map,
+-      anv_nir_analyze_push_constants_ranges(nir, pdevice, push_map,
 -                                            analysis_ranges);
 -   }
 -
@@ -161,7 +164,7 @@ index cc122ffebdc..b0582789bee 100644
 +         .allow_holes = push_info->range_holes,
 +         .load_value = push_info->range_load_value,
 +      };
-+      anv_nir_analyze_push_constants_ranges(nir, devinfo, push_map, &params,
++      anv_nir_analyze_push_constants_ranges(nir, pdevice, push_map, &params,
 +                                            analysis_ranges);
 +   }
 +
@@ -169,7 +172,7 @@ index cc122ffebdc..b0582789bee 100644
        struct anv_push_range *candidate_range = &analysis_ranges[i];
        if (n_push_ranges >= max_push_buffers)
 diff --git a/src/intel/vulkan/anv_nir_push_constants_analysis.c b/src/intel/vulkan/anv_nir_push_constants_analysis.c
-index 261506faf0a..bf23dd753bb 100644
+index b4bc0383..257c132e 100644
 --- a/src/intel/vulkan/anv_nir_push_constants_analysis.c
 +++ b/src/intel/vulkan/anv_nir_push_constants_analysis.c
 @@ -3,6 +3,7 @@
@@ -180,7 +183,7 @@ index 261506faf0a..bf23dd753bb 100644
  #include "util/u_dynarray.h"
  
  struct push_range_entry
-@@ -317,12 +318,496 @@ print_push_entry(FILE *file,
+@@ -320,12 +321,501 @@ print_push_entry(FILE *file,
             info ? info->offsets : 0ul, entry->benefit, entry->range.length, score(entry));
  }
  
@@ -477,6 +480,8 @@ index 261506faf0a..bf23dd753bb 100644
 +struct opt_state {
 +   const struct intel_device_info *devinfo;
 +   const struct anv_push_analysis_params *params;
++   /* anv_enable_push_pointer_promotion: loads through push constant pointers are candidates too */
++   bool pointers;
 +   void *mem_ctx;
 +   struct util_dynarray blocks;
 +};
@@ -566,7 +571,8 @@ index 261506faf0a..bf23dd753bb 100644
 +
 +            case nir_intrinsic_load_global_constant: {
 +               uint32_t push_offset, load_offset;
-+               if (anv_nir_is_pushable_pointer(intrin, &push_offset,
++               if (state->pointers &&
++                   anv_nir_is_pushable_pointer(intrin, &push_offset,
 +                                               &load_offset)) {
 +                  opt_add_load(
 +                     state,
@@ -602,11 +608,12 @@ index 261506faf0a..bf23dd753bb 100644
 +
 +static void
 +analyze_push_constants_ranges_optimal(nir_shader *nir,
-+                                      const struct intel_device_info *devinfo,
++                                      const struct anv_physical_device *pdevice,
 +                                      const struct anv_pipeline_push_map *push_map,
 +                                      const struct anv_push_analysis_params *params,
 +                                      struct anv_push_range out_ranges[4])
 +{
++   const struct intel_device_info *devinfo = &pdevice->info;
 +   const unsigned grf_units = devinfo->grf_size / 32;
 +   const unsigned K = MIN2(params->max_ranges, OPT_MAX_RANGES);
 +   const unsigned L = MIN2(params->max_length / grf_units, OPT_MAX_LENGTH);
@@ -621,6 +628,7 @@ index 261506faf0a..bf23dd753bb 100644
 +   struct opt_state state = {
 +      .devinfo = devinfo,
 +      .params = params,
++      .pointers = pdevice->drirc.debug.enable_push_pointer_promotion,
 +      .mem_ctx = ralloc_context(NULL),
 +   };
 +   util_dynarray_init(&state.blocks, state.mem_ctx);
@@ -663,13 +671,13 @@ index 261506faf0a..bf23dd753bb 100644
 +
  void
  anv_nir_analyze_push_constants_ranges(nir_shader *nir,
-                                       const struct intel_device_info *devinfo,
+                                       const struct anv_physical_device *pdevice,
                                        const struct anv_pipeline_push_map *push_map,
 +                                      const struct anv_push_analysis_params *params,
                                        struct anv_push_range out_ranges[4])
  {
 +   if (params->optimal) {
-+      analyze_push_constants_ranges_optimal(nir, devinfo, push_map, params,
++      analyze_push_constants_ranges_optimal(nir, pdevice, push_map, params,
 +                                            out_ranges);
 +      return;
 +   }
@@ -678,7 +686,7 @@ index 261506faf0a..bf23dd753bb 100644
  
     struct push_analysis_state state = {
 diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
-index ae5c60d6a8e..af31a166112 100644
+index b56217f9..356f2c68 100644
 --- a/src/intel/vulkan/anv_shader_compile.c
 +++ b/src/intel/vulkan/anv_shader_compile.c
 @@ -349,6 +349,17 @@ anv_shader_init_uuid(struct anv_physical_device *device)
@@ -699,7 +707,7 @@ index ae5c60d6a8e..af31a166112 100644
     const bool push_block_loads = device->drirc.perf.push_pointer_block_loads;
     _mesa_blake3_update(&ctx, &push_block_loads, sizeof(push_block_loads));
  
-@@ -1915,6 +1926,10 @@ anv_shader_lower_push_layout(struct anv_device *device,
+@@ -1927,6 +1938,10 @@ anv_shader_lower_push_layout(struct anv_device *device,
                    .pointer_block_loads   = pdevice->drirc.perf.promote_cbv_push_buffer &&
                                             pdevice->drirc.perf.push_pointer_block_loads,
                    .speculate_pointer_loads = speculate_pointer_loads,

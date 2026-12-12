@@ -44,7 +44,7 @@ nopack), so that the pass is the one of unpatched Mesa without it.
  5 files changed, 275 insertions(+), 2 deletions(-)
 
 diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
-index ce7baf4700a..4e6a84efc2e 100644
+index ce7baf47..4e6a84ef 100644
 --- a/src/compiler/nir/nir.h
 +++ b/src/compiler/nir/nir.h
 @@ -7302,9 +7302,13 @@ typedef struct {
@@ -62,7 +62,7 @@ index ce7baf4700a..4e6a84efc2e 100644
  
  bool nir_opt_uub(nir_shader *shader, const nir_opt_uub_options *options);
 diff --git a/src/compiler/nir/nir_opt_uub.c b/src/compiler/nir/nir_opt_uub.c
-index 43b869af80b..4feba7294df 100644
+index 43b869af..4feba729 100644
 --- a/src/compiler/nir/nir_opt_uub.c
 +++ b/src/compiler/nir/nir_opt_uub.c
 @@ -122,6 +122,114 @@ only_used_by_iand_const(nir_def *def, unsigned depth)
@@ -371,7 +371,7 @@ index 43b869af80b..4feba7294df 100644
     case nir_op_uge:
     case nir_op_ilt:
 diff --git a/src/intel/compiler/brw/brw_nir.c b/src/intel/compiler/brw/brw_nir.c
-index 8c3edc0cec8..f29f85f9aef 100644
+index 1dca8e82..9c4ecdd1 100644
 --- a/src/intel/compiler/brw/brw_nir.c
 +++ b/src/intel/compiler/brw/brw_nir.c
 @@ -2297,12 +2297,15 @@ brw_nir_optimize(brw_pass_tracker *pt, bool run_code_motion)
@@ -391,7 +391,7 @@ index 8c3edc0cec8..f29f85f9aef 100644
     OPT(nir_opt_fp_math_ctrl);
  
 diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
-index 92f5084184f..a8c7347f00f 100644
+index 92f50841..a8c7347f 100644
 --- a/src/intel/dev/intel_debug.c
 +++ b/src/intel/dev/intel_debug.c
 @@ -263,6 +263,8 @@ parse_shader_tune(const char *str)
@@ -404,7 +404,7 @@ index 92f5084184f..a8c7347f00f 100644
              ok = false;
           }
 diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
-index 510dff1bf9d..fb76dc14062 100644
+index 510dff1b..fb76dc14 100644
 --- a/src/intel/dev/intel_debug.h
 +++ b/src/intel/dev/intel_debug.h
 @@ -163,7 +163,8 @@ extern uint64_t intel_threads_per_eu_srchash;

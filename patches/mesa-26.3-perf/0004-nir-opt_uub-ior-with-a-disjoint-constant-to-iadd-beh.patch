@@ -34,7 +34,7 @@ unpatched Mesa.
  5 files changed, 77 insertions(+)
 
 diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
-index dc63d16e52b..ce7baf4700a 100644
+index dc63d16e..ce7baf47 100644
 --- a/src/compiler/nir/nir.h
 +++ b/src/compiler/nir/nir.h
 @@ -7298,8 +7298,13 @@ typedef struct {
@@ -52,7 +52,7 @@ index dc63d16e52b..ce7baf4700a 100644
  
  bool nir_opt_uub(nir_shader *shader, const nir_opt_uub_options *options);
 diff --git a/src/compiler/nir/nir_opt_uub.c b/src/compiler/nir/nir_opt_uub.c
-index 1b65d750df2..43b869af80b 100644
+index 1b65d750..43b869af 100644
 --- a/src/compiler/nir/nir_opt_uub.c
 +++ b/src/compiler/nir/nir_opt_uub.c
 @@ -670,6 +670,64 @@ src_is_const(nir_src *src, void *data)
@@ -132,7 +132,7 @@ index 1b65d750df2..43b869af80b 100644
        return alu->def.bit_size == 64 && opt_uub_alu_u2u64_recursive(b, alu, state);
     case nir_op_ult:
 diff --git a/src/intel/compiler/brw/brw_nir.c b/src/intel/compiler/brw/brw_nir.c
-index 81727426930..8c3edc0cec8 100644
+index 605a20a7..1dca8e82 100644
 --- a/src/intel/compiler/brw/brw_nir.c
 +++ b/src/intel/compiler/brw/brw_nir.c
 @@ -2302,6 +2302,7 @@ brw_nir_optimize(brw_pass_tracker *pt, bool run_code_motion)
@@ -144,7 +144,7 @@ index 81727426930..8c3edc0cec8 100644
     OPT(nir_opt_fp_math_ctrl);
  
 diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
-index d88438ec71a..09941114e29 100644
+index d88438ec..09941114 100644
 --- a/src/intel/dev/intel_debug.c
 +++ b/src/intel/dev/intel_debug.c
 @@ -251,6 +251,12 @@ parse_shader_tune(const char *str)
@@ -161,7 +161,7 @@ index d88438ec71a..09941114e29 100644
              ok = false;
           }
 diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
-index 33ccf05a4a0..1e082c91edd 100644
+index 33ccf05a..1e082c91 100644
 --- a/src/intel/dev/intel_debug.h
 +++ b/src/intel/dev/intel_debug.h
 @@ -170,12 +170,15 @@ extern uint64_t intel_threads_per_eu_srchash;

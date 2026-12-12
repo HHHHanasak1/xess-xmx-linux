@@ -38,7 +38,7 @@ Downstream only (xess-xmx performance series), not for upstream.
  4 files changed, 85 insertions(+), 43 deletions(-)
 
 diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
-index 21d1793a210..c6a6c3a079f 100644
+index 21d1793a..c6a6c3a0 100644
 --- a/src/intel/dev/intel_debug.c
 +++ b/src/intel/dev/intel_debug.c
 @@ -252,12 +252,8 @@ parse_shader_tune(const char *str)
@@ -55,7 +55,7 @@ index 21d1793a210..c6a6c3a079f 100644
              t.flags |= INTEL_SHADER_TUNE_ANDNOT;
           } else if (strcmp(tok, "shradd") == 0) {
 diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
-index 521fc539914..8c60ac930d8 100644
+index 521fc539..8c60ac93 100644
 --- a/src/intel/dev/intel_debug.h
 +++ b/src/intel/dev/intel_debug.h
 @@ -155,24 +155,27 @@ extern uint64_t intel_threads_per_eu_srchash;
@@ -117,10 +117,10 @@ index 521fc539914..8c60ac930d8 100644
  /** Whether INTEL_SHADER_TUNE is set. Its entries are then all there is: the
   * default of a device applies to no shader. "off" (also "none") is a variable
 diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
-index 493c8b1ffcb..e469fb5039d 100644
+index 34518769..a3aef224 100644
 --- a/src/intel/vulkan/anv_physical_device.c
 +++ b/src/intel/vulkan/anv_physical_device.c
-@@ -1493,8 +1493,13 @@ get_properties_1_2(const struct anv_physical_device *pdevice,
+@@ -1494,8 +1494,13 @@ get_properties_1_2(const struct anv_physical_device *pdevice,
     snprintf(p->driverName, VK_MAX_DRIVER_NAME_SIZE,
              "Intel open-source Mesa driver");
     memset(p->driverInfo, 0, sizeof(p->driverInfo));
@@ -136,7 +136,7 @@ index 493c8b1ffcb..e469fb5039d 100644
     p->conformanceVersion = (VkConformanceVersion) {
        .major = 1,
 diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
-index 3a7d9ee45fb..cc0afe9ae67 100644
+index 953902f5..41f819ac 100644
 --- a/src/intel/vulkan/anv_shader_compile.c
 +++ b/src/intel/vulkan/anv_shader_compile.c
 @@ -224,44 +224,81 @@ set_layouts_get_layout_type(struct anv_descriptor_set_layout * const *set_layout
@@ -247,7 +247,7 @@ index 3a7d9ee45fb..cc0afe9ae67 100644
  }
  
  /* Whether anv_nir_realign_cbv() gives the loads through a root CBV pointer
-@@ -444,7 +481,7 @@ anv_shader_init_uuid(struct anv_physical_device *device)
+@@ -447,7 +484,7 @@ anv_shader_init_uuid(struct anv_physical_device *device)
     _mesa_blake3_final(&ctx, blake3);
     memcpy(device->shader_binary_uuid, blake3, sizeof(device->shader_binary_uuid));
  

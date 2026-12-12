@@ -21,7 +21,7 @@ so nothing changes for it.
  1 file changed, 15 insertions(+), 1 deletion(-)
 
 diff --git a/src/intel/vulkan/anv_nir_push_constants_analysis.c b/src/intel/vulkan/anv_nir_push_constants_analysis.c
-index e2fefb80858..261506faf0a 100644
+index 21b96872..b4bc0383 100644
 --- a/src/intel/vulkan/anv_nir_push_constants_analysis.c
 +++ b/src/intel/vulkan/anv_nir_push_constants_analysis.c
 @@ -191,6 +191,10 @@ anv_nir_is_pushable_pointer(nir_intrinsic_instr *intrin,

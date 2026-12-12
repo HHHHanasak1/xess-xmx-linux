@@ -16,10 +16,10 @@ Experiment only, not for upstream.
  4 files changed, 22 insertions(+)
 
 diff --git a/src/intel/compiler/jay/jay_nir.c b/src/intel/compiler/jay/jay_nir.c
-index 1fe6655b1ea..cd148604966 100644
+index 109da310..b7143cd4 100644
 --- a/src/intel/compiler/jay/jay_nir.c
 +++ b/src/intel/compiler/jay/jay_nir.c
-@@ -1105,6 +1105,14 @@ jay_select_simd(const struct intel_device_info *devinfo, nir_shader *nir)
+@@ -1116,6 +1116,14 @@ jay_select_simd(const struct intel_device_info *devinfo, nir_shader *nir)
        undesirable_modes |= 32;
     }
  
@@ -35,7 +35,7 @@ index 1fe6655b1ea..cd148604966 100644
     if (mesa_shader_stage_uses_workgroup(nir->info.stage) &&
         !nir->info.workgroup_size_variable) {
 diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
-index a8c7347f00f..570d184b69c 100644
+index a8c7347f..570d184b 100644
 --- a/src/intel/dev/intel_debug.c
 +++ b/src/intel/dev/intel_debug.c
 @@ -194,6 +194,7 @@ uint32_t intel_debug_bkp_after_dispatch_count = 0;
@@ -61,7 +61,7 @@ index a8c7347f00f..570d184b69c 100644
  
  static const struct debug_named_value use_jay_options[] = {
 diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
-index fb76dc14062..98053a1b914 100644
+index fb76dc14..98053a1b 100644
 --- a/src/intel/dev/intel_debug.h
 +++ b/src/intel/dev/intel_debug.h
 @@ -150,6 +150,8 @@ extern uint64_t intel_shader_dump_filter;
@@ -74,7 +74,7 @@ index fb76dc14062..98053a1b914 100644
  /* INTEL_SHADER_TUNE: per-shader overrides for A/B tests, keyed by the 64-bit
   * source hash (the statistic "Source hash"; for a vkd3d-proton shader the
 diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
-index 0483f1e50fa..ac293455a29 100644
+index d69f5dfc..d55918a9 100644
 --- a/src/intel/vulkan/anv_shader_compile.c
 +++ b/src/intel/vulkan/anv_shader_compile.c
 @@ -300,6 +300,10 @@ anv_shader_init_uuid(struct anv_physical_device *device)

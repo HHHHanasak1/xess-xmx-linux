@@ -29,7 +29,7 @@ key.
  5 files changed, 42 insertions(+)
 
 diff --git a/src/compiler/nir/nir_opt_algebraic.py b/src/compiler/nir/nir_opt_algebraic.py
-index a466f6e0850..aa0b930fe59 100644
+index a466f6e0..aa0b930f 100644
 --- a/src/compiler/nir/nir_opt_algebraic.py
 +++ b/src/compiler/nir/nir_opt_algebraic.py
 @@ -1723,6 +1723,10 @@ optimizations.extend([
@@ -44,7 +44,7 @@ index a466f6e0850..aa0b930fe59 100644
     (('ior', a, 0), a),
     (('ior', a, -1), -1),
 diff --git a/src/compiler/shader_info.h b/src/compiler/shader_info.h
-index b788afceefe..4a130ed48f2 100644
+index b788afce..4a130ed4 100644
 --- a/src/compiler/shader_info.h
 +++ b/src/compiler/shader_info.h
 @@ -389,6 +389,12 @@ typedef struct shader_info {
@@ -61,7 +61,7 @@ index b788afceefe..4a130ed48f2 100644
        struct {
           /* Which inputs are doubles */
 diff --git a/src/intel/compiler/brw/brw_nir.c b/src/intel/compiler/brw/brw_nir.c
-index a22194afd4b..d71fdd13d7b 100644
+index 0d5e6da5..e8ae1d35 100644
 --- a/src/intel/compiler/brw/brw_nir.c
 +++ b/src/intel/compiler/brw/brw_nir.c
 @@ -2240,6 +2240,16 @@ brw_nir_lower_phis_to_scalar_cb(const nir_instr *instr, const void *_)
@@ -96,7 +96,7 @@ index a22194afd4b..d71fdd13d7b 100644
      * currently run at that same narrower width (see brw_compile_bs.cpp).
      */
 diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
-index 8b691383a18..92f85085716 100644
+index 8b691383..92f85085 100644
 --- a/src/intel/dev/intel_debug.c
 +++ b/src/intel/dev/intel_debug.c
 @@ -247,6 +247,8 @@ parse_shader_tune(const char *str)
@@ -109,7 +109,7 @@ index 8b691383a18..92f85085716 100644
              ok = false;
           }
 diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
-index 4326ef6d8d7..f6110efd196 100644
+index 4326ef6d..f6110efd 100644
 --- a/src/intel/dev/intel_debug.h
 +++ b/src/intel/dev/intel_debug.h
 @@ -165,10 +165,15 @@ extern uint64_t intel_threads_per_eu_srchash;

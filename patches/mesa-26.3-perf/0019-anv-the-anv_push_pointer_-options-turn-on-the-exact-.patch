@@ -26,10 +26,10 @@ The effective value is what goes into the shader cache key.
  2 files changed, 11 insertions(+), 2 deletions(-)
 
 diff --git a/src/intel/vulkan/anv_drirc_gen.py b/src/intel/vulkan/anv_drirc_gen.py
-index ce5e861cfc0..2766524fa42 100644
+index 3ac16777..eb64e48e 100644
 --- a/src/intel/vulkan/anv_drirc_gen.py
 +++ b/src/intel/vulkan/anv_drirc_gen.py
-@@ -200,7 +200,7 @@ def declare_options(android_version):
+@@ -204,7 +204,7 @@ def declare_options(android_version):
            "Promote CBV 64bit pointers in push constant data to push buffers",
            c_name="promote_cbv_push_buffer"),
          B("anv_push_pointer_exact_alignment", False,
@@ -39,7 +39,7 @@ index ce5e861cfc0..2766524fa42 100644
          B("anv_push_pointer_keep_threads", False,
            "Promote fewer push constant pointers to push buffers when the registers they take cost the shader EU threads (Xe3+)",
 diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
-index 2a3b60a9c23..c1535635302 100644
+index 3e9874d7..442d17cb 100644
 --- a/src/intel/vulkan/anv_shader_compile.c
 +++ b/src/intel/vulkan/anv_shader_compile.c
 @@ -267,11 +267,20 @@ anv_report_test_switches(void)

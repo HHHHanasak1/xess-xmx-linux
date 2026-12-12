@@ -31,7 +31,7 @@ Downstream test knob, not for upstream.
  4 files changed, 164 insertions(+)
 
 diff --git a/src/intel/compiler/brw/brw_compiler.h b/src/intel/compiler/brw/brw_compiler.h
-index 6d499ae6843..2ca4ee44996 100644
+index 6d499ae6..2ca4ee44 100644
 --- a/src/intel/compiler/brw/brw_compiler.h
 +++ b/src/intel/compiler/brw/brw_compiler.h
 @@ -1512,6 +1512,14 @@ intel_vrt_register_file_size(const struct intel_device_info *devinfo,
@@ -50,7 +50,7 @@ index 6d499ae6843..2ca4ee44996 100644
  }
  
 diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
-index 69468b3196e..8b691383a18 100644
+index 69468b31..8b691383 100644
 --- a/src/intel/dev/intel_debug.c
 +++ b/src/intel/dev/intel_debug.c
 @@ -196,6 +196,99 @@ uint32_t intel_threads_per_eu_set = -1;
@@ -163,7 +163,7 @@ index 69468b3196e..8b691383a18 100644
  
  static const struct debug_named_value use_jay_options[] = {
 diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
-index 2636091a8f8..4326ef6d8d7 100644
+index 2636091a..4326ef6d 100644
 --- a/src/intel/dev/intel_debug.h
 +++ b/src/intel/dev/intel_debug.h
 @@ -151,6 +151,40 @@ extern uint32_t intel_threads_per_eu_min;
@@ -208,12 +208,12 @@ index 2636091a8f8..4326ef6d8d7 100644
  
  /* VS, TCS, TES and GS stages are dispatched in one size */
 diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
-index 5f240e54a1e..0483f1e50fa 100644
+index d1fca321..d69f5dfc 100644
 --- a/src/intel/vulkan/anv_shader_compile.c
 +++ b/src/intel/vulkan/anv_shader_compile.c
-@@ -309,6 +309,11 @@ anv_shader_init_uuid(struct anv_physical_device *device)
-    const bool emulate_divergent_barriers = device->drirc.debug.emulate_divergent_barriers;
-    _mesa_blake3_update(&ctx, &emulate_divergent_barriers, sizeof(emulate_divergent_barriers));
+@@ -312,6 +312,11 @@ anv_shader_init_uuid(struct anv_physical_device *device)
+    const bool push_pointer_promote = device->drirc.debug.enable_push_pointer_promotion;
+    _mesa_blake3_update(&ctx, &push_pointer_promote, sizeof(push_pointer_promote));
  
 +   /* INTEL_SHADER_TUNE changes generated code per shader. */
 +   const uint64_t shader_tune = intel_shader_tune_key();
@@ -223,7 +223,7 @@ index 5f240e54a1e..0483f1e50fa 100644
     uint8_t blake3[BLAKE3_KEY_LEN];
     _mesa_blake3_final(&ctx, blake3);
     memcpy(device->shader_binary_uuid, blake3, sizeof(device->shader_binary_uuid));
-@@ -954,6 +959,28 @@ anv_fixup_subgroup_size(struct anv_device *device,
+@@ -957,6 +962,28 @@ anv_fixup_subgroup_size(struct anv_device *device,
        info->min_subgroup_size = BRW_SUBGROUP_SIZE;
     }
  

@@ -38,7 +38,7 @@ them. No shader ends up with fewer threads or SIMD variants than before.
  5 files changed, 76 insertions(+), 18 deletions(-)
 
 diff --git a/src/intel/vulkan/anv_nir.h b/src/intel/vulkan/anv_nir.h
-index ec218b36f72..14c488eaae7 100644
+index 10d40e04..11f28095 100644
 --- a/src/intel/vulkan/anv_nir.h
 +++ b/src/intel/vulkan/anv_nir.h
 @@ -119,6 +119,17 @@ anv_nir_lower_descriptor_heap(nir_shader *shader,
@@ -84,7 +84,7 @@ index ec218b36f72..14c488eaae7 100644
  bool anv_nir_compute_push_layout(nir_shader *nir,
                                   const struct anv_physical_device *pdevice,
 diff --git a/src/intel/vulkan/anv_nir_compute_push_layout.c b/src/intel/vulkan/anv_nir_compute_push_layout.c
-index b0582789bee..2c0485cc66e 100644
+index 5f11b3b6..a9346e06 100644
 --- a/src/intel/vulkan/anv_nir_compute_push_layout.c
 +++ b/src/intel/vulkan/anv_nir_compute_push_layout.c
 @@ -820,7 +820,8 @@ anv_nir_compute_push_layout(nir_shader *nir,
@@ -98,7 +98,7 @@ index b0582789bee..2c0485cc66e 100644
        progress = true;
     }
 diff --git a/src/intel/vulkan/anv_nir_opt_pointer_block_loads.c b/src/intel/vulkan/anv_nir_opt_pointer_block_loads.c
-index d86e71a3997..c9cf474a219 100644
+index d86e71a3..c9cf474a 100644
 --- a/src/intel/vulkan/anv_nir_opt_pointer_block_loads.c
 +++ b/src/intel/vulkan/anv_nir_opt_pointer_block_loads.c
 @@ -142,7 +142,8 @@ replace_with_block(nir_builder *b, nir_intrinsic_instr *load,
@@ -150,7 +150,7 @@ index d86e71a3997..c9cf474a219 100644
     return progress;
  }
 diff --git a/src/intel/vulkan/anv_shader.h b/src/intel/vulkan/anv_shader.h
-index d8e00f63047..23a9fada27a 100644
+index d8e00f63..23a9fada 100644
 --- a/src/intel/vulkan/anv_shader.h
 +++ b/src/intel/vulkan/anv_shader.h
 @@ -131,6 +131,11 @@ struct anv_shader_data {
@@ -166,10 +166,10 @@ index d8e00f63047..23a9fada27a 100644
  
  VkResult anv_shader_create(struct anv_device *device,
 diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
-index af31a166112..2a3b60a9c23 100644
+index 356f2c68..3e9874d7 100644
 --- a/src/intel/vulkan/anv_shader_compile.c
 +++ b/src/intel/vulkan/anv_shader_compile.c
-@@ -1904,6 +1904,9 @@ anv_shader_lower_push_layout(struct anv_device *device,
+@@ -1916,6 +1916,9 @@ anv_shader_lower_push_layout(struct anv_device *device,
        (struct anv_descriptor_set_layout * const *) shader_data->info->set_layouts;
     const uint32_t set_layout_count = shader_data->info->set_layout_count;
  
@@ -179,7 +179,7 @@ index af31a166112..2a3b60a9c23 100644
     NIR_PASS(_, nir, anv_nir_compute_push_layout,
                 pdevice, shader_data->key.base.robust_flags,
                 &(struct anv_nir_push_layout_info) {
-@@ -1926,6 +1929,7 @@ anv_shader_lower_push_layout(struct anv_device *device,
+@@ -1938,6 +1941,7 @@ anv_shader_lower_push_layout(struct anv_device *device,
                    .pointer_block_loads   = pdevice->drirc.perf.promote_cbv_push_buffer &&
                                             pdevice->drirc.perf.push_pointer_block_loads,
                    .speculate_pointer_loads = speculate_pointer_loads,
@@ -187,7 +187,7 @@ index af31a166112..2a3b60a9c23 100644
                    .optimal_ranges        = pdevice->drirc.perf.push_pointer_optimal_ranges,
                    .range_holes           = pdevice->drirc.perf.push_pointer_optimal_ranges &&
                                             pdevice->has_scratch_page,
-@@ -2676,9 +2680,14 @@ anv_shader_attempt_is_better(const struct anv_shader_data *shader_data,
+@@ -2689,9 +2693,14 @@ anv_shader_attempt_is_better(const struct anv_shader_data *shader_data,
   *      variant needs before the rounding, so one more compile is normally
   *      enough.
   *
@@ -204,7 +204,7 @@ index af31a166112..2a3b60a9c23 100644
   * anv_shader_attempt_is_better()).
   */
  static bool
-@@ -2707,6 +2716,7 @@ anv_shader_keep_threads(struct anv_device *device,
+@@ -2720,6 +2729,7 @@ anv_shader_keep_threads(struct anv_device *device,
     uint32_t max_pointer_push_length = UINT32_MAX;
     bool speculate_pointer_loads =
        anv_shader_speculate_pointer_loads(device->physical);
@@ -212,7 +212,7 @@ index af31a166112..2a3b60a9c23 100644
  
     for (unsigned tries = 0; tries < 3; tries++) {
        const struct genisa_stats *stats = anv_shader_vrt_stats(shader_data);
-@@ -2748,17 +2758,32 @@ anv_shader_keep_threads(struct anv_device *device,
+@@ -2761,17 +2771,32 @@ anv_shader_keep_threads(struct anv_device *device,
           break;
  
        /* Give up as much promotion as the largest of the two that the
@@ -252,7 +252,7 @@ index af31a166112..2a3b60a9c23 100644
           speculate_pointer_loads = false;
        } else {
           /* Nothing left to give up, or not what keeps the shader from the
-@@ -2797,11 +2822,15 @@ anv_shader_keep_threads(struct anv_device *device,
+@@ -2810,11 +2835,15 @@ anv_shader_keep_threads(struct anv_device *device,
           break;
        }
  

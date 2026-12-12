@@ -21,7 +21,7 @@ environment").
  1 file changed, 42 insertions(+)
 
 diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
-index c9c09e14d1f..3478f41b244 100644
+index 5b854e00..b7d87481 100644
 --- a/src/intel/vulkan/anv_shader_compile.c
 +++ b/src/intel/vulkan/anv_shader_compile.c
 @@ -224,6 +224,46 @@ set_layouts_get_layout_type(struct anv_descriptor_set_layout * const *set_layout
@@ -71,7 +71,7 @@ index c9c09e14d1f..3478f41b244 100644
  void
  anv_shader_init_uuid(struct anv_physical_device *device)
  {
-@@ -348,6 +388,8 @@ anv_shader_init_uuid(struct anv_physical_device *device)
+@@ -351,6 +391,8 @@ anv_shader_init_uuid(struct anv_physical_device *device)
     uint8_t blake3[BLAKE3_KEY_LEN];
     _mesa_blake3_final(&ctx, blake3);
     memcpy(device->shader_binary_uuid, blake3, sizeof(device->shader_binary_uuid));

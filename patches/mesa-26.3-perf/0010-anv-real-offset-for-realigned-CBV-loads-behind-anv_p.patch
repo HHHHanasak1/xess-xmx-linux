@@ -37,10 +37,10 @@ other anv_push_pointer_* options, which were developed on top of it.
  4 files changed, 65 insertions(+), 6 deletions(-)
 
 diff --git a/src/intel/vulkan/anv_drirc_gen.py b/src/intel/vulkan/anv_drirc_gen.py
-index 89aca780eaa..b168f8644c2 100644
+index 835da734..bcbbf621 100644
 --- a/src/intel/vulkan/anv_drirc_gen.py
 +++ b/src/intel/vulkan/anv_drirc_gen.py
-@@ -199,6 +199,9 @@ def declare_options(android_version):
+@@ -203,6 +203,9 @@ def declare_options(android_version):
          B("anv_promote_cbv_to_push_buffers", False,
            "Promote CBV 64bit pointers in push constant data to push buffers",
            c_name="promote_cbv_push_buffer"),
@@ -51,7 +51,7 @@ index 89aca780eaa..b168f8644c2 100644
            "Whether COMMON_SLICE_CHICKEN3 bit13 should be programmed to enable BTP+BTI RCC keying",
            c_name="state_cache_perf_fix"),
 diff --git a/src/intel/vulkan/anv_nir.h b/src/intel/vulkan/anv_nir.h
-index 573e64523b6..db318a98370 100644
+index 9e3492eb..1a5b2b55 100644
 --- a/src/intel/vulkan/anv_nir.h
 +++ b/src/intel/vulkan/anv_nir.h
 @@ -129,7 +129,7 @@ struct anv_nir_push_layout_info {
@@ -64,7 +64,7 @@ index 573e64523b6..db318a98370 100644
  bool anv_nir_compute_push_layout(nir_shader *nir,
                                   const struct anv_physical_device *pdevice,
 diff --git a/src/intel/vulkan/anv_nir_realign_cbv.c b/src/intel/vulkan/anv_nir_realign_cbv.c
-index 85a437bfbd9..734a12ac7f3 100644
+index 85a437bf..734a12ac 100644
 --- a/src/intel/vulkan/anv_nir_realign_cbv.c
 +++ b/src/intel/vulkan/anv_nir_realign_cbv.c
 @@ -65,15 +65,57 @@ realign_cbv(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
@@ -130,7 +130,7 @@ index 85a437bfbd9..734a12ac7f3 100644
 +                                     &exact_alignment);
  }
 diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
-index 3478f41b244..24ad6023039 100644
+index b7d87481..e2c1e456 100644
 --- a/src/intel/vulkan/anv_shader_compile.c
 +++ b/src/intel/vulkan/anv_shader_compile.c
 @@ -264,6 +264,16 @@ anv_report_test_switches(void)
@@ -160,7 +160,7 @@ index 3478f41b244..24ad6023039 100644
     const uint8_t code_motion = device->drirc.perf.code_motion;
     _mesa_blake3_update(&ctx, &code_motion, sizeof(code_motion));
  
-@@ -1642,7 +1655,8 @@ anv_shader_lower_nir(struct anv_device *device,
+@@ -1654,7 +1667,8 @@ anv_shader_lower_nir(struct anv_device *device,
         nir->info.stage <= MESA_SHADER_FRAGMENT) {
        /* Cleanup for the analysis, we don't want any ALU */
        cleanup_nir(nir);

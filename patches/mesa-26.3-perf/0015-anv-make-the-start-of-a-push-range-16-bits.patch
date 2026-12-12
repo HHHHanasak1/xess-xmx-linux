@@ -15,7 +15,7 @@ to the pipeline cache as is, so the padding is explicit.
  1 file changed, 11 insertions(+), 3 deletions(-)
 
 diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
-index 1945ef12ace..4c8b989fc95 100644
+index c79fd2bf..4ce9eefd 100644
 --- a/src/intel/vulkan/anv_private.h
 +++ b/src/intel/vulkan/anv_private.h
 @@ -1069,19 +1069,27 @@ struct anv_push_range {

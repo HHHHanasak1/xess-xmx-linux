@@ -28,10 +28,10 @@ Downstream only (xess-xmx performance series), not for upstream.
  1 file changed, 17 insertions(+)
 
 diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
-index e469fb5039d..3d262b3bf3d 100644
+index a3aef224..37ef0a3b 100644
 --- a/src/intel/vulkan/anv_physical_device.c
 +++ b/src/intel/vulkan/anv_physical_device.c
-@@ -203,6 +203,23 @@ anv_physical_device_init_drirc(struct anv_physical_device *device)
+@@ -204,6 +204,23 @@ anv_physical_device_init_drirc(struct anv_physical_device *device)
        return device->drirc_status;
     }
  
