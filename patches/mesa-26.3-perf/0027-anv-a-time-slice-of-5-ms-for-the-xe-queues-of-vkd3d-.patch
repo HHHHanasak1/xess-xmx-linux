@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx-linux <xmx@localhost>
+Date: Sat, 12 Dec 2026 23:51:27 +0900
+Subject: [PATCH] anv: a time slice of 5 ms for the xe queues of vkd3d-proton
+
+The GuC gives each context on an engine a time slice and switches between
+the contexts of one priority when it runs out: after 1 ms by default
+(timeslice_duration_us of the engine in sysfs). A D3D12 game whose command
+queues each get a Vulkan queue of their own (ANV_QUEUE_OVERRIDE=gc=4, which
+the xess-xmx package sets) has several contexts of its own on the render
+engine at once, its frame and the frame generation's work for example, and
+the GuC switched between them every millisecond.
+
+anv_xe_timeslice_us gives the render and compute queues of a device another
+slice: DRM_XE_EXEC_QUEUE_SET_PROPERTY_TIMESLICE when the exec queue is
+created. xe takes it from a process without CAP_SYS_NICE inside the
+engine's timeslice_duration_min..max (1 us to 10 s unless changed); a value
+it refuses leaves the queue the engine's own slice, with a warning, so the
+option cannot cost the device. Copy and video queues keep theirs. 0, the
+option's default, changes nothing.
+
+The built-in configuration and 00-anv-defaults.conf set it to 5000 for the
+engine vkd3d. Unlike the series' compiler and constants options it holds
+on every device: it changes no shader. The anv perf: line reports it.
+
+Arc B390 (Xe3, xe, kernel 7.3.5), Forza Horizon 6's benchmark with XeSS
+frame generation 3x and ANV_QUEUE_OVERRIDE=gc=4:
+
+  this build, anv_xe_timeslice_us=0: 114 fps, average latency 89.8 ms
+  this build, its default (5000):    114 fps, average latency 76.9 ms
+
+the GPU frame rate 49.9 in both, and with the driver's own two graphics
+queues 111-112 fps at 82.3-83.1 ms. An LD_PRELOAD that adds the same
+property to the series without this patch gave 113 fps at 90.9 and at
+77.8 ms. Death Stranding 2 keeps the gain of the four queues: 72.3 and 70.6
+fps with 5 ms (the GPU clocked 1% and 4% lower in the two runs), against
+72.4-72.6 with 1 ms and 63.3-63.5 with two graphics queues.
+
+Downstream only (xess-xmx performance series), not for upstream.
+---
+ src/intel/vulkan/00-anv-defaults.conf  | 10 ++++++++
+ src/intel/vulkan/anv_drirc_gen.py      |  3 +++
+ src/intel/vulkan/anv_physical_device.c | 23 ++++++++++++------
+ src/intel/vulkan/anv_shader_compile.c  |  6 ++++-
+ src/intel/vulkan/xe/anv_queue.c        | 32 +++++++++++++++++++++++++-
+ 5 files changed, 65 insertions(+), 9 deletions(-)
+
+diff --git a/src/intel/vulkan/00-anv-defaults.conf b/src/intel/vulkan/00-anv-defaults.conf
+index fa5a625..cd3738a 100644
+--- a/src/intel/vulkan/00-anv-defaults.conf
++++ b/src/intel/vulkan/00-anv-defaults.conf
+@@ -111,6 +111,16 @@
+             <option name="anv_push_pointer_hoist_loads" value="true" />
+             <option name="anv_shader_tune_defaults" value="true" />
+         </engine>
++        <!-- The GuC's time slice for the render and compute queues of
++             vkd3d-proton: 5 ms instead of the engine's 1 ms. With a Vulkan
++             queue for each D3D12 queue (ANV_QUEUE_OVERRIDE=gc=4) a game runs
++             several contexts of its own on the render engine, and the GuC
++             switched between them every millisecond. It changes no shader
++             and holds on every device, also where the entries above do not;
++             the built-in configuration (anv_physical_device.c) has it too. -->
++        <engine engine_name_match="vkd3d">
++            <option name="anv_xe_timeslice_us" value="5000" />
++        </engine>
+         <!-- Needed to avoid XeSS code paths. -->
+         <application name="Marvel's Spider-Man Remastered" executable="Spider-Man.exe">
+             <option name="force_vk_vendor" value="-1" />
+diff --git a/src/intel/vulkan/anv_drirc_gen.py b/src/intel/vulkan/anv_drirc_gen.py
+index d48dbbc..93ea8bc 100644
+--- a/src/intel/vulkan/anv_drirc_gen.py
++++ b/src/intel/vulkan/anv_drirc_gen.py
+@@ -258,6 +258,9 @@ def declare_options(android_version):
+         B("force_guc_low_latency", False,
+           "Enable low latency GuC strategy.",
+           c_name="guc_low_latency"),
++        I("anv_xe_timeslice_us", 0, 0, 10000000,
++          "Time slice in microseconds that the GuC gives the render and compute queues of the device (xe only; 0: the engine's own, timeslice_duration_us in sysfs)",
++          c_name="xe_timeslice_us"),
+ 
+         E("anv_stack_ids", 512, 256, 2048,
+           [EV(256,  "256 stackids"),
+diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+index 266f4f5..614a475 100644
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -103,6 +103,9 @@ anv_drirc_shader_cb(const void *hash_data,
+  * anv_nir_opt_pointer_block_loads()): they are a default only for a device
+  * whose VM gets a scratch page, where a read of unmapped memory returns
+  * zeros.
++ *
++ * anv_xe_timeslice_us, the GuC's time slice for the render and compute
++ * queues (xe/anv_queue.c), changes no shader and holds on every device.
+  */
+ #define ANV_BUILTIN_DRICONF(options)                                         \
+    "<driconf>\n"                                                             \
+@@ -113,6 +116,9 @@ anv_drirc_shader_cb(const void *hash_data,
+    "</device>\n"                                                             \
+    "</driconf>\n"
+ 
++#define ANV_BUILTIN_DRICONF_SCHED                                            \
++   "<option name=\"anv_xe_timeslice_us\" value=\"5000\" />\n"
++
+ #define ANV_BUILTIN_DRICONF_TUNE                                             \
+    "<option name=\"anv_shader_tune_defaults\" value=\"true\" />\n"
+ 
+@@ -157,9 +163,12 @@ anv_physical_device_init_drirc(struct anv_physical_device *device)
+    device->drirc_status = VK_SUCCESS;
+ 
+    static const char builtin_all[] =
+-      ANV_BUILTIN_DRICONF(ANV_BUILTIN_DRICONF_TUNE ANV_BUILTIN_DRICONF_PUSH);
++      ANV_BUILTIN_DRICONF(ANV_BUILTIN_DRICONF_SCHED ANV_BUILTIN_DRICONF_TUNE
++                          ANV_BUILTIN_DRICONF_PUSH);
+    static const char builtin_tune[] =
+-      ANV_BUILTIN_DRICONF(ANV_BUILTIN_DRICONF_TUNE);
++      ANV_BUILTIN_DRICONF(ANV_BUILTIN_DRICONF_SCHED ANV_BUILTIN_DRICONF_TUNE);
++   static const char builtin_sched[] =
++      ANV_BUILTIN_DRICONF(ANV_BUILTIN_DRICONF_SCHED);
+ 
+    driConfigFileParseParams params = {
+       .driverName = "anv",
+@@ -176,15 +185,15 @@ anv_physical_device_init_drirc(struct anv_physical_device *device)
+    anv_parse_dri_options(&device->drirc, &params);
+ 
+    /* Which of the built-in defaults hold for this device is known only with
+-    * its options: none where Jay does not compile the shaders (another
+-    * generation, INTEL_DEBUG=no-jay, anv_disable_jay), and without a scratch
+-    * page only the one that adds no read. The built-in configuration names
++    * its options: only the time slice where Jay does not compile the shaders
++    * (another generation, INTEL_DEBUG=no-jay, anv_disable_jay), and without a
++    * scratch page the time slice and the one that adds no read. The built-in configuration names
+     * neither anv_disable_jay nor anv_enable_scratch_page, so it has no say
+     * in this. Parse again with what holds; the shader options of the files
+     * land on the entries the first pass made.
+     */
+    const char *builtin =
+-      !anv_physical_device_uses_jay(device) ? NULL :
++      !anv_physical_device_uses_jay(device) ? builtin_sched :
+       !anv_physical_device_wants_scratch_page(device) ? builtin_tune :
+       builtin_all;
+    if (device->drirc_status == VK_SUCCESS && builtin != builtin_all) {
+@@ -212,7 +221,7 @@ anv_physical_device_init_drirc(struct anv_physical_device *device)
+          driQueryOptionb(unconfigured, "anv_push_pointer_block_loads");
+       device->drirc.perf.push_pointer_hoist_loads =
+          driQueryOptionb(unconfigured, "anv_push_pointer_hoist_loads");
+-      if (builtin == NULL) {
++      if (builtin == builtin_sched) {
+          device->drirc.perf.shader_tune_defaults =
+             driQueryOptionb(unconfigured, "anv_shader_tune_defaults");
+       }
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index 41f819a..f5408d4 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -230,7 +230,8 @@ set_layouts_get_layout_type(struct anv_descriptor_set_layout * const *set_layout
+  * engine of the application, on the compiler and on the scratch page (see
+  * anv_physical_device_init_drirc()). Printed when ANV_PERF_LOG is set and
+  * not 0, or when one of the variables below is in the environment; nothing
+- * is printed otherwise.
++ * is printed otherwise. The line also gives the time slice of the render and
++ * compute queues (anv_xe_timeslice_us, xe/anv_queue.c).
+  */
+ static void
+ anv_report_perf_switches(const struct anv_physical_device *device)
+@@ -250,6 +251,7 @@ anv_report_perf_switches(const struct anv_physical_device *device)
+       "anv_push_pointer_block_loads",
+       "anv_push_pointer_hoist_loads",
+       "anv_shader_tune_defaults",
++      "anv_xe_timeslice_us",
+    };
+    const char *log = os_get_option("ANV_PERF_LOG");
+    bool report = log != NULL && log[0] != '\0' && strcmp(log, "0") != 0;
+@@ -277,6 +279,7 @@ anv_report_perf_switches(const struct anv_physical_device *device)
+            "anv_push_pointer_optimal_ranges=%s "
+            "anv_push_pointer_block_loads=%s "
+            "anv_push_pointer_hoist_loads=%s "
++           "anv_xe_timeslice_us=%u "
+            "scratch_page=%s jay=%s",
+            engine != NULL ? engine : "(none)",
+            tune, tune_set ? "" : " (default)",
+@@ -287,6 +290,7 @@ anv_report_perf_switches(const struct anv_physical_device *device)
+            device->drirc.perf.push_pointer_optimal_ranges ? "true" : "false",
+            device->drirc.perf.push_pointer_block_loads ? "true" : "false",
+            device->drirc.perf.push_pointer_hoist_loads ? "true" : "false",
++           (unsigned)device->drirc.perf.xe_timeslice_us,
+            device->has_scratch_page ? "true" : "false",
+            intel_use_jay_for_stage(&device->info,
+                                    MESA_SHADER_FRAGMENT) ? "true" : "false");
+diff --git a/src/intel/vulkan/xe/anv_queue.c b/src/intel/vulkan/xe/anv_queue.c
+index 2564ffc..c44c31a 100644
+--- a/src/intel/vulkan/xe/anv_queue.c
++++ b/src/intel/vulkan/xe/anv_queue.c
+@@ -152,13 +152,43 @@ create_engine(struct anv_device *device,
+        physical->info.supports_low_latency_hint)
+       create.flags |= DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT;
+ 
++   /* The GuC switches between the contexts of one priority on an engine when
++    * a context's time slice runs out (timeslice_duration_us of the engine in
++    * sysfs, 1 ms by default). anv_xe_timeslice_us gives the render and
++    * compute queues another one; xe takes it from a process without
++    * CAP_SYS_NICE inside the engine's timeslice_duration_min..max. Added
++    * last, it is the head of the chain and can be left out again.
++    */
++   struct drm_xe_ext_set_property timeslice_ext = {
++      .property = DRM_XE_EXEC_QUEUE_SET_PROPERTY_TIMESLICE,
++      .value = physical->drirc.perf.xe_timeslice_us,
++   };
++   if (timeslice_ext.value != 0 &&
++       (queue_family->engine_class == INTEL_ENGINE_CLASS_RENDER ||
++        queue_family->engine_class == INTEL_ENGINE_CLASS_COMPUTE)) {
++      intel_xe_gem_add_ext((uint64_t *)&create.extensions,
++                           DRM_XE_EXEC_QUEUE_EXTENSION_SET_PROPERTY,
++                           &timeslice_ext.base);
++   }
++
+    int ret;
+    bool retry;
+    do {
+       ret = intel_ioctl(device->fd, DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &create);
+       retry = pxp_needed && ret == -1 && errno == EBUSY;
+-      if (retry)
++      if (retry) {
+          usleep(1000);
++      } else if (ret == -1 && errno == EINVAL &&
++                 create.extensions == (uintptr_t)&timeslice_ext) {
++         /* A slice outside the engine's limits: the queue keeps the
++          * engine's own rather than the device being lost.
++          */
++         mesa_logw("anv_xe_timeslice_us=%u is outside the limits of the "
++                   "engine, the queue keeps the engine's time slice",
++                   (unsigned)timeslice_ext.value);
++         create.extensions = timeslice_ext.base.next_extension;
++         retry = true;
++      }
+    } while (retry);
+    vk_free(&device->vk.alloc, instances);
+    if (ret)
+-- 
+2.53.0
+
