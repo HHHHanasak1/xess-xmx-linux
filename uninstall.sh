@@ -1,9 +1,9 @@
 #!/bin/bash
 # uninstall.sh - undo install.sh: remove the session environment file, the shim watcher and the session check, put every
-# stock igdext64.dll back (Proton bundles and prefixes), remove ControlLib.dll and the Proton launch hook, undo the
-# XESS / FSR file swaps and tools/fsr-fg.sh changes left in game folders, and delete the run-time kernel folders inside
-# the prefixes. The package folder, the compiler bundle and per-game enable.sh blocks are left alone (use disable.sh for
-# those).
+# stock igdext64.dll back (Proton bundles and prefixes), remove the driver store folders install.sh made in prefixes,
+# ControlLib.dll and the Proton launch hook, undo the XESS / FSR file swaps and tools/fsr-fg.sh changes left in game
+# folders, and delete the run-time kernel folders inside the prefixes. The package folder, the compiler bundle and
+# per-game enable.sh blocks are left alone (use disable.sh for those).
 set -u
 PKG="$(cd "$(dirname "$0")" && pwd)"
 rm -f "$HOME/.config/environment.d/50-xess-xmx.conf"
@@ -39,6 +39,10 @@ while IFS= read -r lib; do
   shopt -s nocaseglob
   for f in "$lib"/steamapps/compatdata/*/pfx/drive_c/windows/system32/[d]riverstore/[f]ilerepository/[i]gd_faux.inf_1/igdext64.dll; do
     restore_shim "$f"
+  done
+  # the folders install.sh made where no Proton had made one (Proton 11.0): gone again, unless something else is in them
+  for m in "$lib"/steamapps/compatdata/*/pfx/drive_c/windows/system32/[d]riverstore/[f]ilerepository/[i]gd_faux.inf_1/"$XMX_FAUX_MARK"; do
+    [ -f "$m" ] && rm -f "$m" && rmdir "${m%/*}" 2>/dev/null
   done
   shopt -u nocaseglob
   for d in "$lib"/steamapps/common/Proton*/; do remove_hook "${d%/}"; done
