@@ -54,6 +54,9 @@
 # The game's own old libraries are not given the Intel GPU (DXVK_CONFIG=dxgi.customVendorId = 8086 would): Cyberpunk
 # 2077's XeSS-FG 1.1.0.19 then crashes at startup, inside libxess_fg.dll; with the SDK's 1.3.1.78 it works.
 # The variables behind them go into Proton's user_settings, which never override one the launch options set themselves.
+# Without any option, while the package's driver or layer is on: the extensions VKD3D_DISABLE_EXTENSIONS must hold
+# (vkd3d_extensions), and no_staggered_submit in VKD3D_CONFIG, so that vkd3d-proton does not submit the game's command
+# lists one at a time where XeSS frame generation's own D3D12 queue shares a Vulkan queue with the game's (vkd3d_config)
 # XESS=latest: while the game runs, each libxess.dll / libxess_fg.dll / libxell.dll in the game folder that is older
 # than the SDK's is renamed to <name>.xmx-orig and replaced by a link to the SDK's file; each libxess_dx11.dll by a link
 # to the package's (dx11bridge/, XeSS for D3D11 on D3D12), with the SDK's libxess.dll added next to it if the game has
@@ -715,6 +718,35 @@ def vkd3d_extensions(s):
         SETTINGS["VKD3D_DISABLE_EXTENSIONS"] = ",".join(missing)
 
 
+def vkd3d_config(s):
+    """no_staggered_submit in VKD3D_CONFIG while the package's driver or layer is on. A D3D12 queue that shares its
+    Vulkan queue with an active queue of higher priority gets its command lists submitted one at a time by
+    vkd3d-proton, each after the previous one has completed (its staggered submissions, meant for FSR 3 frame
+    generation on drivers with one graphics queue). XeSS frame generation creates a direct queue of its own, which
+    shares a Vulkan queue with the game's on ANV's two graphics queues: the render engine then idles about 1 ms per
+    present, e.g. Cyberpunk 2077 at 3x on an Arc B390 at 27 W, 126.3-127.5 -> 133.5-134.0 fps at the same latency.
+    Forza Horizon 6 (FSR_FG=inject) keeps its frame rate and latency; without frame generation nothing is staggered.
+    A game the GPU limits gains nothing and runs 1-2% slower, its GPU clocked lower at the same power (Resident Evil 4
+    with OFLOW_FG=1 at 25 W). vkd3d-proton does this itself in Unreal Engine games (Proton Experimental, GE-Proton).
+    A value of the launch options gets it added, an empty one stays: VKD3D_CONFIG= %command% turns this off for a
+    game. (ANV_QUEUE_OVERRIDE=gc=4, a Vulkan queue for each D3D12 one, does as much for Cyberpunk but costs GPU time
+    where frame generation runs beside the game: Forza Horizon 6's GPU frame rate 8% lower.)"""
+    env = s.env if s else os.environ
+    if not env.get("ANV_CM_KERNEL_DIR") and "VK_LAYER_XESS_xmx" not in env.get("VK_LOADER_LAYERS_ENABLE", ""):
+        return   # not installed, or session-check.sh switched to the stock drivers for this session
+    flag = "no_staggered_submit"
+    cur = env.get("VKD3D_CONFIG")
+    if cur is None:
+        SETTINGS["VKD3D_CONFIG"] = flag
+    elif not cur.strip() or flag in cur.replace(";", ",").replace(" ", ",").split(","):
+        return   # turned off for this game (an empty value), or there already; vkd3d-proton splits at , ; and spaces
+    elif s:
+        s.env["VKD3D_CONFIG"] = cur.rstrip(",; ") + "," + flag
+        say("VKD3D_CONFIG=%s: %s added (VKD3D_CONFIG= turns it off)" % (cur, flag))
+    else:
+        say("VKD3D_CONFIG=%s is set and cannot be changed here: add %s to it" % (cur, flag))
+
+
 def game_folder():
     """the game's folder: Steam's STEAM_COMPAT_INSTALL_PATH, else (a non-Steam shortcut) the folder of the executable
     Proton starts, unless that is too wide to walk and swap in: /, the home folder or one above it, Wine's windows
@@ -893,6 +925,7 @@ def main():
     # VKD3D_DISABLE_EXTENSIONS in the launch options replaces the session's
     s = proton_session()
     vkd3d_extensions(s)
+    vkd3d_config(s)
     # SteamOS Game Mode hands the session's environment to Steam through a systemd EnvironmentFile
     # ($XDG_RUNTIME_DIR/gamescope-environment, written with `env`), which drops the backslashes of an unquoted value:
     # install.sh's path then arrives as C:windowssystem32... and XeSS never finds the shim under Proton 11.0

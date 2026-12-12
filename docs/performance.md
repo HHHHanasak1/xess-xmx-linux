@@ -130,7 +130,7 @@ Forza Horizon 6's built-in benchmark, 3x (`FSR_FG=inject`), from the game's resu
 
 ## 4. What Is On by Default: the Layer's Three Modes and the Swap Chain Under Frame Generation
 
-Five things are on without a launch option ([launch-options.md](launch-options.md#what-is-on-by-default)): in a D3D12 game on the package's Vulkan layer, fragment shaders compiled per pixel (`XMX_LAYER_FSR`), large buffer clears by a compute shader (`XMX_LAYER_FILL`) and one kernel submission per `ExecuteCommandLists` (`XMX_LAYER_SUBMIT_BARRIER`); with a game's own XeSS frame generation, five swap chain images and a frame latency of the Presents per rendered frame + 2 (`IGDEXT_XEFG_SWAPCHAIN_IMAGES`, `XESS_LATENCY_FRAMES`).
+Five things are on without a launch option ([launch-options.md](launch-options.md#what-is-on-by-default)): in a D3D12 game on the package's Vulkan layer, fragment shaders compiled per pixel (`XMX_LAYER_FSR`), large buffer clears by a compute shader (`XMX_LAYER_FILL`) and one kernel submission per `ExecuteCommandLists` (`XMX_LAYER_SUBMIT_BARRIER`); with a game's own XeSS frame generation, five swap chain images and a frame latency of the Presents per rendered frame + 2 (`IGDEXT_XEFG_SWAPCHAIN_IMAGES`, `XESS_LATENCY_FRAMES`). A sixth, vkd3d-proton without its staggered submissions (`VKD3D_CONFIG=no_staggered_submit`, set by the Proton hook), was measured on its own: [the end of this section](#vkd3d-protons-staggered-submissions).
 
 **Test**: measured 2026-12-08, Wuthering Waves, XeSS SR + FG 4x, Arc B390, 144 Hz panel (ONEXPLAYER 3 at 35 W, SteamOS, 1920x1200, the package's unpatched Mesa 26.3.1 + layer, vkd3d-proton of GE-Proton11-16, the low latency on, no frame limiter). The game stood at one spot; a run's frame rate is the mean of 70 s.
 
@@ -164,6 +164,25 @@ Five things are on without a launch option ([launch-options.md](launch-options.m
 
 **Not measured:** other games; 2x and 3x with the swap chain's two numbers; a frame rate limiter or V-Sync (by the sources of vkd3d-proton and gamescope the larger frame latency then lets up to three more images wait for the display: `XESS_LATENCY_FRAMES=off`); the FSR routes and `OFLOW_FG`, where the two numbers are not set; Xe2 hardware; the layer's modes next to the package's patched drivers (`MESA=26.3` in a stock-mode session), where they are off by default for that reason.
 
+### vkd3d-proton's Staggered Submissions
+
+XeSS frame generation creates a D3D12 queue of its own. Mesa's Intel driver offers two graphics queues, so vkd3d-proton puts that queue on the Vulkan queue of the game's direct queue, and then submits the game's command lists one at a time, each after the previous one has completed, so that the other queue's work can go in between (its staggered submissions, meant for FSR 3 frame generation on drivers with a single graphics queue). In vkd3d-proton's queue profile an `ExecuteCommandLists` of the game took 805 us (median) at 3x against 25 us without frame generation, and the render engine stood idle about 1 ms per Present. The Proton hook turns this off with `VKD3D_CONFIG=no_staggered_submit` ([launch-options.md](launch-options.md#what-is-on-by-default)).
+
+**Test**: 2026-12-09 and 2026-12-10, ONEXPLAYER 3 at 27 W (the SoC limit read back in every run), SteamOS, 1920x1200, the package's unpatched Mesa 26.3.1 + layer with the five above, vkd3d-proton of GE-Proton11-16. The built-in benchmarks with the settings of sections 1 and 2, frame generation 3x; the runs of the settings interleaved. Latency in Cyberpunk 2077 is the shim's figure (XeLL's simulation start to the return of `Present`, the mean over the benchmark), in Forza Horizon 6 the game's own.
+
+| | Cyberpunk 2077, XeSS-FG 3x | Forza Horizon 6, `FSR_FG=inject` 3x |
+|---|---|---|
+| vkd3d-proton as it is | 126.3–127.5 fps (six runs); latency 36.4 and 35.0 ms | 110 fps (four runs), GPU 54.2–54.3; latency 78.6–78.8 ms |
+| `VKD3D_CONFIG=no_staggered_submit` | 133.5–134.0 fps (four runs, +5.3%); latency 35.1 and 34.3 ms | 110 fps (two runs), GPU 53.8 and 54.3; latency 79.2 and 78.9 ms |
+| `ANV_QUEUE_OVERRIDE=gc=4` (not used) | 133.1 and 133.2 fps (+4.8%) | 109 and 110 fps, GPU 49.2 and 49.8 (−8%); latency 79.6 and 78.7 ms |
+
+- Without frame generation nothing is staggered: Cyberpunk 2077 gave 62.9 fps with the setting, 62.8–63.1 without.
+- Forza Horizon 6 is held by its CPU render thread (section 2): a change on the GPU side shows in its GPU frame rate, not in its frame rate.
+- Where the GPU limits, there is no idle time to win back, and the setting cost 1–2%. Resident Evil 4 with `OFLOW_FG=1` (2026-12-10, its own profile of 25 W read back in every run, vkd3d-proton of Proton Experimental, standing at one spot in the game for about 80 s a run, the settings in ABBA order): at 2x 41.32 and 41.38 fps (real frames) against 41.53 and 41.85 (−0.8%), at 3x 36.69 and 36.60 against 37.40 and 37.11 (−1.6%), at the same latency. The game kept the render engine 86–91% busy and the GT never idled in any run; with the setting the GPU clock was 45–55 MHz lower at the same power in every pair.
+- Four graphics queues from the driver (`ANV_QUEUE_OVERRIDE=gc=4`) give each D3D12 queue a Vulkan queue of its own, which ends the staggering as well. But with frame generation's work in a hardware context of its own beside the game's, the GPU got less done: in Forza Horizon 6 the GPU frame rate fell 8% and the share of time the GPU limited rose from 10% to 44%; in Wuthering Waves at 4x, at its 144 fps limit, the render engine was 2 to 2.5 points busier for the same frames. The hook uses vkd3d-proton's setting for that reason.
+- The vkd3d-proton of GE-Proton11-16 and Proton Experimental turns the staggered submissions off by itself in Unreal Engine games. It detected Wuthering Waves as Unreal Engine 4.26.2 ("Applying default Unreal Engine workarounds" in its log), so the setting changes nothing there. The vkd3d-proton of Proton 11.0 does not do this.
+- The render engine still stands idle about 1 ms per rendered frame, with and without frame generation. There the GPU has finished a frame before the game's CPU side has the next one ready: at 27 W the CPU and the GPU limit about equally, and power moved to the CPU (a higher CPU clock) shortened the gap by as much as it slowed the GPU, at the same frame rate.
+
 ---
 
 ## 5. Summary
@@ -179,7 +198,7 @@ The baseline is the behavior **without this project**: Mesa 26.1.2 + DP4a (Steam
 
 - Super resolution alone, moving from "without this project" to "26.3 + XMX": Cyberpunk 2077 is 28% faster, with about 23 percentage points coming from the newer driver (Jay) and about 5 from XMX. Forza Horizon 6, held back by its render thread, gains 7% in overall frame rate and 16% on the GPU.
 - With frame generation 3x on top, both games run at 2.3–2.5 times the starting frame rate, and the low latency lowers the latency of a game's own XeSS-FG by 30% (Cyberpunk 2077: 45.1 -> 31.7 ms) at a slightly higher frame rate (section 3).
-- What is on by default since 2026-12-08 (section 4) is not in the tables above, which are older: in Wuthering Waves at 4x it gave 4 to 6% more frames a second by day and 2 to 3% at night at the same latency, above the panel's refresh rate.
+- What is on by default since 2026-12-08 (section 4) is not in the tables above, which are older: in Wuthering Waves at 4x it gave 4 to 6% more frames a second by day and 2 to 3% at night at the same latency, above the panel's refresh rate. vkd3d-proton without its staggered submissions, the sixth, gave Cyberpunk 2077 at 3x 5% more frames a second at 27 W, at the same latency; a game the GPU limits gains nothing from it (Resident Evil 4 at 25 W: 1–2% fewer).
 - Issue [#19](https://github.com/HHHHanasak1/xess-xmx-linux/issues/19) also has a Final Fantasy VII Rebirth comparison showing about +15% total gain (roughly half from Jay, half from XMX). Not measured yet: image quality differences, and how much the game itself slows down because vkd3d-proton runs without `VK_EXT_descriptor_buffer`.
 
 ---
