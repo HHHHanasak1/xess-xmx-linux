@@ -11,6 +11,7 @@
 #   5. VKD3D_DISABLE_EXTENSIONS in stock, perf and patched mode, with lists and MESA of the launch options, and
 #      XESS_HEAP=1
 #   6. no_staggered_submit in VKD3D_CONFIG in stock, perf and patched mode, and with a value of the launch options
+#   7. ANV_QUEUE_OVERRIDE=gc=4 in stock, perf and patched mode, and with a value of the launch options
 # The sandbox is a temporary folder with a package made of this tree's hook plus stand-ins for the binaries, a HOME
 # and a prefix: nothing outside it is touched, and no Proton, Steam, GPU or network is needed.
 # Run: python3 tools/tests/hook-sandbox.py     (KEEP=1 keeps the sandbox and prints its path)
@@ -523,7 +524,8 @@ def main():
             ("XESS_HEAP=2: refused, the list as it is", stock, "XESS_HEAP=2", "", "unknown value"),
             ("not installed, XESS_HEAP=1: nothing", {}, "XESS_HEAP=1", "", "nothing to do")):
         r = run("neither", line, session=session)
-        names = (["VKD3D_CONFIG=no_staggered_submit"] if session else []) + (["VKD3D_DISABLE_EXTENSIONS=" + want] if want else [])
+        names = (["ANV_QUEUE_OVERRIDE=gc=4", "VKD3D_CONFIG=no_staggered_submit"] if session else []) + \
+            (["VKD3D_DISABLE_EXTENSIONS=" + want] if want else [])
         exp = " | " + " ".join(names) if names else ""
         ok("VKD3D_DISABLE_EXTENSIONS, " + what,
            r["out"] == exp and (said is None or any(said in l for l in r["log"])),
@@ -533,16 +535,18 @@ def main():
     # submit the game's command lists one at a time next to XeSS-FG's own queue); added to a value of the launch
     # options, an empty one turns it off
     flag = "VKD3D_CONFIG=no_staggered_submit"
+    anv = "ANV_QUEUE_OVERRIDE=gc=4 "   # section 7's variable, next to it wherever the package is on
     for what, session, line, want, said in (
-            ("stock mode: set", stock, "", " | " + flag, None),
-            ("patched mode: set", patched, "", " | " + flag, None),
-            ("perf mode: set", perf, "", " | " + flag, None),
-            ("xmx-stock.sh: set", wrapper, "", " | " + flag, None),
+            ("stock mode: set", stock, "", " | " + anv + flag, None),
+            ("patched mode: set", patched, "", " | " + anv + flag, None),
+            ("perf mode: set", perf, "", " | " + anv + flag, None),
+            ("xmx-stock.sh: set", wrapper, "", " | " + anv + flag, None),
             ("with XESS=auto as well", stock, "XESS=auto", None, None),
             ("a value of the launch options: added to it, and said so", stock, "VKD3D_CONFIG=dxr,",
-             " | VKD3D_CONFIG=dxr,no_staggered_submit", "added"),
-            ("a value of the launch options that has it: as it is", stock, "VKD3D_CONFIG=dxr;no_staggered_submit", "", None),
-            ("an empty value of the launch options turns it off", stock, "VKD3D_CONFIG=", "", None),
+             " | " + anv + "VKD3D_CONFIG=dxr,no_staggered_submit", "added"),
+            ("a value of the launch options that has it: as it is", stock, "VKD3D_CONFIG=dxr;no_staggered_submit",
+             " | " + anv.strip(), None),
+            ("an empty value of the launch options turns it off", stock, "VKD3D_CONFIG=", " | " + anv.strip(), None),
             ("not installed: nothing", {}, "", "", None)):
         r = run("neither", line, session=session)
         if want is None:   # the route's own variables next to it: only that this one is among them
@@ -550,6 +554,23 @@ def main():
         else:
             good = r["out"] == want and (said is None or any(said in l for l in r["log"]))
         ok("VKD3D_CONFIG, " + what, good, "[%s], want [%s]; %s" % (r["out"], want, "; ".join(r["log"])))
+
+    # ---- 7. ANV_QUEUE_OVERRIDE=gc=4 while the package's driver or layer is on (a Vulkan queue for each D3D12 direct
+    # queue); a value of the launch options stays as it is, an empty one turns it off
+    gc4 = "ANV_QUEUE_OVERRIDE=gc=4"
+    for what, session, line, has in (
+            ("stock mode: set", stock, "", True),
+            ("patched mode: set", patched, "", True),
+            ("perf mode: set", perf, "", True),
+            ("xmx-stock.sh: set", wrapper, "", True),
+            ("with XESS=auto as well", stock, "XESS=auto", True),
+            ("a value of the launch options stays as it is", stock, "ANV_QUEUE_OVERRIDE=gc=2", False),
+            ("an empty value of the launch options turns it off", stock, "ANV_QUEUE_OVERRIDE=", False),
+            ("not installed: nothing", {}, "", False)):
+        r = run("neither", line, session=session)
+        names = r["out"].split(" | ")[-1].split() if " | " in r["out"] else []
+        good = (gc4 in names) == has and not any(n.startswith("ANV_QUEUE_OVERRIDE=") and n != gc4 for n in names)
+        ok("ANV_QUEUE_OVERRIDE, " + what, good, "[%s]; %s" % (r["out"], "; ".join(r["log"])))
 
     if not os.environ.get("KEEP"):
         shutil.rmtree(sb, ignore_errors=True)
