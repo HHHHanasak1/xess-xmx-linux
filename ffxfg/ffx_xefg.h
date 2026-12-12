@@ -289,6 +289,11 @@ struct ScState {
         uint64_t lastEnd = 0;        // the last return of the proxy's Present (QPC)
         double frameMs = 0;          // the interval of those returns, smoothed
         double lateMs = 1.0;         // late wake-ups of the wait (WaitUntil)
+        // FFX_XEFG_ASYNC: the wait is the game's, at its next hand-over (FgSwapChain::DoPresent): how long, as
+        // LatHold works it out on our thread; what the game waited at the last one; late wake-ups of that wait (the
+        // game's thread only)
+        std::atomic<float> asyncHold{0}, asyncHeld{0};
+        double asyncLateMs = 1.0;
         bool on = false;
         uint64_t abStart = 0;        // FFX_XEFG_AB: 0 = as before, 1 = answers as of the last Present, 2 = our wait too
         int abTurn = -1, abSaid = -1;
@@ -434,7 +439,8 @@ bool PaceStop(ScState* st);
 void LatGpuStart(ScState* st);
 bool LatGpuStop(ScState* st);
 void LatGpuSignal(ScState* st);
-float LatHold(ScState* st, uint64_t tEnd, float blockMs, uint64_t first, uint64_t start, bool ok);
+float LatHold(ScState* st, uint64_t tEnd, float blockMs, uint64_t first, uint64_t start, bool ok, bool handedOver);
+void WaitUntil(uint64_t due, double& lateMs);
 // ffx_xefg_shown.cpp
 void HookFactory();
 #ifdef FFXFG_DEBUG

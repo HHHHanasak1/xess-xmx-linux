@@ -161,6 +161,14 @@ bool PaceStop(ScState* st)
 //     latency waitable object, XeLL's sleep and its SIMULATION_START marker follow the wait: the XMX shim's log
 //     (IGDEXT_XELL_LOG) shows the time from there to the end of the frame's present, as for a game with its own
 //     XeSS-FG.
+//     With FFX_XEFG_ASYNC the game's next frame starts where its Present hands the frame over (DoPresent), while
+//     our thread is still in the proxy's Present. A wait on our thread would not start that frame later, it
+//     would only hold the game at its next Present (Resident Evil Requiem at 5x, 2026-12-11: the wait grew to 13
+//     to 17 ms a frame, and the 1% and 0.1% lows dropped by 6 fps). So LatHold, on our thread, only works out the
+//     wait, and the game's thread waits it at its next hand-over; there a frame is held up in front of its present
+//     by its Present's wait for the frame before (AsyncWait). Resident Evil Requiem at 5x, 2026-12-12: 28.3 real
+//     fps and 51 ms from a frame's start to the end of its present, against 27.5 fps and 71 ms without a wait
+//     (whose 1% and 0.1% lows are about 3 and 7 fps higher).
 //     That alone is right while the GPU is what the frames wait for and the game submits a frame's work as it goes
 //     (CONTROL Resonant). Two cases need the GPU's side as well (LatGpu: a fence on the game's queue after each proxy
 //     Present tells when the GPU finished a frame, HookEcl when the game submitted the first work of the next one).
@@ -204,7 +212,7 @@ typedef LONG(NTAPI* PFN_NtDelayExecution)(BOOLEAN alertable, PLARGE_INTEGER inte
 
 // Waits until `due` (QPC): NtDelayExecution in 100 ns units, stopping short by the late wake-up seen recently (a maximum
 // that decays), the rest yielded away
-static void WaitUntil(uint64_t due, double& lateMs)
+void WaitUntil(uint64_t due, double& lateMs)
 {
     static PFN_NtDelayExecution delay =
         (PFN_NtDelayExecution)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDelayExecution");
@@ -326,7 +334,11 @@ void LatGpuSignal(ScState* st)
 // until its next frame should start, and returns that wait in ms. `blockMs`: how long this frame was held up in
 // front of its present; `first`: when the game submitted its first work (0 = not seen: its Present call counts);
 // `start`: when the frame started (st->frameStart when its Present was called).
-float LatHold(ScState* st, uint64_t tEnd, float blockMs, uint64_t first, uint64_t start, bool ok)
+// `handedOver` (FFX_XEFG_ASYNC): this runs on our thread, and the game started its next frame when its Present handed
+// this one over. A wait here would not move that start: it would only hold the game at its next Present, inside the
+// frame it is meant to start later. So the wait is the game's own, at its next hand-over (FgSwapChain::DoPresent):
+// this only works out how long (asyncHold) and takes what the game waited at the last one (asyncHeld).
+float LatHold(ScState* st, uint64_t tEnd, float blockMs, uint64_t first, uint64_t start, bool ok, bool handedOver)
 {
     ScState::LatCtl& c = st->lat;
     const float dt = c.lastEnd ? QpcMs(c.lastEnd, tEnd) : 0;
@@ -394,6 +406,7 @@ float LatHold(ScState* st, uint64_t tEnd, float blockMs, uint64_t first, uint64_
     float held = 0;
     if (!on || !steady) {
         c.hold = 0;
+        c.asyncHold = 0;
         c.prevEarly = 0;
         c.unheld = 0;
         c.frameMs = steady ? dt : 0;
@@ -449,11 +462,22 @@ float LatHold(ScState* st, uint64_t tEnd, float blockMs, uint64_t first, uint64_
         if (g_holdMs > 0)   // FFX_XEFG_HOLD
             c.hold = g_holdMs;
         c.hold = std::max(0.0, std::min(c.hold, std::min(0.8 * c.frameMs, 100.0)));
-        if (c.hold >= 0.05) {
-            WaitUntil(tEnd + (uint64_t)(c.hold * (double)g_qpf.QuadPart / 1000.0), c.lateMs);
-            held = QpcMs(tEnd, Qpc());
-            c.logWaited++;
-            c.logWait += held;
+        if (handedOver) {
+            // the game's thread waits it at its next hand-over; what it waited at the last one is this frame's
+            c.asyncHold = c.hold >= 0.05 ? (float)c.hold : 0.0f;
+            held = c.asyncHeld.load();
+            if (held >= 0.05f) {
+                c.logWaited++;
+                c.logWait += held;
+            }
+        } else {
+            c.asyncHold = 0;
+            if (c.hold >= 0.05) {
+                WaitUntil(tEnd + (uint64_t)(c.hold * (double)g_qpf.QuadPart / 1000.0), c.lateMs);
+                held = QpcMs(tEnd, Qpc());
+                c.logWaited++;
+                c.logWait += held;
+            }
         }
     }
     c.lastHeld = held;

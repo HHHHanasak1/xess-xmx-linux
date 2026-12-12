@@ -367,10 +367,10 @@ void AfterPresent(ScState* st, uint32_t id, HRESULT hr, UINT sync, UINT flags, u
     }
     if (!handedOver && g_capAuto && g_timedQueue.load() == st->queue)
         g_wantFrameStart = true;   // the game's next submission starts the next frame on the GPU (HookEcl)
-    // The low latency: the game stays here until its next frame should start. Then the frame latency waitable object
-    // is released (a game that waits on it starts there) and the frame starts for XeLL: its sleep (XeLL's own
-    // interval, if one is set) and SIMULATION_START.
-    const float held = LatHold(st, tEnd, blockMs, first, start, SUCCEEDED(hr));
+    // The low latency: the game stays here until its next frame should start (with FFX_XEFG_ASYNC: at its next
+    // hand-over, LatHold). Then the frame latency waitable object is released (a game that waits on it starts there)
+    // and the frame starts for XeLL: its sleep (XeLL's own interval, if one is set) and SIMULATION_START.
+    const float held = LatHold(st, tEnd, blockMs, first, start, SUCCEEDED(hr), handedOver);
     FrameDone(st, hr);
     uint64_t t0 = Qpc();
     XellStartFrame(st, next);
