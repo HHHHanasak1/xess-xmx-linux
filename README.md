@@ -1,5 +1,7 @@
 # XeSS XMX on Linux (Proton) for Intel Arc: Xe-HPG, Xe2, Xe3
 
+[![Downloads](https://img.shields.io/github/downloads/HHHHanasak1/xess-xmx-linux/total)](https://github.com/HHHHanasak1/xess-xmx-linux/releases) [![Latest release](https://img.shields.io/github/v/release/HHHHanasak1/xess-xmx-linux)](https://github.com/HHHHanasak1/xess-xmx-linux/releases/latest) [![Stars](https://img.shields.io/github/stars/HHHHanasak1/xess-xmx-linux)](https://github.com/HHHHanasak1/xess-xmx-linux/stargazers)
+
 Run Intel **XeSS** super resolution (upscaling) and **XeSS frame generation** inside Steam Proton games on the GPU's **XMX** (Xe Matrix Extensions, hardware matrix units) engines. Under stock Wine and Proton, XeSS falls back to generic **DP4a** (8-bit integer dot-product instructions) shaders and caps frame generation at 2x. This package runs the native XMX kernels and multi-frame generation without a Windows driver and without rebuilding or patching Proton or vkd3d-proton (Proton's Direct3D 12 to Vulkan translation layer): in a Proton's folder, the installer only replaces the `igdext64.dll` that Proton bundles and adds a `user_settings.py` hook for the launch options.
 
 ## Supported GPUs
