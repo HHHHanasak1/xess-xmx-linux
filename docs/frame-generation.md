@@ -46,7 +46,7 @@ A panel shows one image per refresh: 144 a second at 144 Hz. With frame generati
 
 * **Above the refresh rate, a higher number is not more images on screen.** What it still says is that the game renders more frames, so the image shown at a refresh is a little newer.
 * **A frame rate limiter at or below the refresh rate loses nothing you can see.** It keeps the generated frames evenly spaced and saves power, which is why the advice above stands.
-* **Frame rates above the refresh rate say little about what the GPU saves.** Measured 2026-12-08, Wuthering Waves, XeSS SR + FG 4x, Arc B390, 144 Hz panel, at 150 to 174 presents a second, with three swap chain images and a frame latency of 3: a change that took 3.85% off the GPU time per present (the layer's three modes) raised the frame rate by 3.3% by day and by about 1% at night, because the swap chain held the game back ([section 2](#the-swap-chain-under-frame-generation-xess_latency_frames); [performance.md](performance.md), section 4). To compare two settings, use a frame rate below the refresh rate, or the GPU time.
+* **Frame rates above the refresh rate say little about what the GPU saves.** Measured 2026-12-08, Wuthering Waves, XeSS SR + FG 4x, Arc B390, 144 Hz panel, at 150 to 174 presents a second, with three swap chain images and a frame latency of 3: a change that took 3.85% off the GPU time per present (the layer's three modes) raised the frame rate by 3.3% by day and by about 1% at night, because the swap chain held the game back ([section 2](#the-swap-chain-under-frame-generation-xess_latency_frames)). To compare two settings, use a frame rate below the refresh rate, or the GPU time.
 
 ---
 
@@ -96,32 +96,15 @@ The switches for ruling out one part of the low latency when debugging (`IGDEXT_
 
 ### Measured
 
-Arc B390, SteamOS, 1920x1200, 144 Hz VRR, 2026-11-15. Separate runs, interleaved, at the same spot or in the same benchmark, without input. Latency is the time from a frame's start to the moment the GPU has finished its first shown image. "Off" is `XESS_LL=off`; "20261115" is the release with the queue rule of this section. Full data and method are in [performance.md](performance.md), section 3.
-
-| Path | Game | Off | 20261113 | 20261115 |
-|---|---|---|---|---|
-| A game's own XeSS-FG | Cyberpunk 2077, built-in benchmark, 3x | 116.6 fps, latency 45.1 ms | 118.1 fps, as 20261115 | 119.2 fps, **31.7 ms** |
-| FSR routes | CONTROL Resonant, 3x | 35.2 ms a frame, latency 37.2 ms | 33.8 ms, 52.6 ms | 33.0 ms, **48.4 ms** |
-| | Resident Evil Requiem, 3x | 41.3 ms, 42.0 ms | 31.9 ms, 54.1 ms | 31.5 ms, 54.0 ms |
-| | Forza Horizon 6, built-in benchmark, 3x (`FSR_FG=inject`) | 71 fps, the game's latency 126.5 ms | 102 fps, 103.3 ms | 103 fps, 101.8 ms |
-| `OFLOW_FG=1` | Resident Evil 4, 2x | 23.8 ms, 38.4 ms | 24.3 ms, 39.7 ms | 24.2 ms, 38.2 ms |
-
-* **A game's own XeSS-FG:** the wait lowers the latency by 30%, and the benchmark is 2% faster with it.
-* **FSR routes:** with `XESS_LL=off` the swap chain answers the game's questions itself, and a game that asks about each frame waits until the GPU is done. The GPU idles and nothing queues, but the frame rate drops. Whether the latency is then lower depends on where the game reads its input: lower in CONTROL Resonant, higher in Resident Evil Requiem and in Forza Horizon 6's benchmark. The answers bring the frame rate up, and the wait then takes away the queue that comes with it, as far as the check allows. In CONTROL Resonant at 3x, the only one of these with a real queue on the GPU, `20261115` lets that queue decide the wait: 52.6 -> 48.4 ms at a slightly shorter frame time. Where nothing queues, both releases are equal.
-* **`OFLOW_FG`:** in Resident Evil 4 nothing queues at this spot, and all settings give about the same result.
-
-**Earlier test of the wait alone** (the shim's wait, release 20261104, Wuthering Waves on an Arc B390 at 22 W SoC with 3x frame generation, against no wait):
-  - **GPU-limited** (fixed spot, 10 minutes): **69.0 ms -> 34.8 ms (−50%)** at ~25.1 ms frame time.
-  - **CPU-limited** (CPU held to ~2 W, 4–6 minutes): **76.1 ms -> 47.8 ms (−37%)** at 28.7 ms frame time.
-  - **Render-thread-limited** (moving in a heavy scene, ~6 minutes): **105.5 ms -> 67.2 ms (−36%)** at ~42.1 ms frame time.
+The low latency is on, as it is by default, in every run with frame generation and this project in [performance.md](performance.md)'s measurements of release 20261213. The latency figures there are the frame generation DLL's on the FSR routes and with `OFLOW_FG`, and Forza Horizon 6's own ([performance.md](performance.md#4-latency)); those runs did not compare the low latency with `XESS_LL=off`.
 
 ### Present on a Thread of Its Own (`XESS_ASYNC`)
 
 XeSS-FG's `Present` first waits until its presentation thread is through with the previous frame's images, then presents the first image of this frame itself and returns; at 3x the presentation thread presents the other two (at 2x the game's thread presents both). At 3x that wait can take most of a frame. A game that records its next frame only after `Present` returned then leaves the GPU idle meanwhile. With `XESS_ASYNC=1`, the game's `Present` hands the frame to a thread of its own, which calls XeSS-FG's `Present`, and returns at once; the next `Present` waits until that one is done, so one frame at most is in flight. Meanwhile the game is told the back buffer index the swap chain will have after that `Present`, and a resize, a fullscreen change or a colour space change waits for the frame in flight first. On the FSR routes and with `OFLOW_FG`, the XeLL markers that the frame generation DLL sends for the game during that `Present` go out once it has returned, as they would without the option.
 
-It works on every path. The frame generation DLL (the FSR routes, `OFLOW_FG`) does it by default since 2026-12, but not under a frame cap (since 2026-12-11, below): `XESS_ASYNC=0` (the hook sets `FFX_XEFG_ASYNC=0`) turns it off there, and `XESS_ASYNC=1` (`FFX_XEFG_ASYNC=1`) turns it on under a frame cap too. For the shim (a game's own XeSS-FG) it stays opt-in: `XESS_ASYNC=1` sets `IGDEXT_XEFG_ASYNC=1`.
+It works on every path. The frame generation DLL (the FSR routes, `OFLOW_FG`) does it by default, but not under a frame cap (below): `XESS_ASYNC=0` (the hook sets `FFX_XEFG_ASYNC=0`) turns it off there, and `XESS_ASYNC=1` (`FFX_XEFG_ASYNC=1`) turns it on under a frame cap too. For the shim (a game's own XeSS-FG) it is opt-in: `XESS_ASYNC=1` sets `IGDEXT_XEFG_ASYNC=1`.
 
-Arc B390, SteamOS, 1920x1200, 144 Hz VRR, 3x, 2026-11-19, two runs each, interleaved. The runs were made before the FSR routes did it by default: "On" is `XESS_ASYNC=1`, "Off" is without it (on the FSR routes now `XESS_ASYNC=0`):
+Measured on 2026-11-19: Arc B390, SteamOS, 1920x1200, 144 Hz VRR, 3x, two runs each, interleaved. "On" is the `Present` on a thread of its own (`XESS_ASYNC=1`), "Off" on the game's thread (what `XESS_ASYNC=0` gives on the FSR routes):
 
 | Game | Off | On |
 |---|---|---|
@@ -132,8 +115,8 @@ Arc B390, SteamOS, 1920x1200, 144 Hz VRR, 3x, 2026-11-19, two runs each, interle
 
 * **Forza Horizon 6** is where it helps: with the frame generation DLL's `FFX_XEFG_TIMES=1`, 5% of the frames took 40 ms or more without it (their images bunch up: in such a frame the longest gap between two shown images is about 100 times the shortest), and none above 31 ms with it. The average frame time drops only from 25.9 to 25.1 ms: the rest of the GPU's idle time is in the game's own frame, not in `Present`.
 * **CONTROL Resonant, Cyberpunk 2077**, and Resident Evil Requiem on 2026-11-19, keep the GPU busy all the time (88% and more of its render engine): nothing to gain, and in Cyberpunk 2077, whose `Present` takes only 1–2 ms, the extra thread costs about 1%. On 2026-12-11 Resident Evil Requiem's GPU needed about 31 ms for a rendered frame and the game's thread about 36 ms for the frame and its `Present`: with the `Present` on the game's thread it ran at 27.4 real fps at 4x, with it at 30.8–31.0.
-* **The low latency** (on by default on the FSR routes) holds the game's next frame back on the game's thread, right after its `Present` has handed the frame over (since 2026-12-12). Resident Evil Requiem (`FSR=xess`), 25 W, 2026-12-11 and 12: at 5x 28.2–28.4 real fps and a latency figure of about 51 ms, against 27.4–27.7 fps and about 71 ms with no wait; at 4x 31.0 fps and 49 ms, against 30.9 fps and 60 ms. The 1% low is 1–3 fps and the 0.1% low 3–7 fps lower than with no wait; `XESS_LL=auto:4` starts the frames so much earlier that the wait goes, and with it the difference, at 71 ms. Forza Horizon 6: unchanged (111 fps, 53 and 59 stutters, the game's latency 78 ms).
-* **Under a frame cap** the frame generation DLL leaves it off unless `XESS_ASYNC=1` is set (since 2026-12-11): under `OFLOW_FG`'s `FFX_XEFG_CAP=auto`, a fixed `FFX_XEFG_CAP`, or XeLL's fixed cap (`IGDEXT_XELL_CAP=<us>`). There it costs latency: the cap's sleep (XeLL's) runs on that thread after the game's `Present` has returned, so it falls inside the game's next frame, whose `Present` waits for it. Resident Evil 4 with `OFLOW_FG` at 2x (`FFX_XEFG_CAP=auto` caps the real frame rate there), 25 W, 2026-12-11, two runs each: about 42 real fps either way; with `XESS_ASYNC=1` the 1% low is about 2 fps and the 0.1% low about 3 fps higher, but the latency figure the frame generation DLL logs (from the game's `Present` returning to the end of its next frame's `Present`) is 30 ms against 16–19 ms without it. A wait of the DLL's own on the game's thread in place of XeLL's sleep, tried the same evening, came to 20–23 ms, without the higher lows: the game's next frame still starts while the DLL's thread is in the previous frame's `Present`.
+* **The low latency** (on by default on the FSR routes) holds the game's next frame back on the game's thread, right after its `Present` has handed the frame over. Resident Evil Requiem (`FSR=xess`), 25 W, 2026-12-11 and 12: at 5x 28.2–28.4 real fps and a latency figure of about 51 ms, against 27.4–27.7 fps and about 71 ms with no wait; at 4x 31.0 fps and 49 ms, against 30.9 fps and 60 ms. The 1% low is 1–3 fps and the 0.1% low 3–7 fps lower than with no wait; `XESS_LL=auto:4` starts the frames so much earlier that the wait goes, and with it the difference, at 71 ms. Forza Horizon 6: unchanged (111 fps, 53 and 59 stutters, the game's latency 78 ms).
+* **Under a frame cap** the frame generation DLL leaves it off unless `XESS_ASYNC=1` is set: under `OFLOW_FG`'s `FFX_XEFG_CAP=auto`, a fixed `FFX_XEFG_CAP`, or XeLL's fixed cap (`IGDEXT_XELL_CAP=<us>`). There it costs latency: the cap's sleep (XeLL's) runs on that thread after the game's `Present` has returned, so it falls inside the game's next frame, whose `Present` waits for it. Resident Evil 4 with `OFLOW_FG` at 2x (`FFX_XEFG_CAP=auto` caps the real frame rate there), 25 W, 2026-12-11, two runs each: about 42 real fps either way; with `XESS_ASYNC=1` the 1% low is about 2 fps and the 0.1% low about 3 fps higher, but the latency figure the frame generation DLL logs (from the game's `Present` returning to the end of its next frame's `Present`) is 30 ms against 16–19 ms without it. A wait of the DLL's own on the game's thread in place of XeLL's sleep, tried the same evening, came to 20–23 ms, without the higher lows: the game's next frame still starts while the DLL's thread is in the previous frame's `Present`.
 
 **30 fps after enabling frame generation:** A game can pass a 33.3 ms (30 fps) frame cap to XeLL right after it enables frame generation, and clear it only when the pause menu is opened and closed (Wuthering Waves does). The shim's fix replaces any non-zero cap arriving within 1.5 s of enabling frame generation with the previous interval (`IGDEXT_XELL_LOG=1` logs `frame cap ... keeping` lines when this triggers). It is on by default for Wuthering Waves only; `IGDEXT_XELL_FIXCAP=1` applies it in any game.
 
@@ -172,13 +155,13 @@ And it gives the swap chain that XeSS-FG creates a frame latency of the Presents
 
 | Images, frame latency | By day | At night |
 |---|---|---|
-| 3, 3 (vkd3d-proton's own; the release before) | 164.1–164.5 fps, 36–38 ms | 150.4–153.5 fps, 39 ms; vkd3d-proton waits for an image 540–690 ms of every second |
+| 3, 3 (vkd3d-proton's own) | 164.1–164.5 fps, 36–38 ms | 150.4–153.5 fps, 39 ms; vkd3d-proton waits for an image 540–690 ms of every second |
 | 5, 3 | 171.0–173.7 fps, 35–37 ms; it waits for an image 0.0–0.4 ms of every second | 152.6 fps, 37–39 ms, the render engine only 91% busy; 156.8 fps in a second run, which has no log |
-| 3, 6 | 171.8–172.5 fps, 35–37 ms | 156.4 fps, 39–40 ms (with every frame started 2 ms earlier, `XESS_LL=auto:2`; without that 157.5 fps, and the check of the release before took the wait away: 61–68 ms); it waits for an image 300–680 ms of every second |
+| 3, 6 | 171.8–172.5 fps, 35–37 ms | 156.4 fps, 39–40 ms (with every frame started 2 ms earlier, `XESS_LL=auto:2`); it waits for an image 300–680 ms of every second |
 | 5, 6, both set by hand | – | 158.8 fps, 38.5–41.6 ms, the render engine 95.6% busy (with every frame started 2 ms earlier, `XESS_LL=auto:2`) |
-| **5, 6, set by the shim (the default now)** | **173.8 and 170.2 fps, 33–37 ms** | **155.1 and 156.5 fps, 38–43 ms** |
+| **5, 6, set by the shim (the default)** | **173.8 and 170.2 fps, 33–37 ms** | **155.1 and 156.5 fps, 38–43 ms** |
 
-Every row but the first also had the three modes of the package's Vulkan layer on, which are on by default too; alone they gave 169.7 fps by day and about 1% at night ([performance.md](performance.md), section 4). Without them, a frame latency of 6 gave 168.3 and 169.7 fps by day.
+Every row but the first also had the three modes of the package's Vulkan layer on, which are on by default too; alone they gave 169.7 fps by day and about 1% at night. Without them, a frame latency of 6 gave 168.3 and 169.7 fps by day.
 
 * **By day the display limited.** Five images, the larger frame latency, and both together end at the same frame rate within the spread of the runs (170 to 174 fps): the frame rate is above the refresh rate there, and the display shows no more than it can ([section 1](#the-displays-limit)). With a frame rate limiter at or below the refresh rate, as [section 1](#display-mode-and-frame-rate-limiters) recommends, the swap chain does not hold the game back in this way.
 * **At night the GPU limited.** Five images alone changed nothing in the run that has a log (the frame took 26.2 ms with the low latency's wait and without it, while the GPU idled 9% of the time); with the larger frame latency the frame rate is 3 to 4% above the first row, about 1% of which is the layer's.
@@ -292,14 +275,9 @@ Because the upscaler receives less information than a full frame generation inte
 * **No HUD-less image or UI layer:** The HUD is interpolated along with the rest of the image and can ghost.
 * **No camera orientation vectors:** XeSS-FG gets a fixed identity view matrix with the real projection matrix, so fast camera turns may distort more.
 
-Measured in Forza Horizon 6 on an Arc B390 at 27 W SoC, 1920x1200 output (1280x800 rendered), on the same road:
+In Forza Horizon 6's built-in benchmark on an Arc B390 at 27 W SoC, 1920x1200 output (1280x800 rendered), this route gave 85 fps at 2x and 137 fps at 4x in stock mode, 84 and 138 in perf mode, against 50 fps with the game's own XeSS super resolution alone ([performance.md](performance.md#forza-horizon-6)).
 
-| Multiplier | Rendered | Shown |
-|---|---|---|
-| 2x (`XESS_FG=2`) | ~46 fps | ~93 fps |
-| 3x (`XESS_FG=3`) | ~38 fps | ~115 fps |
-
-The SoC is at its power limit in both runs. The second generated frame (3x instead of 2x) costs about 4.8 ms: about 2.7 ms in XeSS-FG, 0.9 ms for gamescope to compose it, and the rest unattributed. The Steam performance overlay made no measurable difference.
+Every further generated frame costs GPU time. On a road of the game at 27 W, with the SoC at its power limit in both runs, the second generated frame (3x instead of 2x) cost about 4.8 ms: about 2.7 ms in XeSS-FG, 0.9 ms for gamescope to compose it, and the rest unattributed. The Steam performance overlay made no measurable difference.
 
 ---
 
@@ -333,10 +311,10 @@ Tested on an Arc B390, SteamOS, 1920x1200, 144 Hz VRR display:
 
 | Game | Engine | Without Frame Generation | Rendered | Shown | Frame Time of the Rendered Frames |
 |---|---|---|---|---|---|
-| **Resident Evil 4 (2023)** | RE Engine, FSR 2 only | about 50 fps | about 41 fps | about 82 fps | 95th percentile within 0.01 to 1.8 ms of the median |
+| **Resident Evil 4 (2023)** | RE Engine, FSR 2 only | 55.7 fps | 41.7 fps | 83.3 fps | 95th percentile within 0.01 to 1.8 ms of the median |
 | **Viewfinder** | Unity 2022.3 (`-force-d3d12`) | not measured | about 70 fps | about 140 fps (the display's limit) | 95th percentile within 0.01 to 0.03 ms of the median |
 
-The image was accurate in both games, including where Viewfinder swaps large parts of the scene at once.
+The image was accurate in both games, including where Viewfinder swaps large parts of the scene at once. Resident Evil 4's frame rates are those of [performance.md](performance.md#resident-evil-4) at 2x (release 20261213, stock mode, 25 W), which also has 4x; its frame times are from an earlier test of this route.
 
 ### GPU Cost and Even Frame Pacing (`FFX_XEFG_CAP=auto`)
 
@@ -347,7 +325,7 @@ The image was accurate in both games, including where Viewfinder swaps large par
 | Motion vector expansion (`oflow_expand.hlsl`) | about 0.1 ms |
 | XeSS-FG interpolation | about 2.6 ms (same as with a game's own motion vectors) |
 
-In Resident Evil 4 at 1920x1200, frame rate is about 50 fps without frame generation and about 41 fps rendered (82 fps shown) with `OFLOW_FG=1`. Half-resolution optical flow (`FFX_XEFG_OFLOW_DIV=2`) gave only 3 to 4 fps more with frame generation with a worse image, so full resolution (`1`) is the default.
+In Resident Evil 4, half-resolution optical flow (`FFX_XEFG_OFLOW_DIV=2`) gave only 3 to 4 fps more with frame generation, with a worse image, so full resolution (`1`) is the default.
 
 **Automatic rendered frame-rate cap (`FFX_XEFG_CAP=auto`):**
 Because generated frames sit between two rendered ones, an uneven rendered frame rate shows directly (uncapped Resident Evil 4 swung between 20 and 28 ms per rendered frame). By default with `OFLOW_FG=1`, the DLL limits the rendered frame rate through XeLL's frame cap (`FFX_XEFG_CAP=auto`):
