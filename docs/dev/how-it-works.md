@@ -165,7 +165,7 @@ The bindless builds of vkd3d-proton's `VK_EXT_descriptor_heap` mode (`-bl` in th
 
 The patched driver runs the session in patched mode: by default on every Intel GPU that `layer/gpu-ids.txt` does not list (Xe-HPG, Arrow Lake-H, and Xe2 or Xe3 IDs outside that list), elsewhere after `XMX_DRIVER=patched ./install.sh` and a new login. Per game, `MESA=26.3` or `MESA=26.1` in the launch options loads it in any mode ([../drivers.md](../drivers.md#1-session-wide-driver-mode-xmx_driver); stock mode, with the layer, is in section 6).
 
-The XMX patches come in two series: `patches/` for Mesa `26.1.2` and `patches/mesa-26.3/` for Mesa `26.3.2`. The latter also holds `0006` to `0010` (four fixes of Mesa bugs, and five per-game entries of Mesa's `driconf` left out), and the package's driver without the XMX patches carries those as well. Both series share identical `anv_cm.c`, `anv_cm.h`, and `genX_cm.c` files (enforced by CI in `.github/workflows/build.yml`); version differences in upstream Mesa structs are abstracted behind `anv_cm_bind_state` and `ANV_CM_*` macros in `anv_private.h`.
+The XMX patches come in two series: `patches/` for Mesa `26.1.2` and `patches/mesa-26.3/` for Mesa `26.3.2`. The latter also holds `0006` to `0011` (five fixes of Mesa bugs, and five per-game entries of Mesa's `driconf` left out), and the package's driver without the XMX patches carries those as well. Both series share identical `anv_cm.c`, `anv_cm.h`, and `genX_cm.c` files (enforced by CI in `.github/workflows/build.yml`); version differences in upstream Mesa structs are abstracted behind `anv_cm_bind_state` and `ANV_CM_*` macros in `anv_private.h`.
 
 ### Patch `0001`: Kernel Injection, Payload, and Binding Tables
 
@@ -213,7 +213,7 @@ In Mesa 26.3, `brw_nir_lower_cmat` (cooperative matrix lowering) leaves dead `ni
 
 ### Patch `0008` (Mesa 26.3 only): Leftover Matrices of the Dot Product Vectorizer
 
-The same `UNREACHABLE` is reached by shaders without cooperative matrices: `brw_nir_opt_systolic_vectorize` (Xe2 and Xe3) builds the matrices for a DPAS product in `function_temp` variables and leaves their stores behind when it gives up on a chain of dot products (one of XeSS's DP4a kernels in Wuthering Waves). Patch `0008` removes them in the pass ([building.md](building.md#0008-brw-systolic-vectorize-leftover-matricespatch-2632-also-in-the-unpatched-driver)). The package's driver without the XMX patches (`lib/mesa-stock-26.3.2/`) is built with `0006` to `0010` as well.
+The same `UNREACHABLE` is reached by shaders without cooperative matrices: `brw_nir_opt_systolic_vectorize` (Xe2 and Xe3) builds the matrices for a DPAS product in `function_temp` variables and leaves their stores behind when it gives up on a chain of dot products (one of XeSS's DP4a kernels in Wuthering Waves). Patch `0008` removes them in the pass ([building.md](building.md#0008-brw-systolic-vectorize-leftover-matricespatch-2632-also-in-the-unpatched-driver)). The package's driver without the XMX patches (`lib/mesa-stock-26.3.2/`) is built with `0006` to `0011` as well.
 
 ### Patches `0007`, `0009`, `0010` and `0011` (Mesa 26.3 only): Other Changes Outside the XMX Feature
 
