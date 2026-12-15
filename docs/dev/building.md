@@ -13,8 +13,9 @@ patches/                      Mesa 26.1.2 ANV: 0001 kernel injection and run-tim
                               0003 Large GRF (Xe-HPG, Xe2), 0005 sampler descriptor tables (FSR 4 on XMX);
                               patches/mesa-26.3/: the same for Mesa 26.3, plus what the unpatched driver carries
                               too: 0006 and 0008, Jay crash fixes (cooperative matrix and dot product shaders), 0007,
-                              an upstream Jay fix for a GPU hang, 0009, five RE Engine games left on Jay, and 0010,
-                              a Jay fix for a GPU hang (threads without a render target write end with SENDC);
+                              an upstream Jay fix for a GPU hang, 0009, five RE Engine games left on Jay, 0010,
+                              a Jay fix for a GPU hang (threads without a render target write end with SENDC), and
+                              0011, NIR halt lowered before Jay (a GPU hang with ray tracing);
                               patches/mesa-license/: Mesa's license statement and
                               MIT text, which the release archive carries for the drivers; patches/mesa-26.3-perf/:
                               this project's performance series for Mesa 26.3.2, Xe3's session driver (its README.md)
@@ -296,7 +297,7 @@ distrobox enter <box> -- /path/to/package/tools/rebuild-driver.sh 26.3.2      # 
 
 There are two series with the XMX patches: `patches/` for Mesa `26.1.2` and `patches/mesa-26.3/` for Mesa `26.3.2` (first contributed in [#19](https://github.com/HHHHanasak1/xess-xmx-linux/issues/19) for rc1), and next to them the performance series ([below](#patchesmesa-263-perf-2632-the-driver-of-perf-mode)); other versions require rebasing. Both build from the release tarballs on `archive.mesa3d.org` rather than git tags, because upstream deleted the `mesa-26.3.0-rc1` tag and its commit when `staging/26.3` was re-branched.
 
-To build patched Mesa `26.1.2` by hand (for `26.3.2`, use `mesa-26.3.2.tar.xz` with its SHA-256 from [the section above](#3-rebuilding-a-patched-driver-toolsrebuild-driversh) and `../patches/mesa-26.3/0*.patch` with the same Meson options; the unpatched `lib/mesa-stock-26.3.2/` driver is the same `26.3.2` tarball built with the same Meson options and only `../patches/mesa-26.3/0006-anv-cmat-vars-before-jay.patch`, `0007-jay-avoid-lowering-helper-predication.patch`, `0008-brw-systolic-vectorize-leftover-matrices.patch`, `0009-anv-re-engine-games-keep-jay.patch` and `0010-jay-sendc-for-the-closing-null-rt-write.patch`; `lib/mesa-perf-26.3.2/` is that driver with `../patches/mesa-26.3-perf/0*.patch` (`0001` to `0026`) applied after `0010`, [below](#patchesmesa-263-perf-2632-the-driver-of-perf-mode)):
+To build patched Mesa `26.1.2` by hand (for `26.3.2`, use `mesa-26.3.2.tar.xz` with its SHA-256 from [the section above](#3-rebuilding-a-patched-driver-toolsrebuild-driversh) and `../patches/mesa-26.3/0*.patch` with the same Meson options; the unpatched `lib/mesa-stock-26.3.2/` driver is the same `26.3.2` tarball built with the same Meson options and only `../patches/mesa-26.3/0006-anv-cmat-vars-before-jay.patch`, `0007-jay-avoid-lowering-helper-predication.patch`, `0008-brw-systolic-vectorize-leftover-matrices.patch`, `0009-anv-re-engine-games-keep-jay.patch`, `0010-jay-sendc-for-the-closing-null-rt-write.patch` and `0011-jay-lower-halt-to-returns.patch`; `lib/mesa-perf-26.3.2/` is that driver with `../patches/mesa-26.3-perf/0*.patch` (`0001` to `0027`) applied after `0011`, [below](#patchesmesa-263-perf-2632-the-driver-of-perf-mode)):
 
 ```bash
 curl -sfLO https://archive.mesa3d.org/mesa-26.1.2.tar.xz
