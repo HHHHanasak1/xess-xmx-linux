@@ -47,7 +47,7 @@ Then reboot or log out and back in so Steam drops the session environment variab
 
 ### Updating or Moving the Package Folder
 
-* **Updating to a new release:** Unpack the new release over the previous version (into the same folder), run `./install.sh`, and reboot or re-login. If the compiler toolchain or `.cmk` packer format changed, `xess-xmx-check.service` removes the patched driver's `*.cmk` files from the old toolchain in `~/.cache/xess-xmx/kernels` (the layer's `*.cml` files are not removed; new ones get new file names); the driver or layer compiles them again on next use.
+* **Updating to a new release:** Unpack the new release over the previous version (into the same folder), run `./install.sh`, and reboot or re-login. If the compiler toolchain or `.cmk` packer format changed, `xess-xmx-check.service` removes the patched driver's `*.cmk` files from the old toolchain in `~/.cache/xess-xmx/kernels` (the layer's `*.cml` files of the old toolchain go at a later login, once a game has run with the new layer); the driver or layer compiles them again on next use.
 * **Moving or deleting the package folder:** Before you move or delete the package folder, run `./uninstall.sh` from it; after moving, run `./install.sh` from the new location. If you delete or move the folder without running `./uninstall.sh`, `~/.config/xess-xmx/session-check.sh` detects that the folder is missing at your next login, points the session back to the system's stock Vulkan drivers so your desktop and games keep working (on DP4a, the 8-bit integer dot-product fallback), and writes `FAILED ... package folder ... not found` to `~/.cache/xess-xmx/driver-status`.
 
 ---

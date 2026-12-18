@@ -943,7 +943,10 @@ static bool
 read_cml(const struct xmx_dev_info *info, const char *hash, struct hpipe *hp, char *why, size_t whylen)
 {
    char dir[600], path[800];
-   xmx_cache_path(info, hash, dir, sizeof(dir), path, sizeof(path));
+   if (!xmx_cache_path(info, hash, dir, sizeof(dir), path, sizeof(path))) {
+      snprintf(why, whylen, "no kernel cache (neither XDG_CACHE_HOME nor HOME is an absolute path)");
+      return false;
+   }
    FILE *f = fopen(path, "rb");
    /* else the bindless build of the layer's heap mode (CMLB): surface k is table k, element 0, as replace_heap reads
     * it */

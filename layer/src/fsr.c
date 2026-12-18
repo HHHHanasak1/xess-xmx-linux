@@ -310,6 +310,7 @@ xfsr_reason_name(enum xfsr_reason r)
       [XFSR_R_XFB] = "transform feedback",
       [XFSR_R_PART] = "part left as made",
       [XFSR_R_MEMORY] = "out of memory",
+      [XFSR_R_CAP] = "kept code at its cap",
    };
    return (unsigned)r < XFSR_R_N ? names[r] : "?";
 }

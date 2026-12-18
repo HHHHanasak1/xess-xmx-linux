@@ -286,6 +286,25 @@ ok "patched again: the environment file as in the first run" cmp "$O/env1" "$ENV
 : > "$CALLS"
 ok "session check: fine" run "$O/check" bash "$PKG/tools/session-check.sh"
 no "session check: fine, the session is left alone" grep -q "set-environment" "$CALLS"
+# the layer's kernels of an older generation go, once one of the generation the package's layer computes now is there;
+# that file's name comes from the layer's own code (layer/src/compile.c)
+K="$HOME/.cache/xess-xmx/kernels"
+printf 'the layer, packer version cml1-l1\n' > "$PKG/layer/libVkLayer_xess_xmx.so"
+"$CC_BIN" -std=c11 -Wno-format-truncation -o "$S/cmlname" "$TREE/layer/tests/test_compile.c" "$TREE/layer/src/compile.c" \
+  "$TREE/layer/src/cmk.c" "$TREE/layer/src/placeholder.c" -lpthread || { echo "install-sandbox: the C compiler failed"; exit 2; }
+cur=$(ANV_CM_HELPER="$PKG/tools/cm-compile.sh" "$S/cmlname" name 0xb080 xe3 128 0)
+curbl=$(ANV_CM_HELPER="$PKG/tools/cm-compile.sh" "$S/cmlname" name 0xb080 xe3 128 1)
+mkdir -p "$K"
+old="$K/0123456789abcdef_b080_xe3-g128_0badc0de.cml"
+touch "$old" "$K/0123456789abcdef_b080_0badc0de.cmk" "$K/notes.txt"
+ok "kernel cache: the layer's file names" test "${cur%/*}" = "$K" -a "${curbl%/*}" = "$K" -a "$cur" != "$curbl"
+ok "kernel cache: session check" run "$O/kc1" bash "$PKG/tools/session-check.sh"
+ok "kernel cache: an older generation of the layer stays while none of the current one is there" test -e "$old"
+touch "$cur" "$curbl"
+ok "kernel cache: session check again" run "$O/kc2" bash "$PKG/tools/session-check.sh"
+ok "kernel cache: then it goes" test ! -e "$old"
+ok "kernel cache: the current generation stays" test -e "$cur" -a -e "$curbl"
+ok "kernel cache: the driver's files and other files are not the layer's to remove" test -e "$K/0123456789abcdef_b080_0badc0de.cmk" -a -e "$K/notes.txt"
 # where a driver takes Mesa's driconf defaults from: the package's carry their own (no note); one that reads the
 # system's /usr/share/drirc.d is reported when the system's Mesa is another version or unknown; one without any, always
 STATUS="$HOME/.cache/xess-xmx/driver-status"

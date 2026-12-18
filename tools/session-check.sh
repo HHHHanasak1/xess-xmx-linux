@@ -174,15 +174,18 @@ done
 #     and kept in CACHE/kernel-gens; a value from the previous session that is not computed any more belongs to a
 #     toolchain no driver can use again, and only the files with that value go. Kernels compiled with CM_DEVICE set or
 #     before this file existed are never touched (nor those of another package folder's toolchain). Not in a dry run.
+#     The layer's kernels (.cml, see below) are looked at by name and their own generation; kernel-gens is the driver's.
 if [ "${DRY:-0}" != 1 ] && [ -z "${XMX_CHECK_LIB:-}" ]; then
   packers=$( { grep -ho 'ANV_CM_PACKER_VERSION "[^"]*"' "$PKG"/patches/0001-*.patch "$PKG"/patches/*/0001-*.patch 2>/dev/null |
                  sed 's/.*"\(.*\)"/\1/'
                for so in "$PKG"/lib/mesa-*/libvulkan_intel.so; do [ -f "$so" ] && grep -aoE 'cmk2-[A-Za-z0-9]+' "$so"; done
                echo cmk2-c1; } | sort -u)
+  lpackers=$( { [ -f "$PKG/layer/libVkLayer_xess_xmx.so" ] && grep -aoE 'cml1-[A-Za-z0-9]+' "$PKG/layer/libVkLayer_xess_xmx.so"; } |
+                sort -u | tr '\n' ' ')
   # shellcheck disable=SC2086   # one argument per packer version
-  python3 - "$PKG/tools" "$CACHE" $packers <<'EOF' 2>&1 | sed 's/^/kernel cache: /'
-import glob, os, sys
-tools, cache, packers = sys.argv[1], sys.argv[2], sys.argv[3:]
+  python3 - "$PKG/tools" "$CACHE" "$lpackers" $packers <<'EOF' 2>&1 | sed 's/^/kernel cache: /'
+import glob, os, re, sys
+tools, cache, lpackers, packers = sys.argv[1], sys.argv[2], sys.argv[3].split(), sys.argv[4:]
 M = 0xffffffff
 def fnv(h, data):
     for b in data:
@@ -199,6 +202,7 @@ for sub in ("/../igc/neo/bin", "/../igc/igc/local/lib"):
     for n in names:
         if n.startswith("ocloc") or n.startswith("libigc.so."):
             h = fnv(h, os.fsencode(n))
+h_igc = h
 for s in ("/cmk_pack.py", "/cm-compile.sh"):
     try:
         with open(tools + s, "rb") as f:
@@ -228,6 +232,57 @@ if old != set(gens):
     with open(state + ".new", "w") as f:
         f.write("\n".join(gens) + "\n")
     os.replace(state + ".new", state)
+# The layer's kernels, <hash>_<pci id>_<gen>[-g<n>][-bl]_<value>.cml: <value> is xmx_toolchain_gen() of layer/src/
+# compile.c (the igc file names, cm-compile.sh without its blank lines and comment lines - xmx_script_hash -, the
+# layer's packer version, CM_DEVICE) mixed with the GRF cap <n> (0 without -g) as four bytes and, with -bl, the byte
+# 0x62. A file whose value the package's layer does not compute now is removed, but only if one file is there whose
+# value it does compute: that shows this copy computes the layer's values (until a game has run with the layer of
+# this package, nothing goes). The patched driver's .cmk files are not looked at here.
+def script(h, data):
+    kept = 0
+    for line in data.split(b"\n"):
+        s = line.lstrip(b" \t")
+        if s and not s.startswith(b"#"):
+            h = fnv(h, line + b"\n")
+            kept += len(line) + 1
+    return ((h ^ (kept & M)) * 16777619) & M
+try:
+    with open(tools + "/cm-compile.sh", "rb") as f:
+        lh = script(h_igc, f.read())
+except OSError:
+    lh = h_igc
+cmdev = os.fsencode(os.environ.get("CM_DEVICE", ""))
+lgens = {fnv(fnv(lh, p.encode()), cmdev) for p in lpackers}
+kdir = os.path.join(cache, "kernels")
+name = re.compile(r"[0-9a-f]{16}_[0-9a-f]{4,8}_[A-Za-z0-9]+(?:-g([0-9]+))?(-bl)?_([0-9a-f]{8})\.cml")
+cur, stale = 0, []
+try:
+    files = os.listdir(kdir)
+except OSError:
+    files = []
+for k in files:
+    m = name.fullmatch(k)
+    if not m or int(m.group(1) or 0) > M:
+        continue
+    grf = int(m.group(1) or 0)
+    values = set()
+    for g in lgens:
+        v = fnv(g, grf.to_bytes(4, "little"))
+        values.add("%08x" % (fnv(v, b"b") if m.group(2) else v))
+    if m.group(3) in values:
+        cur += 1
+    else:
+        stale.append(k)
+if cur:
+    n = 0
+    for k in stale:
+        try:
+            os.remove(os.path.join(kdir, k))
+            n += 1
+        except OSError:
+            pass
+    if n:
+        print("removed %d kernel(s) of the layer's older generations" % n)
 EOF
 fi
 

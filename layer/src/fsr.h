@@ -129,6 +129,7 @@ enum xfsr_reason {
    XFSR_R_XFB,              /* a stage with transform feedback: no bind is allowed while it is active */
    XFSR_R_PART,             /* linked from a library that was left as made */
    XFSR_R_MEMORY,           /* out of memory for the copy */
+   XFSR_R_CAP,              /* what is kept for dynamic variants has reached its cap (layer.c, XMX_LAYER_FSR_KEEP) */
    XFSR_R_N
 };
 const char *xfsr_reason_name(enum xfsr_reason r);
