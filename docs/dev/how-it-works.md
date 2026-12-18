@@ -523,6 +523,17 @@ The layer does the first of those (`XMX_LAYER_PACE=1`, `layer/src/pace.c`, off b
 
 With the pacing allowed and held off in turn within one launch, Wuthering Waves keeps its frame rate and Death Stranding 2 loses 3–4%. The rendered frame comes later because it is shown after its generated images, `(n − 1) / n` of a frame behind the first one; a game's own XeSS-FG does not see the hold. On the FSR routes the rule shows every image as well, at 2–8% less frame rate: there the game waits in `Present` until its images are shown, and an image the layer holds holds the game.
 
+**The compositor's own pass (the time slice, `XMX_LAYER_QUEUE_PRIORITY=low`).** With HDR on, gamescope composites every image on this driver: its DRM backend has no colour management on Intel's planes and composites any HDR frame of more than one layer, and in a session a frame always has a blank layer in the Steam overlay's place. So each image that pacing adds to the display is a pass more (Death Stranding 2: 3–4%), where an SDR image goes to the display as it is (Wuthering Waves: nothing). The pass also has to get the GPU: gamescope asks for a queue of realtime priority, ANV on the xe kernel driver has none above high, and gamescope falls back to the default priority, so the pass waits for the time slices of the game's queues. Death Stranding 2 at 3x, HDR, paced:
+
+| The game's queues | Images a second | Hand-over to refresh, p50 / p90 (ms) |
+|---|---|---|
+| 5 ms slice (perf driver) | 72.1 | 8.0 / 12.0 |
+| 5 ms slice, low priority | 71.4 | 2.1 / 3.05 |
+| 1 ms slice | 72.4 | 2.7 / 4.5 |
+| 1 ms slice, low priority | 72.5 | 1.8 / 2.6 |
+
+The 5 ms slice kept an image's work together on the GPU, which is what spaced the images before the layer did; with the layer spacing them it only makes the pass wait.
+
 Debug builds also have `FFX_XEFG_TRACE=1` (`ffxfg/ffx_trace.h`, `ffx_trace.cpp`). It writes the time line of every frame to `ffx_xefg_trace.txt`: the game's and XeSS-FG's Presents, the real swap chain's, every submission to a D3D12 queue, when the GPU reached each Present and the frame's first work, and the game's input and swap chain calls. With `FFX_XEFG_TRACE_SUBS=1` it also notes when the GPU finished each submission: a fence per queue is signalled after every `ExecuteCommandLists`. `tools/fsr-trace.py` turns the file into per-frame figures (from the game's input read to the GPU finishing the frame's first shown image, and the Presents' timing); its `--subs` option lists the submissions of a frame.
 
 ### `FSR_FG=inject` (`ffxfg/dxgi_xefg.cpp`, `xefg_bridge.h`)

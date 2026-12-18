@@ -5289,9 +5289,48 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
       }
       ci.pNext = chain;
    }
+   /* XMX_LAYER_QUEUE_PRIORITY=low: the queues get the low global priority where the application asks for none.
+    * A compositor that has to draw the game's image itself (HDR, a scaled or a covered image under gamescope on
+    * this driver) is of the default priority like the game: gamescope 3.17.1 asks for realtime, ANV on xe has nothing
+    * above high, and gamescope falls back to the default. Its pass then waits for the time slices of the game's
+    * queues before the image can be shown. Under a game of low priority it goes first. */
+   VkDeviceQueueCreateInfo qcis[16];
+   VkDeviceQueueGlobalPriorityCreateInfoKHR qprio[16];
+   bool lowprio = false;
+   const char *qp = getenv("XMX_LAYER_QUEUE_PRIORITY");
+   const char *gpext = phys_has_ext(in, phys, "VK_KHR_global_priority") ? "VK_KHR_global_priority" :
+                       phys_has_ext(in, phys, "VK_EXT_global_priority") ? "VK_EXT_global_priority" : NULL;
+   if (qp && !strcmp(qp, "low") && gpext && ci.queueCreateInfoCount <= 16 && ci.enabledExtensionCount < 250) {
+      if (ci.ppEnabledExtensionNames != exts) {
+         memcpy(exts, ci.ppEnabledExtensionNames, ci.enabledExtensionCount * sizeof(char *));
+         ci.ppEnabledExtensionNames = exts;
+      }
+      if (!has_ext(&ci, "VK_KHR_global_priority") && !has_ext(&ci, "VK_EXT_global_priority"))
+         exts[ci.enabledExtensionCount++] = gpext;
+      uint32_t set = 0;
+      for (uint32_t i = 0; i < ci.queueCreateInfoCount; i++) {
+         qcis[i] = ci.pQueueCreateInfos[i];
+         bool has = false;
+         for (const VkBaseInStructure *s = qcis[i].pNext; s; s = s->pNext)
+            if (s->sType == VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR)
+               has = true;
+         if (has)
+            continue;
+         qprio[i] = (VkDeviceQueueGlobalPriorityCreateInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR, .pNext = qcis[i].pNext,
+            .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR };
+         qcis[i].pNext = &qprio[i];
+         set++;
+      }
+      ci.pQueueCreateInfos = qcis;
+      lowprio = set > 0;
+      xlog("XMX_LAYER_QUEUE_PRIORITY=low: the low global priority for the queues of %u of %u families", set,
+           ci.queueCreateInfoCount);
+   }
    VkResult r = create(phys, &ci, alloc, out);
-   if (r && want) {
-      xlog("device with pipeline binaries failed (%d), created without the layer's features", r);
+   if (r && (want || lowprio)) {
+      xlog("device with %s failed (%d), created without the layer's features",
+           want ? "pipeline binaries" : "queues of low priority", r);
       r = create(phys, ci_in, alloc, out);
       want = false;
    }
