@@ -101,7 +101,15 @@ void STDMETHODCALLTYPE Hook_Ecl(ID3D12CommandQueue* q, UINT n, ID3D12CommandList
         }
         else if (!g_firstSubmit && !presenting)
         {
+#ifdef IGDEXT_DEBUG
+            if (InterlockedCompareExchange64(&g_firstSubmit, Qpc(), 0) == 0)
+            {
+                g_lastSubmitTid = GetCurrentThreadId();
+                if (g_waitProbe) WaitProbeFirst();
+            }
+#else
             InterlockedCompareExchange64(&g_firstSubmit, Qpc(), 0);
+#endif
         }
     }
     g_origEcl(q, n, lists);
@@ -248,6 +256,9 @@ void GpuSideQueue(void* queue)
             g_queue = q;
             SetThreadPriority(g_thread, THREAD_PRIORITY_HIGHEST);
             ResumeThread(g_thread);
+#ifdef IGDEXT_DEBUG
+            if (g_waitProbe) WaitProbeFence(g_fence, q);
+#endif
             XLog("low latency: the GPU's side is watched on the game's queue %p (IGDEXT_XELL_GPU=%s)", queue, g_gpuSide == 1 ? "1" : "log");
         }
     }
@@ -354,3 +365,34 @@ int GpuSideStamps(GpuStamps* out, int max)
     }
     return n;
 }
+
+#ifdef IGDEXT_DEBUG
+// IGDEXT_XELL_LOG=2: the last frames' stamps in ns on the clock of XeLL's reports (ReportsDump, XellHook.cpp), one
+// line a frame: gpu <frame> first presS fg presE doneR doneD (0 = not there), and for a sampled frame its submissions:
+// sub <frame> <made> <done> ...
+void GpuSideDump(uint64_t nowNs)
+{
+    if (!g_queue || !g_qpf.QuadPart) return;
+    static char text[kFrames * 160 + 8 * (kSubs * 44 + 32) + 8];
+    int o = 0;
+    const uint64_t newest = (uint64_t) g_frame;
+    for (uint64_t k = newest > kFrames - 2 ? newest - (kFrames - 2) : 1; k <= newest; ++k)
+    {
+        const FrameTimes& f = g_f[k % kFrames];
+        if ((uint64_t) f.id != k) continue;
+        o += snprintf(text + o, sizeof(text) - o, "\ngpu %llu %llu %llu %llu %llu %llu %llu", (unsigned long long) k, (unsigned long long) Ns(f.first),
+                      (unsigned long long) Ns(f.presS), (unsigned long long) Ns(f.fg), (unsigned long long) Ns(f.presE),
+                      (unsigned long long) Ns(DoneOf(f.valR)), (unsigned long long) Ns(DoneOf(f.valD)));
+        const LONG ns = f.nsub;
+        if (ns > 0 && o < (int) sizeof(text) - (kSubs * 44 + 32))
+        {
+            o += snprintf(text + o, sizeof(text) - o, "\nsub %llu", (unsigned long long) k);
+            for (LONG i = 0; i < ns && i < kSubs; ++i)
+                o += snprintf(text + o, sizeof(text) - o, " %llu %llu", (unsigned long long) Ns(f.subT[i]), (unsigned long long) Ns(DoneOf(f.subVal[i])));
+        }
+    }
+    text[o] = 0;
+    XLog("the GPU's side at %llu ns; per line: gpu <Present #> first presS fg presE doneR doneD (ns); sub <Present #> made done ... (a sampled frame's submissions)%s",
+         (unsigned long long) nowNs, text);
+}
+#endif

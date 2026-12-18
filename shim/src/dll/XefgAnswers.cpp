@@ -231,6 +231,9 @@ HRESULT STDMETHODCALLTYPE Hook_ScPresent(IDXGISwapChain* sc, UINT sync, UINT fla
     if (outer && AsyncPresent(sc, sync, flags, nullptr, false, &ahr)) return ahr;
     const bool gpu = outer && !(flags & DXGI_PRESENT_TEST) && GpuSideOn(sc);
     if (outer) { AnswersTake(sc); g_presentTid = GetCurrentThreadId(); }
+#ifdef IGDEXT_DEBUG
+    if (outer) g_lastPresentTid = GetCurrentThreadId();
+#endif
     if (gpu) GpuSidePresentBegin();
     const HRESULT hr = ((PFN_ScPresent) g_scOrig[SC_PRESENT])(sc, sync, flags);
     if (outer) g_presentTid = 0;
@@ -245,6 +248,9 @@ HRESULT STDMETHODCALLTYPE Hook_ScPresent1(IDXGISwapChain* sc, UINT sync, UINT fl
     if (outer && AsyncPresent(sc, sync, flags, pp, true, &ahr)) return ahr;
     const bool gpu = outer && !(flags & DXGI_PRESENT_TEST) && GpuSideOn(sc);
     if (outer) { AnswersTake(sc); g_presentTid = GetCurrentThreadId(); }
+#ifdef IGDEXT_DEBUG
+    if (outer) g_lastPresentTid = GetCurrentThreadId();
+#endif
     if (gpu) GpuSidePresentBegin();
     const HRESULT hr = ((PFN_ScPresent1) g_scOrig[SC_PRESENT1])(sc, sync, flags, pp);
     if (outer) g_presentTid = 0;
@@ -369,6 +375,9 @@ void ProxyHook(IUnknown* unk)
         {
             for (auto& h : hooks) g_scOrig[h.slot] = vt[h.slot];   // all of them before the first hook is live
             for (auto& h : hooks) InterlockedExchangePointer(&vt[h.slot], h.hook);
+#ifdef IGDEXT_DEBUG
+            if (g_waitProbe) WaitProbeSwapChain(vt);
+#endif
             VirtualProtect(vt, SC_SLOTS * sizeof(void*), old, &old);
             g_scVt = vt;
             XLog("XeSS-FG's swap chain %p: virtual table %p hooked (the game's questions to it)", sc, vt);

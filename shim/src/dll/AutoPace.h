@@ -193,6 +193,7 @@ struct AutoPace
     bool ownQueue = true;      // false: the CPU term as it was before 2026-12, the lowest value whatever the start
                                // (only the test sets it, to show what the rule above is for)
     bool late = true;          // IGDEXT_XELL_LATE=0: the time inside Present stays where it is (lateMs stays 0)
+    double lateKeepMs = kLateKeepMs, lateShare = 0.2;   // what it keeps over the floor, and of which share of the reports' Presents
     int gpu = 0;               // IGDEXT_XELL_GPU: 1 a frame also starts no sooner than the GPU's side says, 2 it is only measured
     GpuStamps gpuF[kGpuRing] = {}; int gpuN = 0;   // the newest Presents of the GPU's side, oldest first (GpuFrames, before Wait)
     double gpuMoreMs = 0;      // how much later than by the wait above the frame of this call starts for it
@@ -206,6 +207,7 @@ struct AutoPace
     int gpuKept = 0;           // the check's count of kept waits when the rule was last looked at
     double gpuMidMs[kGpuMid] = {}; uint64_t gpuMidAt[kGpuMid] = {}; int gpuMidN = 0;   // what the last sampled frames asked for, and their Presents
     double sumGpuTight = 0; int nGpuTight = 0;   // for the log: the least time a submission of the sampled frames stood in the queue
+    double totGpuTight = 0; int totGpuTightN = 0;   // ... and of all sampled frames so far (never reset: for a caller's own stretches)
     uint32_t gpuSubs = 0;      // for the log: the submissions of the last sampled frame
     double gpuAfterMs = -1;    // the end of Present -> the GPU has finished the frame, smoothed (-1: not known)
     double sumGpuStart = 0, sumGpuEnd = 0, sumGpuFrame = 0, sumGpuAfter = 0, sumGpuTurn = 0, sumGpuLate = 0; int nGpu = 0;   // for the log
@@ -229,6 +231,7 @@ struct AutoPace
     bool knownOnce = false;    // ... that has been so once since frame generation came on: a margin is released then, and stays
     // of the call under way
     uint64_t nowNs = 0; double dtMs = 0, waitedMs = 0; uint32_t cur = 0;
+    double lastLatMs = 0;      // the latency of the newest finished frame, in the call that first saw it (0 otherwise)
     // what each frame was started with: how much earlier than its CPU time before the render thread gets free
     // (the margin and the check's cuts, less what it came too late for), and the wait that was made
     struct Started { uint32_t id; float early, wait, more; };   // more: how much later than by the reports it started for the GPU's side
@@ -335,7 +338,7 @@ struct AutoPace
                         }
                         const Started& st = ring[r[i].id % kRing];
                         gpuMidMs[gpuMidN % kGpuMid] = ask; gpuMidAt[gpuMidN % kGpuMid] = f.presE; ++gpuMidN;
-                        gpuSubs = f.nall; sumGpuTight += tight; ++nGpuTight;
+                        gpuSubs = f.nall; sumGpuTight += tight; ++nGpuTight; totGpuTight += tight; ++totGpuTightN;
                         // a frame of the rule in which a submission came short: the rule keeps more
                         if (gpu == 1 && st.id == r[i].id && st.more > 0 && tight < kGpuShortMs) gpuAdaptMs = std::min(gpuAdaptMs + kGpuAdaptMidMs, kGpuAdaptMaxMs);
                     }
@@ -377,6 +380,7 @@ struct AutoPace
         uint32_t top = 0, low = 0xFFFFFFFFu; uint64_t topE = 0, topS = 0, lowE = 0; double cpuMin = 1e9;
         double early = 0;   // the most that a frame of these reports was started early on purpose
         cur = frame;
+        lastLatMs = 0;
         for (int i = 0; i < 64; ++i)
         {
             if (!r[i].id || !r[i].prE) continue;   // not finished yet: frames in flight
@@ -396,6 +400,7 @@ struct AutoPace
         // the latency of the newest finished frame (XeLL's simulation start -> present end), each frame once
         double latMs = 0;
         if (top != latTop && topS && topE > topS && topE - topS < 1000000000ull) { latMs = (double) (topE - topS) / 1e6; latTop = top; }
+        lastLatMs = latMs;
         const double gMs = (topE - lowE) / 1e6 / (top - low);
         if (gMs > 150) { Forget(false); return -1; }   // a loading screen
         if (uncappedMs <= 0)
@@ -476,14 +481,14 @@ struct AutoPace
             {
                 std::sort(b, b + nb);
                 std::sort(now, now + nn);
-                inPresentLow = b[nb / 5]; inPresentMed = b[nb / 2]; inPresentNow = nn >= kLateNow / 2 ? now[nn / 2] : -1;
+                inPresentLow = b[std::min(nb - 1, (int) (nb * lateShare))]; inPresentMed = b[nb / 2]; inPresentNow = nn >= kLateNow / 2 ? now[nn / 2] : -1;
                 const double low = b[nb / 16];
                 inPresentFloor = inPresentFloor < 0 || low < inPresentFloor ? low : inPresentFloor + (low - inPresentFloor) * 0.002;
                 sumInPresent += inPresentMed; ++nInPresent;
                 if (late && genFrames >= kLateGenFrames && started && waitRun >= kStartFrames + kLateFrames)
                 {
                     if (inPresentNow >= 0 && inPresentNow < inPresentFloor + kLateGoneMs) lateMs -= kLateDownMs;
-                    else lateMs += std::max(-kLateDownMs, std::min(kLateUpMs, kLateGain * (inPresentLow - inPresentFloor - kLateKeepMs)));
+                    else lateMs += std::max(-kLateDownMs, std::min(kLateUpMs, kLateGain * (inPresentLow - inPresentFloor - lateKeepMs)));
                     lateMs = std::max(0.0, std::min(lateMs, g * kLateMaxShare));
                 }
             }

@@ -200,7 +200,8 @@ jobs:
         shell: bash
         run: |
           for s in IGDEXT_XELL_PROBE IGDEXT_XELL_TELEMETRY IGDEXT_FAMILY IGDEXT_OPTIONS1 IGDEXT_OPTIONS2 IGDEXT_OPTIONS2_FG \
-                   IGDEXT_GTGEN IGDEXT_GTNAME IGDEXT_EUS IGDEXT_SKIP_SELFTEST igdext_dump; do
+                   IGDEXT_GTGEN IGDEXT_GTNAME IGDEXT_EUS IGDEXT_SKIP_SELFTEST IGDEXT_XELL_AB IGDEXT_XELL_LATE_KEEP \
+                   IGDEXT_XELL_LATE_SHARE IGDEXT_XELL_WAITS igdext_dump; do
             if grep -aq "$s" shim/build/igdext64.dll; then echo "$s is in the regular igdext64.dll"; exit 1; fi
             grep -aq "$s" shim/build-debug/igdext64.dll || { echo "$s is not in the debug igdext64.dll"; exit 1; }
           done

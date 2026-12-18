@@ -29,7 +29,13 @@
 //                           reads its input to the end of the frame's present (InputWatch below)
 //   IGDEXT_XELL_LOG=2       debug build only (IGDEXT_DEBUG): also XeLL's frame reports as they are, once a second for
 //                           the first 5 minutes after frame generation came on (ReportsDump below), to see what the
-//                           low latency's wait works from
+//                           low latency's wait works from; with IGDEXT_XELL_GPU the GPU's side of the same frames
+//   IGDEXT_XELL_AB=<s>:<what>   debug build only: a part of the wait on and off in turn, <s> seconds each (10 at least),
+//                           and a line with the frame time and the latency of each stretch (AbFrame below). <what>:
+//                           gpu (needs IGDEXT_XELL_GPU), late, margin=<ms> (IGDEXT_XELL_CAP=auto:<ms> on and off)
+//   IGDEXT_XELL_LATE_KEEP=<ms>, IGDEXT_XELL_LATE_SHARE=<0.05 - 0.6>   debug build only: what the time inside
+//                           Present keeps over its floor (1.25), and of which share of the reports' Presents (0.2)
+//   IGDEXT_XELL_WAITS=1     debug build only: what the game's threads wait for (WaitProbe.cpp), with IGDEXT_XELL_LOG
 // The package's own frame generation DLL (ffxfg/ffx_xefg*.cpp, the FSR routes) sets the game's frame start itself, by
 // keeping the game in Present ("Low latency" there), and registers its XeLL context with IgdextXellExternalPacing:
 // xellSleep of such a context gets no AutoPaceWait.
@@ -60,6 +66,8 @@ static AutoPace g_pace;
 static bool g_hzDisplay = false;    // IGDEXT_XELL_HZ=display: g_pace.capHz follows the display mode
 #ifdef IGDEXT_DEBUG
 static bool g_logReports = false;   // IGDEXT_XELL_LOG=2
+// IGDEXT_XELL_AB
+static double g_abSec = 0; static int g_abWhat = 0; static double g_abMargin = 0;   // what: 1 gpu, 2 late, 3 margin
 #endif
 static uint32_t g_mfg = 0;   // generated frames per rendered frame, 0 = frame generation off
 static bool g_fixCap = false; static uint32_t g_effInterval = 0, g_savedInterval = 0; static ULONGLONG g_fgOnTick = 0;
@@ -213,6 +221,48 @@ static void ReportsDump(const XellFrameReport* r, uint32_t frame, uint64_t nowNs
     XLog("reports #%u at %llu ns, xellSleep frame %u, margin %.2f ms, cut %.2f ms, CPU term %.2f ms; per line: rep <#> <id> simS simE rsS rsE prS prE (ns) "
          "wait early (ms)%s",
          n, (unsigned long long) nowNs, frame, g_pace.marginMs, g_pace.chk.shortMs, g_pace.lastCpu, text);
+    if (g_gpuSide) GpuSideDump(nowNs);
+}
+#endif
+
+#ifdef IGDEXT_DEBUG
+// IGDEXT_XELL_AB=<s>:<what>: one part of the wait on and off in turn within a launch, so that its frame time and its
+// latency are read off one launch (launches differ by more than the part moves). Called once a frame, before the
+// wait is worked out; the first 3 s of a stretch do not count (the part settles). The line of a stretch: its frames,
+// the frame time (xellSleep to xellSleep), XeLL's simulation start -> present end, and what the wait was made of.
+static double g_abGpuAfter = 0, g_abGpuStart = 0, g_abGpuEnd = 0; static int g_abGpuN = 0;   // the GPU's side, all frames so far
+static void AbFrame(uint64_t nowNs)
+{
+    static uint64_t from = 0; static bool on = false; static int n = 0, nLat = 0, nGpu0 = 0, nT = 0;
+    static double sumDt = 0, sumLat = 0, sumWait = 0, sumLateMs = 0, sumGpuMs = 0, gA = 0, gS = 0, gE = 0, gT = 0;
+    if (!g_abSec || g_fgState != 1) { from = 0; return; }
+    const auto set = [](bool o)
+    {
+        if (g_abWhat == 1) g_pace.gpu = o ? 1 : 2;
+        else if (g_abWhat == 2) g_pace.late = o;
+        else g_pace.marginMs = o ? g_abMargin : 0;
+    };
+    if (!from) { from = nowNs; on = false; set(on); n = nLat = 0; sumDt = sumLat = sumWait = sumLateMs = sumGpuMs = 0; return; }
+    const double sec = (double) (nowNs - from) / 1e9;
+    if (sec >= 3.0 && g_pace.dtMs > 0 && g_pace.dtMs < 250)
+    {
+        if (!n) { nGpu0 = g_abGpuN; gA = g_abGpuAfter; gS = g_abGpuStart; gE = g_abGpuEnd; gT = g_pace.totGpuTight; nT = g_pace.totGpuTightN; }
+        ++n; sumDt += g_pace.dtMs; sumWait += g_pace.waitedMs; sumLateMs += g_pace.lateMs; sumGpuMs += g_pace.gpuMoreMs;
+        if (g_pace.lastLatMs > 0) { sumLat += g_pace.lastLatMs; ++nLat; }
+    }
+    if (sec < g_abSec) return;
+    // the GPU's side of the stretch
+    const int ng = g_abGpuN - nGpu0, nt = g_pace.totGpuTightN - nT;
+    char gpu[260] = "";
+    if (n && ng > 0)
+        snprintf(gpu, sizeof(gpu), ", Present end -> GPU done %.2f ms, first work %.2f and XeSS-FG's work %.2f ms ahead of the GPU (%d frames), "
+                 "a sampled frame's work %.2f ms in the queue at the least (%d frames)",
+                 (g_abGpuAfter - gA) / ng, (g_abGpuStart - gS) / ng, (g_abGpuEnd - gE) / ng, ng, nt > 0 ? (g_pace.totGpuTight - gT) / nt : 0.0, nt);
+    XLog("ab: %s %s for %.1f s: %d frames, frame %.3f ms, start -> present end %.2f ms (%d frames), waited %.2f ms a frame (inside-Present term "
+         "%.2f ms, GPU term %.2f ms)%s",
+         g_abWhat == 1 ? "the GPU's side" : g_abWhat == 2 ? "the time inside Present" : "the margin", on ? "ON" : "off", sec, n,
+         n ? sumDt / n : 0.0, nLat ? sumLat / nLat : 0.0, nLat, n ? sumWait / n : 0.0, n ? sumLateMs / n : 0.0, n ? sumGpuMs / n : 0.0, gpu);
+    on = !on; set(on); from = nowNs; n = nLat = 0; sumDt = sumLat = sumWait = sumLateMs = sumGpuMs = 0;
 }
 #endif
 
@@ -242,10 +292,19 @@ static void AutoPaceWait(void* ctx, uint32_t frame)
     if (g_gpuSide)
     {
         GpuSideFrame f;
-        while (GpuSideNext(&f)) g_pace.Gpu(f.start, f.end, f.gpu, f.after, f.turn);
+        while (GpuSideNext(&f))
+        {
+            g_pace.Gpu(f.start, f.end, f.gpu, f.after, f.turn);
+#ifdef IGDEXT_DEBUG
+            g_abGpuAfter += f.after; g_abGpuStart += f.start; g_abGpuEnd += f.end; ++g_abGpuN;
+#endif
+        }
         static GpuStamps stamps[AutoPace::kGpuRing];
         g_pace.GpuFrames(stamps, GpuSideStamps(stamps, AutoPace::kGpuRing));
     }
+#ifdef IGDEXT_DEBUG
+    AbFrame(nowNs);
+#endif
     const double sleepMs = g_pace.Wait(r, frame, XLog);
 #ifdef IGDEXT_DEBUG
     if (g_logReports) ReportsDump(r, frame, nowNs);
@@ -314,6 +373,9 @@ static uint32_t Hook_Sleep(void* ctx, uint32_t frame)
     {
         double wall = (qb.QuadPart - t0.QuadPart) * 1000.0 / qf.QuadPart;
         XLog("xellSleep stats: 100 calls in %.0f ms (%.1f ms/frame), blocked avg %.2f ms max %.2f ms = %.0f%% of wall", wall, wall / 100, sum / 100, mx, 100.0 * sum / wall);
+#ifdef IGDEXT_DEBUG
+        if (g_waitProbe) WaitProbeReport(100);
+#endif
         if (g_reports)
         {
             static XellFrameReport r[64];
@@ -434,6 +496,20 @@ void StartXellHook()
     if (g_capAuto && GetEnvironmentVariableA("IGDEXT_XELL_GPU", b, sizeof(b)) > 0)
         g_gpuSide = !_stricmp(b, "log") ? 2 : atoi(b) == 1 ? 1 : 0;
     g_pace.gpu = g_gpuSide;
+#ifdef IGDEXT_DEBUG
+    if (GetEnvironmentVariableA("IGDEXT_XELL_LATE_KEEP", b, sizeof(b)) > 0 && atof(b) >= 0 && atof(b) <= 10) g_pace.lateKeepMs = atof(b);
+    if (GetEnvironmentVariableA("IGDEXT_XELL_LATE_SHARE", b, sizeof(b)) > 0 && atof(b) >= 0.05 && atof(b) <= 0.6) g_pace.lateShare = atof(b);
+    if (GetEnvironmentVariableA("IGDEXT_XELL_AB", b, sizeof(b)) > 0 && atof(b) >= 10)
+    {
+        const char* w = strchr(b, ':');
+        g_abWhat = !w ? 0 : !strcmp(w + 1, "gpu") ? 1 : !strcmp(w + 1, "late") ? 2 : !strncmp(w + 1, "margin=", 7) ? 3 : 0;
+        if (g_abWhat == 3) g_abMargin = atof(w + 8);
+        if (g_abWhat == 1 && !g_gpuSide) g_abWhat = 0;
+        if (g_abWhat) g_abSec = atof(b);
+    }
+    g_waitProbe = g_log && GetEnvironmentVariableA("IGDEXT_XELL_WAITS", b, sizeof(b)) > 0 && atoi(b);
+    if (g_waitProbe) WaitProbeStart();
+#endif
     if (GetEnvironmentVariableA("IGDEXT_XELL_HZ", b, sizeof(b)) > 0)
     {
         if (!_stricmp(b, "display")) g_hzDisplay = true;
@@ -446,6 +522,11 @@ void StartXellHook()
          g_capAuto && g_polls ? "as of the last Present (no wait)" : "by the swap chain", g_capAuto && !g_pace.chk.on ? "; the wait is not checked" : "");
     if (g_gpuSide)
         XLog("low latency: the GPU's side %s (IGDEXT_XELL_GPU)", g_gpuSide == 1 ? "sets the frames' start too" : "is measured only");
+#ifdef IGDEXT_DEBUG
+    if (g_abSec) XLog("IGDEXT_XELL_AB: %s on and off in turn, %.0f s each", g_abWhat == 1 ? "the GPU's side" : g_abWhat == 2 ? "the time inside Present" : "the margin", g_abSec);
+    if (g_pace.lateKeepMs != AutoPace::kLateKeepMs || g_pace.lateShare != 0.2)
+        XLog("the time inside Present keeps %.2f ms over the floor for the lower %.0f %% of the Presents (IGDEXT_XELL_LATE_KEEP, _SHARE)", g_pace.lateKeepMs, g_pace.lateShare * 100);
+#endif
     XLog("XellHook start in %s", exe);
     if (!StartModuleRefThread(XellThread)) XLog("XeLL hook thread not started (%lu)", GetLastError());
 }

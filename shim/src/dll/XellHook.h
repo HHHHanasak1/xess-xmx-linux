@@ -89,6 +89,17 @@ struct GpuSideFrame { double start, end, gpu, after, turn; };
 bool GpuSideNext(GpuSideFrame* f);      // the next finished frame, each once, oldest first; false: none
 struct GpuStamps;                       // AutoPace.h
 int GpuSideStamps(GpuStamps* out, int max);   // the newest Presents with their stamps as they are now, oldest first
+#ifdef IGDEXT_DEBUG
+void GpuSideDump(uint64_t nowNs);       // IGDEXT_XELL_LOG=2: the last frames' time stamps as they are
+// WaitProbe.cpp: what the game's threads wait for (IGDEXT_XELL_WAITS=1 with IGDEXT_XELL_LOG)
+inline bool g_waitProbe = false;
+inline volatile DWORD g_lastPresentTid, g_lastSubmitTid;   // who called Present last, and who made a frame's first submission
+void WaitProbeStart();
+void WaitProbeFence(void* fence, void* queue);   // a fence and a queue of vkd3d-proton's, for their virtual tables (GpuSide.cpp's)
+void WaitProbeFirst();                  // a frame's first submission to the game's queue was just made, by this thread
+void WaitProbeSwapChain(void** vt);     // the virtual table of XeSS-FG's swap chain, writable (ProxyHook)
+void WaitProbeReport(int frames);
+#endif
 
 // HookUtil.cpp
 bool PatchThunk(void* thunk, void* hook, void** orig, const char* name);

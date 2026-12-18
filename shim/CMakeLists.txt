@@ -31,6 +31,7 @@ set(SOURCES
     ${DLL_DIR}/XefgAnswers.cpp
     ${DLL_DIR}/XefgHook.cpp
     ${DLL_DIR}/GpuSide.cpp
+    ${DLL_DIR}/WaitProbe.cpp
     ${DLL_DIR}/HookUtil.cpp
     ${DLL_DIR}/GpuInfo.cpp
     ${DLL_DIR}/XellDriver.cpp
