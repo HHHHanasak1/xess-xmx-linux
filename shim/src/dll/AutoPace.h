@@ -49,6 +49,36 @@
 // real one there, which starts every frame early by itself), and a fixed 2 ms earlier would have cost those 2 ms of
 // latency for nothing. The frame time is 6 - 8 % longer at night, and the wait itself only 2 ms: a check is due
 // when the frame time has moved by 5 % since the last one.
+//
+// The time inside Present (lateMs; kLate*). The wait lines a frame's render submit up with the return of the Present
+// before it. Where the render thread needs less than a frame time from there to its own Present, that call comes
+// early and stands: XeSS-FG at 4x and above lets it return only when the frame before has been presented, a fourth
+// of a frame after the GPU finished that frame's first generated image (Wuthering Waves 4x on an Arc B390 at 22 W,
+// 2026-12-16: 6 to 8.5 ms of a 28 to 31 ms frame in the median, and the GPU got the frame's command lists 9.7 ms and
+// more before it needed them). That time is a queue like the one in front of the render thread, and the latency has
+// it. So every frame starts lateMs later. A Present takes some time even when it does not stand, for XeSS-FG's own
+// work in it (1.8 ms in that game, 2.2 to 2.7 ms in Death Stranding 2): the floor, one of the shortest Presents of
+// the reports (the fourth of 64: a single odd frame must not set it), which comes down at once and up by 0.2 % of
+// the difference a frame. lateMs steers the lower fifth of the reports' Presents (four frames of five stood longer)
+// to the floor + kLateKeepMs: each frame it moves by kLateGain of what that fifth is off, by kLateUpMs at most
+// upwards, and never passes kLateMaxShare of the frame time. Not the shortest Present: a frame that needs longer
+// than the others comes late for its Present in any case, with or without this (the wait above plans with the
+// fastest frame's CPU time). A frame that comes after its Present could have returned makes that Present late, and
+// costs frame time only when the GPU runs dry behind it. When the newest kLateNow Presents no longer stand (their
+// median within kLateGoneMs of the floor: a heavier scene for the render thread), lateMs comes down by kLateDownMs
+// a frame, without waiting for the reports to fill with such frames. A Present that never stands (no frame
+// generation's wait, no queue of the display) is at its floor in every frame and leaves lateMs at 0, and reports
+// without a present start do too.
+// It acts only where that wait of XeSS-FG's exists, with kLateGenFrames generated frames a rendered frame and more
+// (genFrames: what XeSS-FG tells the driver before a frame's first Present). Below that a Present stands only for
+// the display (V-Sync, a frame limit), and what a frame may start later then depends on when the GPU gets free for
+// it, which the reports do not say (the FSR routes' wait measures it on the game's queue, ffxfg/ffx_xefg_lowlat.cpp).
+// Measured on an Arc B390, frame start to the end of its Present: Wuthering Waves 4x 0.9 to 3.0 ms less (the term
+// on and off in turn within a launch; the more, the longer the Presents stood in that launch), Death Stranding 2 4x
+// 4.4 ms less, Cyberpunk 2077 4x 4.4 ms less (its benchmark, six launches with the term and six without). It costs
+// 0.6 to 0.7 % of the frame rate (Cyberpunk 2077: 173.7 against 174.8 fps). In Death Stranding 2 the time inside
+// Present hardly moves at first: the frame has another wait before its Present, which shrinks first. Left on there,
+// lateMs settles at about 10 ms of a 42 ms frame, and the frame start to Present end at 36 to 38 ms instead of 47.
 #pragma once
 #include "../../../common/lowlat_check.h"
 #include <algorithm>
@@ -65,6 +95,8 @@ struct AutoPace
     static constexpr double kCutCost = 2.5, kCutMaxMs = 2.0, kCutSumMs = 3.0, kRegimeFrame = 0.05;
     static constexpr double kStartCpuMs = 10, kQueueMs = 4, kCpuFloorMs = 0.5;
     static constexpr int kStartFrames = 90, kQueueFrames = 30, kKnownFrames = 64;
+    static constexpr double kLateKeepMs = 1.25, kLateGain = 0.02, kLateUpMs = 0.04, kLateDownMs = 0.25, kLateGoneMs = 0.3, kLateMaxShare = 0.3;
+    static constexpr int kLateFrames = 32, kLateNow = 8, kLateGenFrames = 3;
     enum { kRing = 128 };
 
     // the caller's
@@ -72,6 +104,13 @@ struct AutoPace
     double marginMs = 0;       // IGDEXT_XELL_CAP=auto:<ms>: every frame starts this much earlier (later if negative)
     bool ownQueue = true;      // false: the CPU term as it was before 2026-12, the lowest value whatever the start
                                // (only the test sets it, to show what the rule above is for)
+    bool late = true;          // IGDEXT_XELL_LATE=0: the time inside Present stays where it is (lateMs stays 0)
+    int genFrames = 0;         // generated frames a rendered frame, as XeSS-FG last told the driver (0: not told)
+    double lateMs = 0;         // every frame starts this much later: what its Present would stand otherwise
+    double inPresentLow = -1, inPresentMed = -1;   // of the reports' finished frames: the lower fifth and the median, ms; -1: not known
+    double inPresentNow = -1;  // the median of the newest kLateNow
+    double inPresentFloor = -1;   // what a Present takes when it does not stand: among the shortest, coming up slowly
+    double sumLate = 0, sumInPresent = 0; int nInPresent = 0;   // for the log
 
     double gHist[3] = { 0, 0, 0 }; int gN = 0, since = 0; double uncappedMs = 0;
     double cpuBase = 1e9, cpuKept = 0; int queued = 0, waitRun = 0;
@@ -97,6 +136,7 @@ struct AutoPace
     void Forget(bool all)
     {
         uncappedMs = 0; gN = 0; since = 0; waitRun = 0; cpuBase = 1e9; queued = 0;
+        lateMs = 0; inPresentLow = inPresentMed = inPresentNow = inPresentFloor = -1;
         if (all) { cpuKept = 0; known = 0; knownOnce = false; }
         chk.Reset(all);
     }
@@ -209,13 +249,44 @@ struct AutoPace
         // still comes down from its first guess, a queue that the margin makes could not be told from CPU time.
         const double held = ownQueue && marginMs > 0 && !knownOnce ? marginMs : 0;
         const double aheadMs = marginMs + chk.shortMs - held;   // as the check has it now: Frame below may change it for the next frame
-        const double asked = ((double) topE - (double) nowNs) / 1e6 + q * g - cpuMs - marginMs - chk.shortMs;
+        // The time inside Present of the reports' finished frames (the top of this file): its lower fifth, its median,
+        // and the median of the newest ones. lateMs moves only while this frame has the wait and the start is over
+        // (kStartFrames; kLateFrames more, so that the newest reports are of frames with the wait).
+        {
+            double b[64], now[16]; int nb = 0, nn = 0;   // now: kLateNow of them
+            for (int i = 0; i < 64; ++i)
+            {
+                if (!r[i].id || !r[i].prE || !r[i].prS || r[i].prE < r[i].prS || r[i].prE - r[i].prS >= 1000000000ull) continue;
+                const double d = (double) (r[i].prE - r[i].prS) / 1e6;
+                b[nb++] = d;
+                if (top - r[i].id < (uint32_t) kLateNow && nn < kLateNow) now[nn++] = d;
+            }
+            if (nb >= kLateFrames)
+            {
+                std::sort(b, b + nb);
+                std::sort(now, now + nn);
+                inPresentLow = b[nb / 5]; inPresentMed = b[nb / 2]; inPresentNow = nn >= kLateNow / 2 ? now[nn / 2] : -1;
+                const double low = b[nb / 16];
+                inPresentFloor = inPresentFloor < 0 || low < inPresentFloor ? low : inPresentFloor + (low - inPresentFloor) * 0.002;
+                sumInPresent += inPresentMed; ++nInPresent;
+                if (late && genFrames >= kLateGenFrames && started && waitRun >= kStartFrames + kLateFrames)
+                {
+                    if (inPresentNow >= 0 && inPresentNow < inPresentFloor + kLateGoneMs) lateMs -= kLateDownMs;
+                    else lateMs += std::max(-kLateDownMs, std::min(kLateUpMs, kLateGain * (inPresentLow - inPresentFloor - kLateKeepMs)));
+                    lateMs = std::max(0.0, std::min(lateMs, g * kLateMaxShare));
+                }
+            }
+            else inPresentLow = inPresentMed = inPresentNow = -1;
+            if (!late || genFrames < kLateGenFrames) lateMs = 0;
+        }
+        const double asked = ((double) topE - (double) nowNs) / 1e6 + q * g - cpuMs - marginMs - chk.shortMs + lateMs;
         const double leftMs = held > 0 ? asked + held : asked;
         lastLeft = leftMs; lastG = g; lastQ = q; lastCpu = cpuMs;
         double sleepMs = leftMs < 0 ? 0 : leftMs > g * 2 ? g * 2 : leftMs;
         // the check: may this frame wait? (not asked during the very first start: the CPU time is a guess there)
         if (chk.Frame((double) nowNs / 1e9, dtMs, waitedMs, latMs, started || cpuKept > 0, log)) ++waitRun;
         else { sleepMs = 0; waitRun = 0; queued = 0; }
+        sumLate += lateMs;
         if (dtMs > 0 && dtMs < 250) { sumFrame += dtMs; ++nFrame; }
         if (latMs > 0) { sumLat += latMs; ++nLat; }
         // this frame starts sleepMs from now; with its CPU time it would be just in time leftMs + aheadMs from now
@@ -243,7 +314,12 @@ struct AutoPace
                 "%u in flight, frame %.2f ms (without a wait %.2f), cpu %.1f ms, %.2f ms spun",
                 slept, nCalls, slept ? sumSleep / slept : 0.0, nFrame ? sumFrame / nFrame : 0.0, nLat ? sumLat / nLat : 0.0, nLat, lastLeft, lastQ,
                 lastG, uncappedMs, lastCpu, slept ? sumSpin / slept : 0.0);
+            if (nInPresent)
+                log("low latency: inside Present %.1f ms a frame (the median of the reports' frames; four of five over %.1f now, %.1f when it does not stand); the frames start %.1f ms later for it%s",
+                    sumInPresent / nInPresent, inPresentLow, inPresentFloor, sumLate / nCalls,
+                    !late ? " (IGDEXT_XELL_LATE=0)" : genFrames < kLateGenFrames ? " (only at 4x and above)" : "");
             nCalls = slept = nFrame = nLat = 0; sumSleep = sumSpin = sumFrame = sumLat = 0;
+            sumLate = sumInPresent = 0; nInPresent = 0;
         }
     }
 };

@@ -30,6 +30,10 @@
 //   4. A margin (IGDEXT_XELL_CAP=auto:<ms>) is there in every frame once the CPU term is known, in a game whose
 //      simulation times are those of 1200 real frames: the lowest of 64 such frames falls now and then by itself,
 //      and the margin was held back again after every fall.
+//   5. The time inside Present (lateMs): a game whose render thread calls Present before XeSS-FG lets it return
+//      (Game::work) starts its frames later by most of that time, at the same frame time and with that much less
+//      latency; a scene whose render thread needs the whole frame takes it back before the GPU runs dry; and a game
+//      whose reports have no present start (all the games above) waits exactly as before.
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -93,10 +97,18 @@ struct Game
     double absorb = 0.5;     // lateness of a frame that costs nothing: the GPU still has the frame before to finish.
                              // With vkd3d-proton's default frame latency Present waits for the GPU and absorbs more
     double waitCost = 0;     // (only for the test of the ceiling) a frame that waited at all takes this much longer
+    // (only for the test of the time inside Present) work > 0: the render thread calls Present `work` after it took
+    // the frame, give or take `workSpread`, and the call returns when XeSS-FG has presented the frame before, one
+    // `stage` after the return before it: the GPU's clock. A call that comes later than that returns at once; the
+    // GPU runs dry, and its clock moves, only when the call comes more than `slack` late. `own`: what the call
+    // takes when it does not stand (XeSS-FG's own work in it).
+    double work = 0, workSpread = 2.0, slack = 4.0, own = 0;
     const float* table = nullptr; int tableN = 0;   // (only for the test of the margin) the game thread's time for frame
                                                     // after frame as a game had it, in place of cpu and jitter
     enum { N = 256, kFirst = 96 };
-    double simS[N] = {}, ready[N] = {}, rsS[N] = {}, prE[N] = {};
+    double simS[N] = {}, ready[N] = {}, rsS[N] = {}, prE[N] = {}, prS[N] = {};
+    double release = 0;      // work > 0: when XeSS-FG let the newest frame's Present return (or would have)
+    double dry = 0;          // ... and the time the GPU ran dry so far
     uint32_t next = kFirst + 4;
     Rng rng;
 
@@ -124,6 +136,7 @@ struct Game
             if (simS[f % N] <= now) r[i].simS = Ns(simS[f % N]);
             if (rsS[f % N] <= now) r[i].rsS = Ns(rsS[f % N]);
             if (prE[f % N] <= now) r[i].prE = Ns(prE[f % N]);
+            if (work > 0 && prS[f % N] > 0 && prS[f % N] <= now) r[i].prS = Ns(prS[f % N]);
         }
     }
     // the frame `next` starts its simulation `wait` ms after the call; returns how late it came for the render thread
@@ -137,6 +150,17 @@ struct Game
         const double late = std::max(0.0, ready[f % N] - free);
         rsS[f % N] = std::max(ready[f % N], free);
         const double took = std::max(5.0, stage + spread * rng.Normal()) + (wait > 0 ? waitCost : 0);
+        if (work > 0)
+        {
+            if (release <= 0) release = free;
+            const double call = rsS[f % N] + std::max(1.0, work + workSpread * rng.Normal());
+            double rel = release + took;
+            if (call > rel + slack) { dry += call - rel - slack; rel = call - slack; }
+            release = rel;
+            prS[f % N] = call;
+            prE[f % N] = std::max(call + own, rel);
+            return late;
+        }
         prE[f % N] = rsS[f % N] + took - std::min(late, absorb);
         return late;
     }
@@ -822,6 +846,78 @@ static void MarginStays()
 }
 #endif
 
+// ---------------------------------------------------------------------------------------------------------------
+// 5. the time inside Present
+
+static Game Fg4x(uint64_t seed)
+{
+    // Wuthering Waves 4x on an Arc B390 at 22 W, 2026-12-16: a frame of 28.6 ms on the GPU's clock; the render thread
+    // calls Present about 19 ms after it took the frame, and the call takes 9 ms in the median, 6.2 to 7.4 ms and
+    // more in four frames of five, and 1.8 ms when it does not stand. With vkd3d-proton's queue profile on (a frame
+    // of 30.8 ms, 5.6 ms inside Present) the GPU had the frame's lists 9.7 ms and more before it needed them: about
+    // 4 ms are left once the call no longer stands
+    Game g(seed);
+    g.cpu = 10.7; g.jitter = 1.2; g.stage = 28.6; g.spread = 1.0; g.work = 18.4; g.workSpread = 2.4; g.slack = 4.0; g.own = 1.8;
+    return g;
+}
+
+static void InsidePresent()
+{
+    printf("the time inside Present\n");
+    const int n = 24000, from = 12000;
+    NewPace off;
+    off.p.late = false; off.p.genFrames = 3;
+    Game g0 = Fg4x(51);
+    const Run a = Play(g0, off, n);
+    NewPace on;
+    on.p.genFrames = 3;
+    Game g1 = Fg4x(51);
+    const Run b = Play(g1, on, n);
+    Show("frames start as before", a, from, n);
+    Show("frames start later by the time in Present", b, from, n);
+    Lines(b, "inside Present", 3);
+    const double la = a.Mean(from, n, &Frame::latency), lb = b.Mean(from, n, &Frame::latency);
+    const double ia = a.Mean(from, n, &Frame::interval), ib = b.Mean(from, n, &Frame::interval);
+    Ok(la - lb > 2.5 && la - lb < 6.5, "the latency is %.2f ms with it and %.2f ms without: %.2f ms less, 2.5 to 6.5 expected", lb, la, la - lb);
+    Ok(ib < ia * 1.003, "the frame time is %.3f ms with it and %.3f ms without", ib, ia);
+    // ... and it stops where four frames of five still stand: the call's own 1.8 ms are not time to take off (a
+    // target below them was never reached, and the term grew to its ceiling of 30 % of the frame, 8.6 ms)
+    Ok(on.p.lateMs > 2.0 && on.p.lateMs < 6.5 && on.p.inPresentFloor > 1.7 && on.p.inPresentFloor < 2.3,
+       "the frames start %.2f ms later at the end; a Present that does not stand is taken for %.2f ms", on.p.lateMs, on.p.inPresentFloor);
+    Ok(off.p.lateMs == 0, "switched off, the frames start %.2f ms later", off.p.lateMs);
+
+    // a heavier scene for the render thread from frame 12000 on: it needs the whole frame and its Present no longer
+    // stands. What the frames started later comes back, and the GPU does not run dry for longer than with the
+    // old start (a frame time of the CPU's making is the same in both)
+    auto heavy = [](Game& g) { g.work = 28.2; };
+    NewPace on2, off2;
+    on2.p.genFrames = off2.p.genFrames = 3;
+    off2.p.late = false;
+    Game g2 = Fg4x(52), g3 = Fg4x(52);
+    const Run c = Play(g2, on2, n, { { 12000, heavy } });
+    const Run d = Play(g3, off2, n, { { 12000, heavy } });
+    Show("a scene whose render thread needs the frame", c, 12600, n);
+    Show("... with the frames started as before", d, 12600, n);
+    Ok(on2.p.lateMs < 1.0, "the frames still start %.2f ms later in that scene", on2.p.lateMs);
+    Ok(c.Mean(12600, n, &Frame::interval) < d.Mean(12600, n, &Frame::interval) * 1.005, "the frame time in that scene is %.3f ms with it and %.3f ms without",
+       c.Mean(12600, n, &Frame::interval), d.Mean(12600, n, &Frame::interval));
+    Ok(c.Mean(12000, 12600, &Frame::interval) < d.Mean(12000, 12600, &Frame::interval) * 1.02, "the 600 frames after the change take %.3f ms with it and %.3f ms without",
+       c.Mean(12000, 12600, &Frame::interval), d.Mean(12000, 12600, &Frame::interval));
+
+    // reports without a present start: every wait as before
+    NewPace x, y;
+    x.p.genFrames = y.p.genFrames = 3;
+    y.p.late = false;
+    const Run e = Play(Night(53), x, 12000), f = Play(Night(53), y, 12000);
+    Ok(e.hash == f.hash && x.p.lateMs == 0, "a game without present starts in its reports waits otherwise with the switch on");
+    // below 4x (two generated frames): the same game as above waits as with the switch off
+    NewPace z;
+    z.p.genFrames = 2;
+    Game g4 = Fg4x(51);
+    const Run h = Play(g4, z, n);
+    Ok(h.hash == a.hash && z.p.lateMs == 0, "at 3x the frames start %.2f ms later, and the waits are%s those with the switch off", z.p.lateMs, h.hash == a.hash ? "" : " not");
+}
+
 int main()
 {
 #ifdef PACE_TEST_BEFORE
@@ -838,6 +934,7 @@ int main()
     LongerAgain();
     SceneChange();
     MarginStays();
+    InsidePresent();
     if (g_fails) printf("pace_test: %d of %d checks FAILED\n", g_fails, g_checks);
     else printf("pace_test: all %d checks passed\n", g_checks);
 #endif

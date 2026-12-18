@@ -35,6 +35,7 @@
 #include "Stdafx.h"
 #include "Trace.h"
 #include "LdrNotify.h"
+#include "XellHook.h"
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -277,6 +278,7 @@ HRESULT _INTC_D3D12_SetNumGeneratedFrames(INTCExtensionContext*, UINT NumFrames)
     static LONG n = 0; static UINT last = ~0u;
     const LONG k = InterlockedIncrement(&n);
     if (NumFrames != last || k <= 8) { TraceF("XELLPROBE SetNumGeneratedFrames(%u) #%ld", NumFrames, (long)k); last = NumFrames; }
+    if (NumFrames) InterlockedExchange(&g_xefgGenFrames, (LONG) NumFrames);   // 0 before a frame's later Presents
     return ProbeVersion() > 0 ? S_OK : E_NOTIMPL;
 }
 

@@ -31,6 +31,9 @@ inline bool g_xefgAsync = false;   // IGDEXT_XEFG_ASYNC=1: XeSS-FG's Present on 
 // generation off in its menu through XeLL only, CONTROL Resonant's FSR route through XeSS-FG only). Neither seen = off: a game
 // that loads libxess_fg.dll but keeps frame generation off never calls either.
 inline volatile LONG g_fgState = -1;   // -1 not seen, 0 off, 1 on: the newer of the two calls
+// Generated frames a rendered frame, as XeSS-FG last told the driver before a frame's first Present
+// (_INTC_D3D12_SetNumGeneratedFrames, XellDriver.cpp); 0: not told yet. The low latency's wait reads it (AutoPace.h).
+inline volatile LONG g_xefgGenFrames = 0;
 inline volatile const char* g_fgSource = "not seen";
 
 // Up to four pointers, added and removed with compare-exchange and looked up without a lock (on every xellSleep, on

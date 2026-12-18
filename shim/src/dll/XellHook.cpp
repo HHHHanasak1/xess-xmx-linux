@@ -15,6 +15,8 @@
 //   IGDEXT_XELL_CAP=<us>    instead: at least this interval per displayed frame (XeLL's frame cap, in both of its modes),
 //                           up to 1000000; any other value turns both off
 //   IGDEXT_XELL_CHECK=0     the low latency's wait is not checked
+//   IGDEXT_XELL_LATE=0      at 4x and above, the time a frame's Present call stands is not taken off the start of
+//                           the next frames (AutoPace.h, lateMs)
 //   IGDEXT_XELL_POLLS=0     the swap chain answers the game itself
 //   IGDEXT_XELL_LOG=1       append the parameters the game passes and xellSleep timing (real frame rate) to C:\igdext_xell.log;
 //                           with it, XInputGetState is watched too, for a second latency figure: from where the game
@@ -218,6 +220,7 @@ static void AutoPaceWait(void* ctx, uint32_t frame)
     if (!g_pace.Start(nowNs, g_fgState == 1, g_reports != nullptr, (const char*) g_fgSource, XLog)) return;
     memset(r, 0, sizeof(r));
     if (g_reports(ctx, r) != 0) return;
+    g_pace.genFrames = (int) g_xefgGenFrames;
     const double sleepMs = g_pace.Wait(r, frame, XLog);
 #ifdef IGDEXT_DEBUG
     if (g_logReports) ReportsDump(r, frame, nowNs);
@@ -402,6 +405,7 @@ void StartXellHook()
     if (GetEnvironmentVariableA("IGDEXT_XEFG_ASYNC", b, sizeof(b)) > 0 && atoi(b)) g_xefgAsync = true;
     if (!g_fixCap && !g_log && !g_capUs && !g_capAuto) return;
     if (GetEnvironmentVariableA("IGDEXT_XELL_CHECK", b, sizeof(b)) > 0 && !atoi(b)) g_pace.chk.on = false;
+    if (GetEnvironmentVariableA("IGDEXT_XELL_LATE", b, sizeof(b)) > 0 && !atoi(b)) g_pace.late = false;
     if (GetEnvironmentVariableA("IGDEXT_XELL_POLLS", b, sizeof(b)) > 0 && !atoi(b)) g_polls = false;
     // the same line as in ffx_xefg.log (the FSR routes)
     XLog("low latency (IGDEXT_XELL_CAP): %s; the game's questions to the swap chain answered %s%s",
