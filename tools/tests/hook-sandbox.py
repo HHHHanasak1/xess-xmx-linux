@@ -12,6 +12,9 @@
 #      XESS_HEAP=1
 #   6. no_staggered_submit in VKD3D_CONFIG in stock, perf and patched mode, and with a value of the launch options
 #   7. ANV_QUEUE_OVERRIDE=gc=4 in stock, perf and patched mode, and with a value of the launch options
+#   8. XMX_LAYER_PACE=1 in the launch options by the route the game runs on: anv_xe_timeslice_us=0 with a game's own
+#      XeSS-FG, IGDEXT_XEFG_LATENCY_FRAMES with OFLOW_FG, neither on the FSR routes nor in patched mode; also where
+#      XESS=auto picks the route, and next to values of the launch options
 # The sandbox is a temporary folder with a package made of this tree's hook plus stand-ins for the binaries, a HOME
 # and a prefix: nothing outside it is touched, and no Proton, Steam, GPU or network is needed.
 # Run: python3 tools/tests/hook-sandbox.py     (KEEP=1 keeps the sandbox and prints its path)
@@ -571,6 +574,77 @@ def main():
         names = r["out"].split(" | ")[-1].split() if " | " in r["out"] else []
         good = (gc4 in names) == has and not any(n.startswith("ANV_QUEUE_OVERRIDE=") and n != gc4 for n in names)
         ok("ANV_QUEUE_OVERRIDE, " + what, good, "[%s]; %s" % (r["out"], "; ".join(r["log"])))
+
+    # ---- 8. XMX_LAYER_PACE=1 in the launch options (the layer spaces frame generation's images) comes with what the
+    # route the game runs on needs for it: the kernel's own time slice for the perf driver's queues with a game's own
+    # XeSS-FG, a frame latency of the Presents per rendered frame + 2 for XeSS-FG's swap chain with OFLOW_FG, neither
+    # on the FSR routes (also where XESS=auto picks the route), none of it in patched mode (no layer); a value of the
+    # launch options stays as it is.
+    # slice0: anv_xe_timeslice_us=0 is set; frames: the IGDEXT_XEFG_LATENCY_FRAMES the game gets (None: none)
+    lat = "IGDEXT_XEFG_LATENCY_FRAMES="
+    for what, game, session, line, slice0, frames in (
+            ("XMX_LAYER_PACE=1 in perf mode", "neither", perf, "XMX_LAYER_PACE=1", True, None),
+            ("XMX_LAYER_PACE=1 in stock mode (the stock driver does not read the time slice)", "neither", stock,
+             "XMX_LAYER_PACE=1", True, None),
+            ("XMX_LAYER_PACE=1 with the game's own XeSS-FG at 4x (the shim sizes its frame latency itself)", "neither",
+             perf, "XMX_LAYER_PACE=1 XESS_FG=4", True, None),
+            ("no XMX_LAYER_PACE", "neither", perf, "", False, None),
+            ("XMX_LAYER_PACE=0", "neither", perf, "XMX_LAYER_PACE=0", False, None),
+            ("XMX_LAYER_PACE=log (measuring only)", "neither", perf, "XMX_LAYER_PACE=log", False, None),
+            ("a time slice of the launch options stays as it is", "neither", perf,
+             "XMX_LAYER_PACE=1 anv_xe_timeslice_us=5000", False, None),
+            ("with FSR=xess (the package's own frame generation)", "neither", perf, "XMX_LAYER_PACE=1 FSR=xess", False,
+             None),
+            ("with FSR_FG=inject", "neither", perf, "XMX_LAYER_PACE=1 FSR_FG=inject", False, None),
+            ("with OFLOW_FG=1: the frame latency for 2x", "neither", perf, "XMX_LAYER_PACE=1 OFLOW_FG=1", False, "4"),
+            ("with OFLOW_FG=1 in stock mode", "neither", stock, "XMX_LAYER_PACE=1 OFLOW_FG=1", False, "4"),
+            ("with OFLOW_FG=1 XESS_FG=3", "neither", perf, "XMX_LAYER_PACE=1 OFLOW_FG=1 XESS_FG=3", False, "5"),
+            ("with OFLOW_FG=1 XESS_FG=4", "neither", perf, "XMX_LAYER_PACE=1 OFLOW_FG=1 XESS_FG=4", False, "6"),
+            ("with OFLOW_FG=1 XESS_FG=6 (raised above 4x by the shim)", "neither", perf,
+             "XMX_LAYER_PACE=1 OFLOW_FG=1 XESS_FG=6", False, "8"),
+            ("with OFLOW_FG=1 XESS_FG=12 (8x at most)", "neither", perf, "XMX_LAYER_PACE=1 OFLOW_FG=1 XESS_FG=12",
+             False, "10"),
+            ("with OFLOW_FG=1 FFX_XEFG_MULT=3 next to XESS_FG=2 (the frame generation DLL takes FFX_XEFG_MULT)",
+             "neither", perf, "XMX_LAYER_PACE=1 OFLOW_FG=1 FFX_XEFG_MULT=3 XESS_FG=2", False, "5"),
+            ("with OFLOW_FG=1 XESS_FG=x (read as the DLL reads it: 2x)", "neither", perf,
+             "XMX_LAYER_PACE=1 OFLOW_FG=1 XESS_FG=x", False, "4"),
+            ("with OFLOW_FG=1 XESS_LATENCY_FRAMES=off: that one stays", "neither", perf,
+             "XMX_LAYER_PACE=1 OFLOW_FG=1 XESS_LATENCY_FRAMES=off", False, "off"),
+            ("with OFLOW_FG=1 XESS_LATENCY_FRAMES=7: that one stays", "neither", perf,
+             "XMX_LAYER_PACE=1 OFLOW_FG=1 XESS_LATENCY_FRAMES=7", False, "7"),
+            ("with OFLOW_FG=1 IGDEXT_XEFG_LATENCY_FRAMES=3 of the launch options: nothing added", "neither", perf,
+             "XMX_LAYER_PACE=1 OFLOW_FG=1 IGDEXT_XEFG_LATENCY_FRAMES=3", False, None),
+            ("OFLOW_FG=1 without XMX_LAYER_PACE", "neither", perf, "OFLOW_FG=1", False, None),
+            ("OFLOW_FG=1 with XMX_LAYER_PACE=log", "neither", perf, "XMX_LAYER_PACE=log OFLOW_FG=1", False, None),
+            ("OFLOW_FG=1 next to FSR=xess (left out: the FSR route)", "neither", perf,
+             "XMX_LAYER_PACE=1 OFLOW_FG=1 FSR=xess", False, None),
+            ("XESS=auto on FSR 3.1+ (the FSR route)", "fsr-fg", perf, "XMX_LAYER_PACE=1 XESS=auto XESS_FG=3", False,
+             None),
+            ("XESS=auto on an FSR upscaler with frame generation asked for (FSR_FG=inject)", "xess-sr+fsr-up", perf,
+             "XMX_LAYER_PACE=1 XESS=auto XESS_FG=3", False, None),
+            ("XESS=auto on the game's own XeSS-FG", "old-xess+fsr", perf, "XMX_LAYER_PACE=1 XESS=auto XESS_FG=3", True,
+             None),
+            ("XESS=auto OFLOW_FG=1 on the game's own XeSS-FG (OFLOW_FG left out)", "old-xess+fsr", perf,
+             "XMX_LAYER_PACE=1 XESS=auto OFLOW_FG=1", True, None),
+            ("XESS=auto OFLOW_FG=1 on FSR 3.1+ (OFLOW_FG left out: the FSR route)", "fsr-fg", perf,
+             "XMX_LAYER_PACE=1 XESS=auto OFLOW_FG=1", False, None),
+            ("XESS=auto OFLOW_FG=1 where neither fits (the OFLOW_FG route)", "neither", perf,
+             "XMX_LAYER_PACE=1 XESS=auto OFLOW_FG=1", False, "4"),
+            ("XESS=latest on the game's own XeSS-FG", "old-xess+fsr", perf, "XMX_LAYER_PACE=1 XESS=latest", True, None),
+            ("XMX_LAYER_PACE=1 in patched mode (no layer): no time slice", "neither", patched, "XMX_LAYER_PACE=1",
+             False, None),
+            ("XMX_LAYER_PACE=1 OFLOW_FG=1 in patched mode: no frame latency added", "neither", patched,
+             "XMX_LAYER_PACE=1 OFLOW_FG=1", False, None),
+            ("XMX_LAYER_PACE=1 with xmx-stock.sh (the layer on the system's driver): the time slice", "neither",
+             wrapper, "XMX_LAYER_PACE=1", True, None),
+            ("not installed", "neither", {}, "XMX_LAYER_PACE=1 OFLOW_FG=1", False, None)):
+        r = run(game, line, session=session)
+        names = r["out"].split(" | ")[-1].split() if " | " in r["out"] else []
+        ts = [n for n in names if n.startswith("anv_xe_timeslice_us=")]
+        fl = [n[len(lat):] for n in names if n.startswith(lat)]
+        good = ts == (["anv_xe_timeslice_us=0"] if slice0 else []) and fl == ([frames] if frames else [])
+        ok("XMX_LAYER_PACE=1 by the route, %s: time slice %s, frame latency %s" % (what, "0" if slice0 else "none",
+           frames or "none"), good and r["restored"], "[%s]; %s" % (r["out"], "; ".join(r["log"])))
 
     if not os.environ.get("KEEP"):
         shutil.rmtree(sb, ignore_errors=True)
