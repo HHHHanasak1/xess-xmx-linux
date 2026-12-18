@@ -1,26 +1,48 @@
-/* pace.c - XMX_LAYER_PACE: even spacing of frame generation's images at vkQueuePresentKHR.
+/* pace.c - XMX_LAYER_PACE: frame generation's images at even intervals, at vkQueuePresentKHR.
  *
- * With XeSS-FG under vkd3d-proton, the n images of a rendered frame are presented on vkd3d's queue thread soon after
- * the game's Present, long before the GPU has made them; they all become ready when the GPU has finished the frame
- * and its interpolations, and gamescope then shows them one refresh apart, followed by a long gap. A wait inside
- * vkQueuePresentKHR cannot fix that: the call comes before the image is ready, and vkd3d's queue thread (which also
- * submits the game's next frame, under its lock of the VkQueue) would be held up.
+ * Frame generation hands the images of a rendered frame over almost together, and a display that shows the newest
+ * image at each refresh shows some of them for one refresh, or not at all. With XeSS-FG under vkd3d-proton the
+ * presents are made on vkd3d's queue thread soon after the game's Present, long before the GPU has made the images.
+ * A wait inside vkQueuePresentKHR cannot space them: the call comes before the image is ready, and vkd3d's queue
+ * thread (which also submits the game's next frame, under its lock of the VkQueue) would be held up.
  *
- * So with XMX_LAYER_PACE=1, vkQueuePresentKHR returns at once and the present happens later on the layer's thread:
+ * So with XMX_LAYER_PACE=1, once the presents come in a row the way frame generation's do (until then, and again
+ * when they have not for 5 s, they pass through on the caller's thread as without the layer: a game without frame
+ * generation, a menu, a loading screen), vkQueuePresentKHR returns at once and the present happens later on the
+ * layer's thread:
  *  - on the caller's thread: one submission waits for the present's semaphores and signals the layer's semaphore and
- *    fence of that swap chain image; the present (image, present id, present fence, present mode) is queued;
+ *    fence of that swap chain image; the present (image, present ids, present fence, present mode, present
+ *    timing) is queued;
  *  - the watcher thread waits for the fences in order: the time each image became ready (GPU done);
- *  - the presenter thread presents them in order. From the ready times it finds out whether the images come in
- *    bursts of n (frame generation), the rendered frame interval T and n; while they do, and T is steady, an image
- *    goes out at max(ready, previous present + K * T / n), the first one of a burst when it is ready. Holds are
- *    bounded. Otherwise each image is presented as soon as it is dequeued (no wait for the GPU).
+ *  - the presenter thread presents them in order. While at least a fifth of the last 48 images became ready right
+ *    behind another one (less than 0.4 of the mean time between images), an image goes out at
+ *    max(ready, previous present + K * that mean), whatever its place in a rendered frame: frame generation's
+ *    images come out at their own mean rate. Holds are bounded (four mean times + 2 ms, 60 ms). Otherwise each
+ *    image is presented as soon as it is dequeued (no wait for the GPU).
+ * The rule needs no image count and no steady pattern inside a frame. A game's own XeSS-FG at 4x has none: it
+ * presents the rendered frame only a fourth of a frame after the GPU finished the first generated image, which is
+ * right before the next frame's first Present, and with a Vulkan queue for each D3D12 queue
+ * (ANV_QUEUE_OVERRIDE=gc=4) the second and third generated image get the GPU a time slice after the first.
+ * Wuthering Waves 4x, Arc B390, 2026-12-16, ms after the game's Present returned: generated 1 ready 20.7,
+ * generated 2 26.2, generated 3 26.5, the rendered frame 32.3, the next frame 28.7 ms later. Unpaced, the display
+ * showed three images of four (the second generated one is replaced 0.3 ms after it came); paced, all four, 7.1 ms
+ * apart, the rendered frame 7.6 ms later than without (43.0 against 35.4 ms; with SteamOS's frame limit, which
+ * also shows all four, 52.8 ms).
+ * What it costs is that time: the rendered frame is the last image of its frame, and at even intervals it goes
+ * out (n - 1) / n of a frame after the first generated image, which cannot go out before it is ready. A game's own
+ * XeSS-FG does not see the hold (its frame rate and the shim's latency figure are the same with and without,
+ * measured within one launch). XMX_LAYER_PACE_K below 1 gives some of it back for intervals that are less even.
  * The VkQueue and the swap chain are then used by two threads: the layer serialises its own present with every
  * queue command (vkQueueSubmit*, vkQueueBindSparse, vkQueueWaitIdle, vkDeviceWaitIdle) and swap chain command
- * (acquire, HDR metadata, release, destroy) passing through it. An acquire waits in steps of 0.5 ms so that it never
- * holds the swap chain for longer while the presenter needs it.
- * XMX_LAYER_PACE=log: the same submission and fences, the present stays on the caller's thread (measuring only).
+ * (acquire, HDR metadata, release, destroy) passing through it. While presents are deferred, an acquire waits in
+ * steps of 0.5 ms so that it never holds the swap chain for longer while the presenter needs it.
+ * XMX_LAYER_PACE=log: the same submission and fences from the first present on, the present stays on the caller's
+ * thread (measuring only).
  * Pacing holds images: the swap chain gets XMX_LAYER_PACE_IMAGES (default 2) more than asked for.
- * XMX_LAYER_PACE_K (default 0.97), XMX_LAYER_PACE_LOG=<file>, XMX_LAYER_PACE_TRACE=1: one line per present. */
+ * XMX_LAYER_PACE_K (default 0.97), XMX_LAYER_PACE_LOG=<file>, XMX_LAYER_PACE_TRACE=1: one line per present
+ * (P: deferred, T: passed through, C and R with =log: called and ready).
+ * XMX_LAYER_PACE_AB=<seconds>: pacing is allowed and held off in turn, that long each, and the log says how many
+ * images a second became ready in each stretch ("ab: ..."): what pacing costs in frame rate, read off one launch. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -34,9 +56,6 @@
 #include <unistd.h>
 
 #include "pace.h"
-#if !XMX_LAYER_TOOLS
-#error "pace.c belongs to the layer with the developer tools: build it with -DXMX_LAYER_TOOLS=1"
-#endif
 
 #define MAXQ 16
 #define MAXSW 8
@@ -73,8 +92,9 @@ struct pjob {
    struct pq *q;                /* its lock (NULL beyond MAXQ queues) */
    VkQueue qh;
    uint32_t idx;
-   bool has_id, has_pfence, has_mode;
-   uint64_t id;
+   bool has_id, has_id2, has_pfence, has_mode, has_timing;
+   uint64_t id, id2;
+   VkPresentTimingInfoEXT timing;
    VkFence pfence;
    VkPresentModeKHR mode;
    uint64_t call, ready;        /* ns: vkQueuePresentKHR called, image ready (GPU done) */
@@ -100,12 +120,20 @@ struct xpace {
    /* the ready times and what they show */
    uint64_t hist[NHIST];
    unsigned nhist, hpos;
-   double T, Tspread;           /* ms */
-   int n, good, ambiguous, bursts;
+   double T;                    /* ms: the mean time between the last images */
+   int good, inrow;             /* checks in a row with images in a row; how many of the last ones were */
    bool active;
-   uint64_t prev_ready, last_out;
-   int k;                       /* position in the burst of the last present */
+   bool armed;                  /* the presents are deferred; false: they pass through and only their calls count */
+   uint64_t chist[NHIST];       /* not armed: when the last presents were called */
+   unsigned nchist, chpos;
+   int cgood;                   /* ... and the checks in a row that found calls in a row */
+   uint64_t idle_since;         /* armed: since when the rule has been off (0: it is on) */
+   uint64_t last_out;
    double K;
+   uint64_t ab_ns, ab_from;     /* XMX_LAYER_PACE_AB: the length of a stretch, the start of this one */
+   bool ab_off;                 /* ... and whether pacing is held off in it */
+   unsigned ab_n;               /* ... and the images that became ready in it */
+   int bad;                     /* checks in a row that found no images in a row */
    int extra_images;            /* XMX_LAYER_PACE_IMAGES: swap chain images added (default 2) */
    /* log */
    FILE *log;
@@ -210,16 +238,33 @@ flush(struct xpace *p, struct psw *s)
    pthread_mutex_unlock(&p->m);
 }
 
-/* ---- what the ready times show: bursts of n images, T apart ---- */
-static int
-cmp_d(const void *a, const void *b)
+/* ---- what the ready times show: images in a row ---- */
+static void classify_rule(struct xpace *p);
+
+/* armed -> not armed: the rule has been off for 5 s (a menu, frame generation turned off). Presents that are queued
+ * still go out in their order; the next ones wait for them and then pass through (present_through). */
+static void
+classify(struct xpace *p)
 {
-   double x = *(const double *)a, y = *(const double *)b;
-   return x < y ? -1 : x > y;
+   classify_rule(p);
+   if (p->mode != 1 || !p->armed || p->ab_ns)
+      return;
+   const uint64_t now = p->hist[(p->hpos + NHIST - 1) % NHIST];
+   if (p->active)
+      p->idle_since = 0;
+   else if (!p->idle_since)
+      p->idle_since = now;
+   else if (now - p->idle_since >= 5000 * MS) {
+      __atomic_store_n(&p->armed, false, __ATOMIC_RELEASE);
+      p->nchist = p->chpos = 0;
+      p->cgood = 0;
+      p->idle_since = 0;
+      plog(p, "no images in a row for 5 s: the presents pass through again");
+   }
 }
 
 static void
-classify(struct xpace *p)
+classify_rule(struct xpace *p)
 {
    if (p->nhist < NHIST) {
       p->active = false;
@@ -228,55 +273,35 @@ classify(struct xpace *p)
    uint64_t r[NHIST];
    for (unsigned i = 0; i < NHIST; i++)
       r[i] = p->hist[(p->hpos + i) % NHIST];
-   const double m = (double)(r[NHIST - 1] - r[0]) / (NHIST - 1) / 1e6;
-   int ambiguous = 0, sizes[NHIST], nb = 0, cur = 1;
-   double starts[NHIST];
-   int ns = 0;
-   for (unsigned i = 1; i < NHIST; i++) {
-      const double g = (double)(r[i] - r[i - 1]) / 1e6;
-      if (g > 1.5 * m) {
-         if (ns)   /* a complete burst: the one since the last big gap */
-            sizes[nb++] = cur;
-         starts[ns++] = (double)r[i] / 1e6;
-         cur = 1;
-      } else {
-         if (g > 0.5 * m)
-            ambiguous++;
-         cur++;
+   if (p->ab_ns) {
+      const uint64_t now = r[NHIST - 1];
+      if (!p->ab_from)
+         p->ab_from = now;
+      p->ab_n++;
+      if (now - p->ab_from >= p->ab_ns) {
+         plog(p, "ab: pacing %s for %.1f s: %.2f images/s, %u images%s", p->ab_off ? "held off" : "allowed",
+              (now - p->ab_from) / 1e9, p->ab_n / ((now - p->ab_from) / 1e9), p->ab_n,
+              p->ab_off || p->active ? "" : " (it was not on at the end)");
+         p->ab_off = !p->ab_off;
+         p->ab_from = now;
+         p->ab_n = 0;
       }
    }
-   int best = 0, bestc = 0;
-   for (int a = 0; a < nb; a++) {
-      int c = 0;
-      for (int b = 0; b < nb; b++)
-         c += sizes[b] == sizes[a];
-      if (c > bestc)
-         bestc = c, best = sizes[a];
-   }
-   double iv[NHIST];
-   int ni = 0;
-   for (int i = 1; i < ns; i++)
-      iv[ni++] = starts[i] - starts[i - 1];
-   qsort(iv, ni, sizeof(double), cmp_d);
-   double T = ni ? iv[ni / 2] : 0, spread = ni >= 4 ? iv[ni * 3 / 4] / iv[ni / 4] : 9;
-   p->ambiguous = ambiguous;
-   p->bursts = nb;
-   const bool ok = m > 0.5 && nb >= 4 && best >= 2 && best <= 6 && bestc * 4 >= nb * 3 && ambiguous <= 3 &&
-                   spread <= 1.25 && T >= 8.0 && T <= 100.0;
-   if (ok) {
-      /* the interval of the bursts: smoothed, the burst size and the steadiness as of now */
-      p->T = p->n == best && p->T > 0 ? 0.9 * p->T + 0.1 * T : T;
-      p->n = best;
-      p->Tspread = spread;
-      p->good++;
-   } else {
-      p->good = 0;
-   }
+   const double avg = (double)(r[NHIST - 1] - r[0]) / (NHIST - 1) / 1e6;
+   int tiny = 0;
+   for (unsigned i = 1; i < NHIST; i++)
+      tiny += (double)(r[i] - r[i - 1]) / 1e6 < 0.4 * avg;
+   const bool ok = avg >= 2.0 && avg <= 50.0 && tiny * 5 >= (int)(NHIST - 1);
+   p->T = avg;
+   p->inrow = tiny;
+   p->good = ok ? p->good + 1 : 0;
+   p->bad = ok ? 0 : p->bad + 1;
    const bool was = p->active;
-   p->active = p->mode == 1 && (p->active ? ok : p->good >= 8);   /* on after 8 good checks in a row, off at once */
+   /* on after 8 checks, off after 24 */
+   p->active = p->mode == 1 && !p->ab_off && (p->active ? p->bad < 24 : p->good >= 8);
    if (was != p->active)
-      plog(p, "pacing %s: n %d, T %.2f ms (spread %.2f), %d bursts, %d ambiguous gaps", p->active ? "ON" : "off",
-           best, T, spread, nb, ambiguous);
+      plog(p, "pacing %s: %.2f ms between images on average, %d of the last %d right behind another",
+           p->active ? "ON" : "off", avg, tiny, NHIST - 1);
 }
 
 /* ---- the watcher: the ready time of every image ---- */
@@ -329,11 +354,11 @@ log_period(struct xpace *p, uint64_t t)
    if (!p->log || t - p->logt < 2000 * MS)
       return;
    const double s = (t - p->logt) / 1e9;
-   plog(p, "%.1f presents/s (%u paced, %u held, %u holds cut): n %d T %.2f ms spread %.2f | hold mean %.2f max %.2f "
-        "ms | late max %.2f | present call max %.2f, lock wait max %.2f, submit max %.2f | acquire blocked %.1f ms/s "
-        "(max %.2f) | ready-present mean %.2f ms", p->l_pres / s, p->l_active, p->l_held, p->l_cut, p->n, p->T,
-        p->Tspread, p->l_held ? p->l_hold / p->l_held : 0, p->l_hold_max, p->l_late_max, p->l_call_max, p->l_lockw_max,
-        p->l_sub_max, p->l_acq / s, p->l_acq_max, p->l_pres ? p->l_lat / p->l_pres : 0);
+   plog(p, "%.1f presents/s (%u paced, %u held, %u holds cut): %.2f ms between images, %d of %d in a row | hold "
+        "mean %.2f max %.2f ms | late max %.2f | present call max %.2f, lock wait max %.2f, submit max %.2f | acquire "
+        "blocked %.1f ms/s (max %.2f) | ready-present mean %.2f ms", p->l_pres / s, p->l_active, p->l_held, p->l_cut,
+        p->T, p->inrow, NHIST - 1, p->l_held ? p->l_hold / p->l_held : 0, p->l_hold_max, p->l_late_max, p->l_call_max,
+        p->l_lockw_max, p->l_sub_max, p->l_acq / s, p->l_acq_max, p->l_pres ? p->l_lat / p->l_pres : 0);
    fflush(p->log);
    p->logt = t;
    p->l_pres = p->l_active = p->l_held = p->l_cut = 0;
@@ -350,9 +375,16 @@ present_job(struct xpace *p, struct pjob *j, double *call_ms, double *lockw_ms)
                                          .swapchainCount = 1, .pFences = &j->pfence };
    VkSwapchainPresentModeInfoKHR pm = { .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR,
                                         .swapchainCount = 1, .pPresentModes = &j->mode };
+   VkPresentId2KHR pid2 = { .sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, .swapchainCount = 1, .pPresentIds = &j->id2 };
+   VkPresentTimingsInfoEXT pt = { .sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT, .swapchainCount = 1,
+                                  .pTimingInfos = &j->timing };
    const void *next = NULL;
    if (j->has_id)
       pid.pNext = next, next = &pid;
+   if (j->has_id2)
+      pid2.pNext = next, next = &pid2;
+   if (j->has_timing)
+      pt.pNext = next, next = &pt;
    if (j->has_pfence)
       pf.pNext = next, next = &pf;
    if (j->has_mode)
@@ -387,7 +419,7 @@ presenter_main(void *arg)
          break;
       struct pjob *j = &p->jobs[p->head % NJOB];
       uint64_t target = 0, ready = 0;
-      bool paced = false, start = false, cut = false;
+      bool paced = false, cut = false;
       if (p->active) {
          /* wait for the image to be ready (bounded), then space it from the last present */
          struct timespec ts;
@@ -395,23 +427,17 @@ presenter_main(void *arg)
          while (!p->quit && !j->watched && pthread_cond_timedwait(&p->cv, &p->m, &ts) != ETIMEDOUT)
             ;
          if (j->watched && p->active) {
+            /* at the images' own mean rate */
             paced = true;
             ready = j->ready;
-            const double per = p->T / p->n;
+            const double per = p->T;
             const uint64_t D = (uint64_t)(p->K * per * 1e6);
-            start = !p->prev_ready || (double)(ready - p->prev_ready) / 1e6 > 0.5 * per;
-            p->k = start ? 0 : p->k + 1;
             target = p->last_out + D > ready ? p->last_out + D : ready;
             const double hold = (double)(target - ready) / 1e6;
-            /* the first image of a burst waits little; the k-th about k spacings; never beyond 40 ms */
-            const double bound = start ? 0.3 * per : p->k * per + 2.0;
-            if (hold > bound || hold > 40.0)
+            if (hold > 4.0 * per + 2.0 || hold > 60.0)
                target = ready, cut = true;
-            p->prev_ready = ready;
          }
       }
-      if (!paced)
-         p->prev_ready = j->watched ? j->ready : 0;
       pthread_mutex_unlock(&p->m);
       if (target)
          sleep_until(target);
@@ -445,11 +471,10 @@ presenter_main(void *arg)
       if (j->watched)
          p->l_lat += (double)(out > j->ready ? out - j->ready : 0) / 1e6;
       if (p->trace)
-         plog(p, "P %u call %.3f ready %.3f out %.3f%s%s k %d", j->idx, (j->call - p->t0) / 1e6,
-              j->watched ? (j->ready - p->t0) / 1e6 : -1.0, (out - p->t0) / 1e6, paced ? " paced" : "",
-              start ? " start" : "", p->k);
+         plog(p, "P %u call %.3f ready %.3f out %.3f%s", j->idx, (j->call - p->t0) / 1e6,
+              j->watched ? (j->ready - p->t0) / 1e6 : -1.0, (out - p->t0) / 1e6, paced ? " paced" : "");
       log_period(p, out);
-      j->s->pending--;
+      __atomic_sub_fetch(&j->s->pending, 1, __ATOMIC_RELEASE);   /* acquire reads it without p->m */
       p->head++;
       pthread_cond_broadcast(&p->cv);
    }
@@ -458,6 +483,43 @@ presenter_main(void *arg)
 }
 
 /* ---- vkQueuePresentKHR ---- */
+/* Not armed: has the time come? Frame generation shows in the calls already: several presents in a row for each
+ * rendered frame (a sixth of the last 48 calls less than half the mean time after the one before, in 8 checks in a
+ * row). The rule itself then works on when the images are ready, which the calls do not say. */
+static bool
+arm(struct xpace *p, uint64_t call)
+{
+   if (__atomic_load_n(&p->armed, __ATOMIC_ACQUIRE))
+      return true;
+   bool yes = false;
+   pthread_mutex_lock(&p->m);
+   p->chist[p->chpos] = call;
+   p->chpos = (p->chpos + 1) % NHIST;
+   if (p->nchist < NHIST)
+      p->nchist++;
+   if (p->nchist == NHIST) {
+      /* chpos is the oldest one now */
+      const double avg = (double)(call - p->chist[p->chpos]) / (NHIST - 1) / 1e6;
+      int tiny = 0;
+      for (unsigned i = 1; i < NHIST; i++)
+         tiny += (double)(p->chist[(p->chpos + i) % NHIST] - p->chist[(p->chpos + i - 1) % NHIST]) / 1e6 < 0.5 * avg;
+      const bool ok = avg >= 2.0 && avg <= 50.0 && tiny * 6 >= (int)(NHIST - 1);
+      p->cgood = ok ? p->cgood + 1 : 0;
+      if (p->cgood >= 8) {
+         yes = true;
+         p->nhist = p->hpos = 0;
+         p->good = p->bad = 0;
+         p->active = false;
+         p->idle_since = 0;
+         __atomic_store_n(&p->armed, true, __ATOMIC_RELEASE);
+         plog(p, "presents in a row (%.2f ms between calls on average, %d of the last %d right behind another): "
+              "they are deferred from here on", avg, tiny, NHIST - 1);
+      }
+   }
+   pthread_mutex_unlock(&p->m);
+   return yes;
+}
+
 static VkResult
 present_through(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
 {
@@ -495,6 +557,21 @@ xpace_present(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
             j.has_id = true, j.id = x->pPresentIds[0];
          break;
       }
+      case VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR: {
+         const VkPresentId2KHR *x = (const void *)e;
+         if (x->pPresentIds)
+            j.has_id2 = true, j.id2 = x->pPresentIds[0];
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT: {
+         /* a target time is a "not before": the layer's own time comes first, the driver's wait for the target after */
+         const VkPresentTimingsInfoEXT *x = (const void *)e;
+         if (x->pTimingInfos && x->pTimingInfos[0].pNext)
+            unknown = true;
+         else if (x->pTimingInfos)
+            j.has_timing = true, j.timing = x->pTimingInfos[0];
+         break;
+      }
       case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR: {
          const VkSwapchainPresentFenceInfoKHR *x = (const void *)e;
          if (x->pFences[0])
@@ -509,6 +586,11 @@ xpace_present(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
       default:
          unknown = true;
       }
+   }
+   if (!unknown && !arm(p, call)) {
+      if (p->trace)
+         plog(p, "T %u call %.3f", pi->pImageIndices[0], (call - p->t0) / 1e6);
+      return present_through(p, queue, pi);
    }
    if (unknown) {
       static bool said;
@@ -568,7 +650,7 @@ xpace_present(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
          plog(p, "C %u call %.3f", idx, (call - p->t0) / 1e6);
       log_period(p, now_ns());
    } else {
-      s->pending++;
+      __atomic_add_fetch(&s->pending, 1, __ATOMIC_RELEASE);   /* acquire reads it without p->m */
    }
    p->tail++;
    if (p->mode == 2)
@@ -614,7 +696,9 @@ p_DeviceWaitIdle(VkDevice device)
 static VkResult
 acquire(struct xpace *p, struct psw *s, uint64_t timeout, VkResult (*call)(void *, uint64_t), void *ctx)
 {
-   if (!s)
+   /* not armed and nothing queued: no present of this swap chain is, or can come, on the layer's thread while the
+    * application is in here (it may not present and acquire on one swap chain at once) */
+   if (!s || (!__atomic_load_n(&p->armed, __ATOMIC_ACQUIRE) && !__atomic_load_n(&s->pending, __ATOMIC_ACQUIRE)))
       return call(ctx, timeout);
    const uint64_t t0 = now_ns(), end = timeout > UINT64_MAX - t0 ? UINT64_MAX : t0 + timeout;
    VkResult r;
@@ -814,6 +898,7 @@ xpace_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa)
    if (!p)
       return NULL;
    p->mode = !strcmp(e, "log") ? 2 : 1;
+   p->armed = p->mode == 2;   /* measuring: every present from the first one */
    p->dev = device;
    p->key = (uint64_t)(uintptr_t)(*(void **)device);
 #define X(n) p->n = (PFN_vk##n)gdpa(device, "vk" #n);
@@ -832,6 +917,12 @@ xpace_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa)
    if (lf && *lf)
       p->log = fopen(lf, "a");
    p->trace = getenv("XMX_LAYER_PACE_TRACE") && !strcmp(getenv("XMX_LAYER_PACE_TRACE"), "1");
+   /* the log's times are ms since this moment, which is this many ns on CLOCK_MONOTONIC (to set them beside other
+    * time lines, the display's refreshes for one) */
+   plog(p, "clock: 0 ms = %llu ns", (unsigned long long)p->t0);
+   const char *ab = getenv("XMX_LAYER_PACE_AB");
+   if (ab && atof(ab) >= 1.0)
+      p->ab_ns = (uint64_t)(atof(ab) * 1e9);
    if (!p->QueueSubmit || !p->QueuePresentKHR || !p->AcquireNextImageKHR || !p->CreateSwapchainKHR ||
        !p->DestroySwapchainKHR || !p->GetSwapchainImagesKHR || !p->WaitForFences || !p->ResetFences) {
       plog(p, "no swap chain on this device: no pacing");

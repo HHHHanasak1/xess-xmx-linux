@@ -135,12 +135,14 @@ jobs:
               echo "out/libVkLayer_xess_xmx.so has the developer tools ($s)"; exit 1
             fi
           done
-          # all five tools by their functions (drawprof, memstats, heaplog, pace, prof): the two texts above are in
-          # two of them only
-          tools() { nm "$1" | grep -c ' [tT] \(xdp\|xms\|xhl\|xpace\|xprof\)_' || true; }
+          # all four tools by their functions (drawprof, memstats, heaplog, prof): the two texts above are in two of
+          # them only
+          tools() { nm "$1" | grep -c ' [tT] \(xdp\|xms\|xhl\|xprof\)_' || true; }
           r=$(tools out/libVkLayer_xess_xmx.so); t=$(tools out-debug/libVkLayer_xess_xmx.so)
           echo "functions of the developer tools: $r in the regular layer, $t in the debug layer"
           [ "$r" = 0 ] && [ "$t" -gt 0 ]
+          # XMX_LAYER_PACE is in both
+          for so in out/libVkLayer_xess_xmx.so out-debug/libVkLayer_xess_xmx.so; do nm $so | grep -q ' [tT] xpace_create$'; done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: xmx-layer

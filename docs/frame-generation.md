@@ -46,6 +46,7 @@ A panel shows one image per refresh: 144 a second at 144 Hz. With frame generati
 
 * **Above the refresh rate, a higher number is not more images on screen.** What it still says is that the game renders more frames, so the image shown at a refresh is a little newer.
 * **A frame rate limiter at or below the refresh rate loses nothing you can see.** It keeps the generated frames evenly spaced and saves power, which is why the advice above stands.
+* **Every image shown (`XMX_LAYER_PACE=1`, off by default).** XeSS-FG hands a frame's images over almost together, so even below the refresh rate some are replaced before they are shown; with `XMX_LAYER_PACE=1` in the launch options the package's Vulkan layer (perf and stock mode, `xmx-stock.sh`) hands them to the display at even intervals, and a game's own XeSS-FG gets every image shown (Wuthering Waves 4x: 128 of 128 images a second instead of 105 of 140). It costs latency, as the rendered frame comes `(n − 1) / n` of a frame later; with HDR on, one more pass of gamescope's for each image it now shows ([troubleshooting.md](troubleshooting.md)); and on the FSR routes 2–8% of the frame rate.
 * **Frame rates above the refresh rate say little about what the GPU saves.** Measured 2026-12-08, Wuthering Waves, XeSS SR + FG 4x, Arc B390, 144 Hz panel, at 150 to 174 presents a second, with three swap chain images and a frame latency of 3: a change that took 3.85% off the GPU time per present (the layer's three modes) raised the frame rate by 3.3% by day and by about 1% at night, because the swap chain held the game back ([section 2](#the-swap-chain-under-frame-generation-xess_latency_frames)). To compare two settings, use a frame rate below the refresh rate, or the GPU time.
 
 ---
@@ -372,7 +373,6 @@ These variables tune what the FSR routes and optical flow hand to XeSS. You can 
 | `FFX_XEFG_OFLOW_DIV=1..4` | Run optical flow at `1/n` of the display resolution (`1` to `4`, default `1`) |
 | `FFX_XEFG_CAP=auto\|<us>\|0` | Rendered frame interval in microseconds via XeLL: `auto` (default with `OFLOW_FG=1`), `<us>` fixed interval per rendered frame, or `0` (off) |
 | `FFX_XEFG_REFRESH=<Hz>` | Override the display refresh rate for `FFX_XEFG_CAP=auto` when Windows/Wine reports a wrong one (default from `EnumDisplaySettingsA`, or `144` Hz) |
-| `XMX_LAYER_PACE=1` | Experiment, off by default, only in the layer of the debug archive (`xess-xmx-linux-<date>-debug.zip`; perf or stock mode, or `xmx-stock.sh`: wherever the layer runs): spaces each rendered frame's images evenly on the display instead of one refresh apart. Use it only with a fixed cap at 3x or more (`FFX_XEFG_CAP=<us>`); at 2x under the automatic cap it lowers the frame rate by about 6% |
 
 The other `FFX_XESS_*` and `FFX_XEFG_*` variables are for logs and debugging (the log files and levels, `FFX_XEFG_MULT`, `FFX_XEFG_TIMES`, `FFX_XEFG_VENDOR`, `FFX_XEFG_EXCLUSIVE`, the optical flow's depth and cap padding, the exposure switches): [dev/debugging.md](dev/debugging.md).
 

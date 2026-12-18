@@ -4968,8 +4968,7 @@ static void
 tools_hint(void)
 {
    static const char *const vars[] = {
-      "XMX_LAYER_PROF", "XMX_LAYER_PROF_SEC", "XMX_LAYER_PACE", "XMX_LAYER_PACE_IMAGES", "XMX_LAYER_PACE_K",
-      "XMX_LAYER_PACE_LOG", "XMX_LAYER_PACE_TRACE", "XMX_LAYER_FORCE_GRF", "XMX_LAYER_DRAWPROF",
+      "XMX_LAYER_PROF", "XMX_LAYER_PROF_SEC", "XMX_LAYER_FORCE_GRF", "XMX_LAYER_DRAWPROF",
       "XMX_LAYER_DRAWPROF_CMDS", "XMX_LAYER_DRAWPROF_CMDS_TRACE", "XMX_LAYER_DRAWPROF_SPV", "XMX_LAYER_DRAWPROF_TRACE",
       "XMX_LAYER_MEMSTATS", "XMX_LAYER_HEAP_LOG", "XMX_LAYER_HEAP_LOG_N", "XMX_LAYER_HEAP_LOG_DESC",
       "XMX_LAYER_HEAP_DUMP",
@@ -4977,7 +4976,7 @@ tools_hint(void)
    static atomic_flag said = ATOMIC_FLAG_INIT;
    if (XMX_LAYER_TOOLS)
       return;
-   char set[512] = "";   /* all 18 names and their separators are 388 characters */
+   char set[512] = "";   /* all 13 names and their separators are 289 characters */
    for (size_t i = 0; i < sizeof(vars) / sizeof(vars[0]); i++) {
       const char *e = getenv(vars[i]);
       if (e && *e && strcmp(e, "0"))
