@@ -288,7 +288,8 @@ fi
 
 [ "$STOCK" = 1 ] && [ ! -f "$PKG/layer/libVkLayer_xess_xmx.so" ] && fail "$KIND mode without $PKG/layer/libVkLayer_xess_xmx.so" stock
 # 1. the ICD file the session's VK_DRIVER_FILES names, and the library it points to (the loader gets nothing else)
-icdlib=$(sed -n 's/.*"library_path"[^"]*"\([^"]*\)".*/\1/p' "$ICD" 2>/dev/null | head -1)
+icdlib=$(sed -n 's/.*"library_path"[^"]*"\(\([^"\\]\|\\.\)*\)".*/\1/p' "$ICD" 2>/dev/null | head -1)
+b='\'; q='"'; icdlib=${icdlib//"$b$q"/"$q"}; icdlib=${icdlib//"$b$b"/"$b"}   # the two escapes of xmx_icd_json
 [ -f "$ICD" ] || fail "no ICD file $ICD" stock
 [ -n "$icdlib" ] && [ -f "$icdlib" ] || fail "the ICD file's library ${icdlib:-(none)} is missing" stock
 # load

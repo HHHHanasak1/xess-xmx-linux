@@ -48,7 +48,7 @@
 // 4 ms of the queue rule). By day the same wait cost nothing (the frame time it plans with is a little below the
 // real one there, which starts every frame early by itself), and a fixed 2 ms earlier would have cost those 2 ms of
 // latency for nothing. The frame time is 6 - 8 % longer at night, and the wait itself only 2 ms: a check is due
-// when the frame time has moved by 5 % since the last one.
+// when the frame time has moved by 5 % beyond those the checks since the last scheduled one saw.
 //
 // The time inside Present (lateMs; kLate*). The wait lines a frame's render submit up with the return of the Present
 // before it. Where the render thread needs less than a frame time from there to its own Present, that call comes

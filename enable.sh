@@ -13,6 +13,8 @@
 #   XMX_GAME    process name of the game; if set, enable/disable refuse to run while it is running
 set -e
 ROOT="$(cd "$(dirname "$0")" && pwd)"
+# ':' separates the entries of VK_DRIVER_FILES, which names the package's ICD file (as in install.sh)
+case "$ROOT" in *:*) echo "the path of the package folder has a ':' in it ($ROOT), which the list of Vulkan drivers (VK_DRIVER_FILES) cannot hold: move the package to a folder without one"; exit 1 ;; esac
 APPID="${XMX_APPID:-}"
 PFXROOT="${XMX_PREFIX:-}"
 . "$ROOT/tools/steam-libraries.sh"
@@ -27,7 +29,12 @@ for f in "$ROOT/igdext64.dll" "$ROOT/lib/libvulkan_intel.so" "$ROOT/tools/cm-com
 done
 xmx_have_compiler "$ROOT" || echo "note: no compiler bundle yet - run $ROOT/tools/get-igc.sh (kernels are compiled at run time)"
 if [ -n "$GAME" ] && pgrep -i "^${GAME:0:15}" >/dev/null; then echo "The game is running - close it first."; exit 1; fi
-# the driver store folder in every case it exists in (proton-cachyos: "DriverStore" next to "driverstore"), else new
+# the driver store folder in every case it exists in (proton-cachyos: "DriverStore" next to "driverstore"), made in
+# each driver store that has none (Wine searches the first spelling that exists, as install.sh says), else new
+( shopt -s nocaseglob nullglob
+  for r in "$PFXROOT"/drive_c/windows/system32/[d]riverstore/[f]ilerepository; do
+    f=("$r"/[i]gd_faux.inf_1); [ ${#f[@]} != 0 ] || mkdir "$r/igd_faux.inf_1"
+  done )
 DIRS="$(prefix_shim_dirs "$PFXROOT")"
 [ -n "$DIRS" ] || { DIRS="$PFXROOT/drive_c/windows/system32/driverstore/filerepository/igd_faux.inf_1"; mkdir -p "$DIRS"; }
 

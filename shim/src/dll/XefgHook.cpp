@@ -60,6 +60,15 @@ static void XefgLogCb(const char* msg, int32_t level, void*)
     if (msg) FLog("XeFG[%d] %s", level, msg);
 }
 
+// A number from the environment; `unset` when the variable is not set or does not fit (GetEnvironmentVariableA leaves
+// the buffer undefined then)
+static int EnvInt(const char* name, int unset)
+{
+    char b[16];
+    const DWORD n = GetEnvironmentVariableA(name, b, sizeof(b));
+    return n > 0 && n < sizeof(b) ? atoi(b) : unset;
+}
+
 static void XefgReportMax(void* ctx, const char* when)
 {
     XefgProps p = {};
@@ -79,9 +88,7 @@ static PFN_XefgDestroy g_fgDestroy;
 
 static void XefgRaise(void* dev, void* gameCtx)
 {
-    char b[16];
-    if (GetEnvironmentVariableA("XESS_FG", b, sizeof(b)) == 0) return;
-    int n = atoi(b);
+    const int n = EnvInt("XESS_FG", 0);
     if (n <= 4) return;
     uint32_t want = (uint32_t) (n > 8 ? 8 : n) - 1;
     HMODULE m = GetModuleHandleW(L"libxess_fg.dll");
@@ -228,7 +235,7 @@ static bool FromPackageFg(void* ret)
 static void SwapChainBefore(void* ctx, const void* params, void* ret)
 {
     fglat::Inputs in;
-    char var[64], b[16], line[640];
+    char var[64], line[640];
     in.sw = g_latSwitch;
     in.varSet = fglat::ReadEnv(fglat::kLatencyVar, var, sizeof(var));
     in.varFrames = fglat::Vkd3dReadsLatency(var);
@@ -237,7 +244,7 @@ static void SwapChainBefore(void* ctx, const void* params, void* ret)
     in.ask = params ? ((const XefgInitParams*) params)->maxInterpolatedFrames : 0;
     XefgProps p = {};
     if (g_fgGetProps && ctx && g_fgGetProps(ctx, &p) == 0) in.sup = p.maxSupportedInterpolations;
-    in.xessFg = GetEnvironmentVariableA("XESS_FG", b, sizeof(b)) > 0 ? atoi(b) : 0;
+    in.xessFg = EnvInt("XESS_FG", 0);
     const fglat::Decision d = fglat::Decide(in);
     const fglat::Began began = fglat::Begin(g_latBracket, d.frames);
     DWORD err = GetLastError();
@@ -298,8 +305,7 @@ static int32_t Hook_XefgInitDesc(void* ctx, HWND wnd, const void* desc, const vo
 // XeSS-FG refuses it (above its maximum, e.g. when raising past 4x did not work), the game's own number goes through.
 static int32_t Hook_XefgSetNum(void* ctx, uint32_t n)
 {
-    char b[8];
-    int want = GetEnvironmentVariableA("XESS_FG", b, sizeof(b)) > 0 ? atoi(b) : 0;
+    const int want = EnvInt("XESS_FG", 0);
     if (n > 0 && want >= 2)
     {
         uint32_t m = (uint32_t) (want > 8 ? 8 : want) - 1;
@@ -456,19 +462,22 @@ static void XefgIntelVendor(void* device)
     {
         static void* const hooks[4] = { (void*) Hook_GetDesc<0>, (void*) Hook_GetDesc<1>, (void*) Hook_GetDesc<2>,
                                         (void*) Hook_GetDesc<3> };
+        // GetDesc and GetDesc1 in the virtual table of the IDXGIAdapter1, GetDesc2 and GetDesc3 in that of its
+        // IDXGIAdapter4: one table in DXVK and Wine (shared by all adapters), but an adapter that another layer wraps
+        // may answer IDXGIAdapter4 with an object of its own, and the IDXGIAdapter1's table may end before slot 11
         IDXGIAdapter4* a4 = nullptr;
-        const int slots = SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&a4))) ? 4 : 2;   // IDXGIAdapter1: GetDesc, GetDesc1
-        if (a4) a4->Release();
-        void** vt = *(void***) a;   // DXVK's adapters share one virtual table
-        for (int i = 0; i < slots; ++i)
+        if (FAILED(a->QueryInterface(IID_PPV_ARGS(&a4)))) a4 = nullptr;
+        void** const vt[2] = { *(void***) a, a4 ? *(void***) a4 : nullptr };
+        for (int i = 0; i < 4 && vt[i / 2]; ++i)
         {
             DWORD old;
-            void** slot = &vt[kGetDescSlot[i]];
+            void** slot = &vt[i / 2][kGetDescSlot[i]];
             if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) continue;
             g_origGetDesc[i] = (PFN_GetDesc) *slot;
             *slot = hooks[i];
             VirtualProtect(slot, sizeof(void*), old, &old);
         }
+        if (a4) a4->Release();
         FLog("GPU '%ls' reported with vendor %04x: XeSS-FG and XeLL get 8086 (libxess_fg.dll %lu.%lu)", d.Description,
              d.VendorId, v >> 16, v & 0xffff);
     }
@@ -568,10 +577,9 @@ void StartXefgHook()
     // StartXellHook set g_capAuto; the swap chain's frame latency goes by itself only with it), a frame latency that
     // IGDEXT_XEFG_LATENCY_FRAMES sets, the swap chain's images (IGDEXT_XEFG_SWAPCHAIN_IMAGES) or XeSS-FG's Present on
     // a thread of the shim (IGDEXT_XEFG_ASYNC, also read by StartXellHook) need the hooks
-    char b[8];
-    g_fgLog = GetEnvironmentVariableA("IGDEXT_XEFG_LOG", b, sizeof(b)) > 0 && atoi(b);
-    bool raise = GetEnvironmentVariableA("XESS_FG", b, sizeof(b)) > 0 && atoi(b) >= 2;   // also 2..4: the game's own number
-    g_fgVendor = raise && !(GetEnvironmentVariableA("IGDEXT_XEFG_VENDOR", b, sizeof(b)) > 0 && atoi(b) == 0);
+    g_fgLog = EnvInt("IGDEXT_XEFG_LOG", 0) != 0;
+    const bool raise = EnvInt("XESS_FG", 0) >= 2;   // also 2..4: the game's own number
+    g_fgVendor = raise && EnvInt("IGDEXT_XEFG_VENDOR", 1) != 0;
     g_latSwitch = fglat::ReadLatencySwitch();
     g_imgSwitch = fglat::ReadImagesSwitch();
     if (g_latSwitch.bad) FLog("%s is none of auto, off and 1 to %d: ignored", fglat::kLatencySwitch, fglat::kVkd3dLatencyMax);

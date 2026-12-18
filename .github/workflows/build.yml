@@ -58,6 +58,8 @@ jobs:
   # install.sh, uninstall.sh, enable.sh / disable.sh, xmx-launch.sh, xmx-stock.sh, tools/switch-driver.sh,
   # tools/session-check.sh and tools/fsr-fg.sh in a sandbox: a made-up HOME and Steam tree, stand-ins for the binaries,
   # stub systemctl / vulkaninfo. No network, GPU or root; the Steam libraries must end as if nothing had been installed.
+  # Also paths with the characters systemd's files read specially (the runner's environment.d generator and
+  # systemd-analyze read what install.sh wrote), and tools/get-igc.sh against made-up GitHub releases.
   # tools/proton-hook.py, run as Proton runs it on made-up game folders: every launch line swaps what it swapped
   # before XESS=auto, XESS=auto swaps what the old line for that kind of game swaps, and the folders end as they were
   # tools/make-release.py on a made-up tree: each archive takes its own builds (regular or debug) only, and a binary of
@@ -160,7 +162,8 @@ jobs:
   # glibc >= 2.36 (the drivers need 2.38)
   deps:
     runs-on: ubuntu-latest
-    container: debian:bookworm
+    # by digest, as the mesa job's image (it says how to move it)
+    container: debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: build
@@ -313,7 +316,12 @@ jobs:
   mesa:
     name: mesa ${{ matrix.name }}
     runs-on: ubuntu-latest
-    container: archlinux:latest
+    # The image by digest, as every other input of the released binaries is pinned (actions by commit, sources by hash,
+    # the packages by the archive snapshot): a tag that moved would go into the drivers unseen. This one built release
+    # 20261213. Move it with the newest arch_snapshot (an image older than the snapshot can lack keys of newer
+    # packagers): docker buildx imagetools inspect archlinux:latest (the first Digest), or the "Digest:" line of the
+    # docker pull in a run's "Initialize containers" step
+    container: archlinux:latest@sha256:7ce4d7b3fadf988721f261c0905557907eaa30f6edc3ada279b0515cdfe567bc
     strategy:
       fail-fast: false
       matrix:

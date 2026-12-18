@@ -45,10 +45,13 @@ steam_prefix_of() {
   done < <(steam_libraries)
   return 1
 }
-# the Vulkan ICD manifest for a driver of the package, on stdout
+# the Vulkan ICD manifest for a driver of the package, on stdout ("\" and '"' in the path escaped, as JSON has them;
+# tools/session-check.sh reads them back)
 #   xmx_icd_json <libvulkan_intel.so path>
 xmx_icd_json() {
-  printf '{ "ICD": { "api_version": "1.4.348", "library_arch": "64", "library_path": "%s" }, "file_format_version": "1.0.1" }\n' "$1"
+  local b='\' q='"' p=$1
+  p=${p//"$b"/"$b$b"}; p=${p//"$q"/"$b$q"}
+  printf '{ "ICD": { "api_version": "1.4.348", "library_arch": "64", "library_path": "%s" }, "file_format_version": "1.0.1" }\n' "$p"
 }
 # the VK_DRIVER_FILES list for a session on the package's driver: the package's ICD, then every other driver of the
 # system (hybrid laptops, eGPUs) - only the stock 64-bit Intel ANV is left out so that a game cannot pick it instead of

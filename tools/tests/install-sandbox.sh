@@ -2,13 +2,15 @@
 # install-sandbox.sh - runs the package's install scripts in a sandbox and checks what they do: install.sh (patched,
 # stock, perf, the choice by GPU, again, as the watcher), tools/switch-driver.sh, tools/session-check.sh and its copy
 # outside the package,
-# enable.sh / disable.sh / xmx-launch.sh, xmx-stock.sh, tools/fsr-fg.sh and uninstall.sh.
+# enable.sh / disable.sh / xmx-launch.sh, xmx-stock.sh, tools/fsr-fg.sh and uninstall.sh; then install.sh with paths
+# that systemd's files treat specially, and tools/get-igc.sh against made-up GitHub releases.
 # The sandbox is a temporary folder with a made-up HOME, a Steam tree (two libraries, three Protons, prefixes as Proton
 # Experimental, proton-cachyos and Proton 11.0 leave them, two games) and a package made of this tree's scripts plus
 # stand-ins for the binaries. systemctl, vulkaninfo, pgrep and
 # curl are stubs that log their calls: nothing outside the folder is changed, and no network, GPU or root is needed
 # (a C compiler is: the stand-in drivers are real, empty shared objects, so that the driver check can load them).
 # At the end the Steam libraries must be, file for file, what they would be had the package never been installed.
+# Where they are there, systemd's environment.d generator and systemd-analyze read what install.sh wrote.
 # Run: bash tools/tests/install-sandbox.sh     (KEEP=1 keeps the sandbox and prints its path)
 set -u
 TREE="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -130,13 +132,26 @@ for g in "Game Two" "Game [3] x*y"; do
   echo "the game's frame generation" > "$L2/steamapps/common/$g/bin/amd_fidelityfx_framegeneration_dx12.dll"
   echo "the game's upscaler" > "$L2/steamapps/common/$g/bin/amd_fidelityfx_upscaler_dx12.dll"
 done
+# 777: both spellings of the driver store, as a prefix of Proton's template has them after proton-cachyos ran in it
+# ("DriverStore" with proton-cachyos' own igdext64.dll next to the template's "driverstore"). Only where the file
+# system does not fold case (SteamOS's prefixes do: there the two names are one folder)
+UP=drive_c/windows/system32/DriverStore/FileRepository/igd_faux.inf_1
+mkdir "$S/cs" && mkdir "$S/CS" 2>/dev/null && CASES=1 || CASES=0
+rm -rf "$S/cs" "$S/CS"
+if [ "$CASES" = 1 ]; then
+  mkdir -p "$ST/steamapps/compatdata/777/pfx/$WINEINF" "$ST/steamapps/compatdata/777/pfx/$UP"
+  echo "Wine's winebus.inf" > "$ST/steamapps/compatdata/777/pfx/$WINEINF/winebus.inf"
+  echo "proton-cachyos' igdext in prefix 777" > "$ST/steamapps/compatdata/777/pfx/$UP/igdext64.dll"
+else
+  echo "note: this file system folds case: no checks of a prefix with both spellings of the driver store"
+fi
 # the reference: the libraries as they are without the package. What the test itself changes below (a Proton update, a
 # new prefix folder) is done to the reference too; uninstall.sh deletes the prefixes' igdext_kernels folders
 mkdir "$S/ref" && cp -a "$ST" "$S/ref/Steam" && cp -a "$L2" "$S/ref/lib2"
 rm -rf "$S/ref/Steam/steamapps/compatdata/111/pfx/drive_c/igdext_kernels"
 P10="$ST/steamapps/common/Proton 10.0"; GE="$ST/compatibilitytools.d/GE-Proton10-20"
 P111="$ST/steamapps/compatdata/111/pfx"; P222="$L2/steamapps/compatdata/222/pfx"; P333="$ST/steamapps/compatdata/333/pfx"
-P444="$ST/steamapps/compatdata/444/pfx"; P555="$L2/steamapps/compatdata/555/pfx"
+P444="$ST/steamapps/compatdata/444/pfx"; P555="$L2/steamapps/compatdata/555/pfx"; P777="$ST/steamapps/compatdata/777/pfx"
 ENVF="$HOME/.config/environment.d/50-xess-xmx.conf"; UNITS="$HOME/.config/systemd/user"; O="$S/out"; mkdir "$O"
 tree_state() { ( cd "$S" && find home/.local home/.config lib2 \( -type f -o -type l \) -exec sha256sum {} + 2>/dev/null | sort -k2 ); }
 
@@ -171,6 +186,14 @@ ok "prefix 333: ControlLib.dll in" cmp "$PKG/ControlLib.dll" "$P333/drive_c/wind
 ok "prefix 333: Wine's drivers stay" is "$P333/$WINEINF/winebus.inf" "Wine's winebus.inf"
 ok "prefix 444 (still being made): no driver store made" test ! -e "$P444/drive_c/windows/system32/driverstore"
 ok "prefix 444: no ControlLib.dll yet" test ! -e "$P444/drive_c/windows/system32/ControlLib.dll"
+if [ "$CASES" = 1 ]; then
+  # Wine takes "driverstore" as it is written when it looks up the lower-case path, and never looks into "DriverStore"
+  ok "prefix 777 (both spellings): shim in DriverStore" cmp "$PKG/igdext64.dll" "$P777/$UP/igdext64.dll"
+  ok "prefix 777: proton-cachyos' file kept" is "$P777/$UP/igdext64.dll.stock" "proton-cachyos' igdext in prefix 777"
+  ok "prefix 777: the folder made in driverstore as well, shim in" cmp "$PKG/igdext64.dll" "$P777/$FAUX/igdext64.dll"
+  ok "prefix 777: that folder marked as the package's" test -f "$P777/$FAUX/$MARK"
+  ok "prefix 777: proton-cachyos' folder not marked" test ! -e "$P777/$UP/$MARK"
+fi
 for p in "$P10" "$ST/steamapps/common/Proton 11.0" "$GE"; do
   ok "hook in ${p##*/}" has "$p/user_settings.py" "xess-xmx proton hook"
 done
@@ -412,6 +435,15 @@ ok "disable.sh" run "$O/disable" env XMX_PREFIX="$OTHER" XMX_CONF="$CONF" bash "
 ok "disable: shim gone" test ! -e "$OTHER/$FAUX/igdext64.dll"
 ok "disable: ControlLib.dll gone" test ! -e "$OTHER/drive_c/windows/system32/ControlLib.dll"
 ok "disable: only the user's line is left" is "$CONF" "# the user's own line"
+if [ "$CASES" = 1 ]; then
+  O2="$S/other2/pfx"; mkdir -p "$O2/$UP" "$O2/$WINEINF"; echo "proton-cachyos' igdext" > "$O2/$UP/igdext64.dll"
+  ok "enable.sh, both spellings of the driver store" run "$O/enable3" env XMX_PREFIX="$O2" XMX_CONF="$S/other2/launch.conf" bash "$PKG/enable.sh"
+  ok "enable, both spellings: shim in DriverStore" cmp "$PKG/igdext64.dll" "$O2/$UP/igdext64.dll"
+  ok "enable, both spellings: and in driverstore" cmp "$PKG/igdext64.dll" "$O2/$FAUX/igdext64.dll"
+  ok "disable.sh, both spellings" run "$O/disable3" env XMX_PREFIX="$O2" XMX_CONF="$S/other2/launch.conf" bash "$PKG/disable.sh"
+  ok "disable, both spellings: proton-cachyos' file back" is "$O2/$UP/igdext64.dll" "proton-cachyos' igdext"
+  ok "disable, both spellings: no shim left in driverstore" test ! -e "$O2/$FAUX/igdext64.dll"
+fi
 
 # ---- 8. xmx-stock.sh: the system's driver and the layer for one game
 printf '{ "ICD": { "library_path": "/usr/lib/libvulkan_intel.so" } }\n' > "$S/icd/intel_icd.x86_64.json"
@@ -476,11 +508,165 @@ for id in 333 444 666; do
   ok "uninstall: the folder made in prefix $id gone, Wine's drivers there" test ! -e "$p/$FAUX" -a -f "$p/$WINEINF/winebus.inf"
 done
 ok "uninstall: Proton's folders stay (prefixes 111, 222, 555)" test -d "$P111/$FAUX" -a -d "$P222/drive_c/windows/system32/DriverStore/FileRepository/igd_faux.inf_1" -a -d "$P555/$FAUX"
+[ "$CASES" = 1 ] && ok "uninstall: prefix 777's folder in driverstore gone, proton-cachyos' file back" \
+  test ! -e "$P777/$FAUX" -a "$(cat "$P777/$UP/igdext64.dll")" = "proton-cachyos' igdext in prefix 777"
 ok "uninstall: main library untouched by the package" diff -r "$ST" "$S/ref/Steam"
 ok "uninstall: second library untouched by the package" diff -r "$L2" "$S/ref/lib2"
 ok "uninstall.sh again" run "$O/uninstall2" bash "$PKG/uninstall.sh"
 ok "uninstall again: libraries as before" diff -r "$ST" "$S/ref/Steam"
+
+# ---- 11. paths that systemd's files read specially: a package folder, the home folder and a Steam library.
+# environment.d expands "$" and takes "\" as an escape; a unit expands specifiers ("%"), and in ExecStart= variables
+# ("$") too. A ':' (it separates the entries of the session's driver list) and a line break are refused
+H2="$S"'/home 100%z $USER'
+P2="$S"'/pkg $HOME a\b"c'"'"'d%h#;&ゲーム'
+ST2="$H2"'/Steam 100%g ${HOME}'
+mkdir -p "$ST2/steamapps/common" "$ST2/steamapps/compatdata/888/pfx/$WINEINF"
+touch "$ST2/steam.sh"
+echo "Wine's winebus.inf" > "$ST2/steamapps/compatdata/888/pfx/$WINEINF/winebus.inf"
+cp -a "$ST2" "$S/ref-steam2"
+cp -a "$PKG" "$P2" && rm -rf "$P2/run" "$P2/kernels"
+ENV2="$H2/.config/environment.d/50-xess-xmx.conf"; U2="$H2/.config/systemd/user"
+special() { local out=$1; shift; run "$out" env HOME="$H2" STEAM_DIR="$ST2" "$@"; }   # <output file> [variable=value ...] <command...>
+ok "special paths: install.sh, stock mode" special "$O/special" XMX_DRIVER=stock bash "$P2/install.sh"
+ok "special paths: the driver check reads the ICD file back" has "$O/special" "== driver check: loads fine"
+ok "special paths: the ICD file is JSON and names the library" python3 -c '
+import json, sys
+assert json.load(open(sys.argv[1], encoding="utf-8"))["ICD"]["library_path"] == sys.argv[2]' "$P2/run/intel_icd.json" "$P2/lib/libvulkan_intel.so"
+# the files as written: "$$" and "\\" (and "\'", '\"') in the environment file, "%%" in a unit, and an argument of
+# ExecStart= quoted, with "$$" as well
+P2E="$S"'/pkg $$HOME a\\b\"c\'"'"'d%h#;&ゲーム'
+P2U="$S"'/pkg $HOME a\b"c'"'"'d%%h#;&ゲーム'
+P2A="$S"'/pkg $$HOME a\\b\"c'"'"'d%%h#;&ゲーム'
+ok "special paths: environment file, kernel folder" line "$ENV2" "ANV_CM_KERNEL_DIR=$P2E/kernels"
+ok "special paths: environment file, layer folder" line "$ENV2" "VK_ADD_LAYER_PATH=$P2E/layer"
+ok "special paths: watcher's condition" line "$U2/xess-xmx-shim.service" "ConditionPathExists=$P2U/install.sh"
+ok "special paths: watcher's command" line "$U2/xess-xmx-shim.service" "ExecStart=/bin/bash \"$P2A/install.sh\""
+ok "special paths: watched library" line "$U2/xess-xmx-shim.path" "PathModified=$S"'/home 100%%z $USER/Steam 100%%g ${HOME}/steamapps/compatdata'
+ok "special paths: session check's command" line "$U2/xess-xmx-check.service" "ExecStart=/bin/bash \"$S"'/home 100%%z $$USER/.config/xess-xmx/session-check.sh"'
+GEN=/usr/lib/systemd/user-environment-generators/30-systemd-environment-d-generator
+if [ -x "$GEN" ]; then
+  # what the session gets: systemd's generator prints each value quoted as a shell reads it, and so does the manager
+  XDG_CONFIG_HOME="$H2/.config" "$GEN" 2>/dev/null | grep -E '^(VK_DRIVER_FILES|ANV_CM_KERNEL_DIR|ANV_CM_HELPER|MESA|VK_ADD_LAYER_PATH|XMX_LAYER_HELPER|XMX_IGC_DIR|INTC_ALT_DRIVER_EXTENSIONS_PATH)=' > "$O/special.env"
+  sess() { env -i bash -c 'set -a; . "$1"; printf "%s" "${!2}"' _ "$O/special.env" "$1"; }   # <variable>: its value in the session
+  ok "session environment: the package's ICD first" test "$(sess VK_DRIVER_FILES | cut -d: -f1)" = "$P2/run/intel_icd.json"
+  ok "session environment: kernel folder" test "$(sess ANV_CM_KERNEL_DIR)" = "$P2/kernels"
+  ok "session environment: compile script" test "$(sess ANV_CM_HELPER)" = "$P2/tools/cm-compile.sh"
+  ok "session environment: unpatched Mesa" test "$(sess MESA)" = stock-26.3.2
+  ok "session environment: layer folder" test "$(sess VK_ADD_LAYER_PATH)" = "$P2/layer"
+  ok "session environment: the layer's compile script" test "$(sess XMX_LAYER_HELPER)" = "$P2/tools/cm-compile.sh"
+  ok "session environment: compiler" test "$(sess XMX_IGC_DIR)" = "$P2/igc"
+  ok "session environment: the shim's folder" test "$(sess INTC_ALT_DRIVER_EXTENSIONS_PATH)" = 'C:\windows\system32\driverstore\filerepository\igd_faux.inf_1'
+else
+  echo "note: no systemd environment generator ($GEN): the session's values checked as text only"
+fi
+if command -v systemd-analyze >/dev/null; then
+  # an unknown specifier ("%z", left unescaped) is an error there; first a unit with one, to see that verify works here
+  mkdir "$S/vbad" && printf '[Unit]\nDescription=x\n[Path]\nPathModified=/x/%%z\n' > "$S/vbad/xmx-bad.path"
+  if systemd-analyze verify "$S/vbad/xmx-bad.path" 2>&1 | grep -q "xmx-bad.path:4:"; then
+    systemd-analyze verify "$U2/xess-xmx-shim.path" "$U2/xess-xmx-shim.service" "$U2/xess-xmx-check.service" > "$O/verify" 2>&1
+    no "special paths: systemd-analyze verify finds nothing wrong in the units" \
+      grep -qE "xess-xmx-[a-z]+\.(path|service):[0-9]+:|bad unit file setting" "$O/verify"
+  else
+    echo "note: systemd-analyze verify does not work here: the units checked as text only"
+  fi
+fi
+P3="$S/pkg a:b"; P4="$S/pkg"$'\n'"line"
+cp -a "$P2" "$P3" && cp -a "$P2" "$P4" && rm -rf "$P3/run" "$P4/run"
+before=$(cat "$ENV2" "$U2"/* | sha256sum)
+no "a ':' in the package folder's path is refused" special "$O/colon" bash "$P3/install.sh"
+ok "... saying why" has "$O/colon" "which the session's list of Vulkan drivers cannot hold"
+no "a line break in the package folder's path is refused" special "$O/newline" bash "$P4/install.sh"
+ok "... saying why" has "$O/newline" "has a control character in it"
+ok "refused: nothing written" test ! -e "$P3/run" -a ! -e "$P4/run" -a "$(cat "$ENV2" "$U2"/* | sha256sum)" = "$before"
+# the per-game ways: enable.sh refuses as install.sh does, xmx-stock.sh starts the game unchanged
+no "enable.sh: a ':' in the package folder's path is refused" special "$O/colon-enable" XMX_PREFIX="$OTHER" XMX_CONF="$S/colon.conf" bash "$P3/enable.sh"
+ok "... saying why" has "$O/colon-enable" "which the list of Vulkan drivers (VK_DRIVER_FILES) cannot hold"
+ok "... nothing written" test ! -e "$P3/run" -a ! -e "$S/colon.conf"
+ok "xmx-stock.sh: a ':' in the package folder's path" special "$O/colon-stock" XMX_ICD_DIRS="$S/icd" bash "$P3/xmx-stock.sh" echo started
+ok "... the game starts unchanged" line "$O/colon-stock" started
+ok "... saying why" has "$O/colon-stock" "which VK_ADD_LAYER_PATH cannot hold"
+rm -rf "$P3" "$P4"
+ok "special paths: uninstall.sh" special "$O/special-un" bash "$P2/uninstall.sh"
+ok "special paths, uninstalled: environment file and units gone" test ! -e "$ENV2" -a -z "$(ls "$U2" 2>/dev/null)"
+ok "special paths, uninstalled: the library as before" diff -r "$ST2" "$S/ref-steam2"
 no "nothing downloaded in any run" grep -q "^curl" "$CALLS"
+
+# ---- 12. tools/get-igc.sh against made-up GitHub releases (a stand-in for curl serves them): every package it takes
+# must have the sha256 pinned for its release, so one that a release gained later is refused as a changed one is, and
+# so is another release without a sum. A refused run changes nothing
+if command -v ar >/dev/null; then
+  G="$S/gh"; GI="$S/igc pkg"; mkdir -p "$G/api" "$G/files" "$S/ghbin" "$GI"
+  cat > "$S/ghbin/curl" <<'EOF'
+#!/bin/bash
+# curl's stand-in: a release as the GitHub API answers from $FAKE_GH/api/<owner>_<repo>_<tag>.json (nothing if there is
+# none), a download from $FAKE_GH/files/<tag>/<name>
+out="" url=""
+while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done
+case "$url" in
+  https://api.github.com/repos/*/releases/tags/*)
+    r=${url#https://api.github.com/repos/}; r=${r%%/releases/tags/*}_${url##*/}; r="$FAKE_GH/api/${r//\//_}.json"
+    [ -f "$r" ] && cat "$r"; exit 0 ;;
+  https://github.com/*/releases/download/*)
+    r="$FAKE_GH/files/${url#*/releases/download/}"
+    [ -f "$r" ] || exit 22
+    cp "$r" "$out" ;;
+  *) exit 6 ;;
+esac
+EOF
+  chmod +x "$S/ghbin/curl"
+  release() { # <owner/repo> <tag> <package>...: the API's answer for that release, one key per line as GitHub writes it
+    local repo=$1 tag=$2 n sep=""; shift 2
+    { printf '{\n  "tag_name": "%s",\n  "assets": [' "$tag"
+      for n in "$@"; do
+        printf '%s\n    {\n      "name": "%s",\n      "browser_download_url": "https://github.com/%s/releases/download/%s/%s"\n    }' \
+          "$sep" "$n" "$repo" "$tag" "$n"
+        sep=","
+      done
+      printf '\n  ]\n}\n'; } > "$G/api/${repo//\//_}_$tag.json"
+  }
+  deb() { # <tag> <package> <file in it>: a .deb (debian-binary, control.tar.gz, data.tar.gz) with one stand-in file
+    local d="$S/deb.tmp"
+    rm -rf "$d"; mkdir -p "$d/data/${3%/*}" "$G/files/$1"
+    echo "$2: $3" > "$d/data/$3"; echo 2.0 > "$d/debian-binary"
+    tar -czf "$d/control.tar.gz" -T /dev/null && tar -czf "$d/data.tar.gz" -C "$d/data" . &&
+      (cd "$d" && ar rc "$G/files/$1/$2" debian-binary control.tar.gz data.tar.gz)
+  }
+  CORE=intel-igc-core-2_2.10.10+18926_amd64.deb; OCLOC=intel-ocloc_25.18.33578.6-0_amd64.deb; NEW=intel-igc-core-2_9.9.9_amd64.deb
+  deb v2.10.10 "$CORE" usr/local/lib/libigc.so.2
+  deb v2.10.10 intel-igc-core-2_2.10.10+18926_arm64.deb usr/local/lib/libigc.so.2
+  deb 25.18.33578.6 "$OCLOC" usr/bin/ocloc-25.18.1
+  deb v9.9.9 "$NEW" usr/local/lib/libigc.so.2
+  # the two releases as they are (2026-12): the package get-igc.sh takes from each, and the others it leaves
+  release intel/intel-graphics-compiler v2.10.10 "$CORE" intel-igc-opencl-2_2.10.10+18926_amd64.deb intel-igc-opencl-devel_2.10.10+18926_amd64.deb
+  release intel/compute-runtime 25.18.33578.6 intel-ocloc-dbgsym_25.18.33578.6-0_amd64.ddeb "$OCLOC" \
+    intel-opencl-icd_25.18.33578.6-0_amd64.deb libigdgmm12_22.7.0_amd64.deb ww18.sum
+  release intel/intel-graphics-compiler v9.9.9 "$NEW"
+  sha() { sha256sum "$G/files/$1" | cut -d' ' -f1; }
+  PIN=(IGC_SHA256="$(sha "v2.10.10/$CORE")" NEO_SHA256="$(sha "25.18.33578.6/$OCLOC")")   # the stand-ins' sums
+  igc() { env PATH="$S/ghbin:$PATH" FAKE_GH="$G" "$@" bash "$PKG/tools/get-igc.sh" "$GI"; }   # [variable=value ...]
+  compiler() { ( cd "$GI" && find . -type f -exec sha256sum {} + | sort ); }
+  ok "get-igc: the two packages with their sums" run "$O/igc1" igc "${PIN[@]}"
+  ok "get-igc: IGC unpacked" is "$GI/igc/igc/local/lib/libigc.so.2" "$CORE: usr/local/lib/libigc.so.2"
+  ok "get-igc: ocloc unpacked" is "$GI/igc/neo/bin/ocloc-25.18.1" "$OCLOC: usr/bin/ocloc-25.18.1"
+  compiler > "$O/igc-state"
+  release intel/intel-graphics-compiler v2.10.10 "$CORE" intel-igc-core-2_2.10.10+18926_arm64.deb intel-igc-opencl-2_2.10.10+18926_amd64.deb
+  no "get-igc: a package that the release gained is refused" run "$O/igc2" igc "${PIN[@]}"
+  ok "... by name" has "$O/igc2" "intel-igc-core-2_2.10.10+18926_arm64.deb has sha256"
+  ok "... and the compiler stays" test "$(compiler)" = "$(cat "$O/igc-state")"
+  release intel/intel-graphics-compiler v2.10.10 "$CORE" intel-igc-opencl-2_2.10.10+18926_amd64.deb intel-igc-opencl-devel_2.10.10+18926_amd64.deb
+  no "get-igc: with no sum given, the pinned one counts (a stand-in is not Intel's package)" run "$O/igc3" igc
+  ok "... saying so" has "$O/igc3" "has sha256 $(sha "v2.10.10/$CORE"), not the one pinned for intel/intel-graphics-compiler v2.10.10"
+  no "get-igc: another release without a sum is refused" run "$O/igc4" igc IGC_TAG=v9.9.9 "${PIN[1]}"
+  ok "... with the sum to check" has "$O/igc4" "$NEW has $(sha "v9.9.9/$NEW") - check it, then run again with IGC_SHA256=<sum>"
+  ok "... and the compiler stays" test "$(compiler)" = "$(cat "$O/igc-state")"
+  ok "get-igc: another release with its sum" run "$O/igc5" igc IGC_TAG=v9.9.9 IGC_SHA256="$(sha "v9.9.9/$NEW")" "${PIN[1]}"
+  ok "... unpacked" is "$GI/igc/igc/local/lib/libigc.so.2" "$NEW: usr/local/lib/libigc.so.2"
+  no "get-igc: no answer from GitHub" run "$O/igc6" igc IGC_TAG=v0.0.0 "${PIN[@]}"
+  ok "... says so" has "$O/igc6" "IGC v0.0.0 not downloaded"
+else
+  echo "note: no ar (binutils): tools/get-igc.sh not checked"
+fi
 
 if [ "$fails" = 0 ]; then echo "install-sandbox: all $checks checks passed"; else echo "install-sandbox: $fails of $checks checks FAILED (KEEP=1 keeps the sandbox)"; fi
 [ "$fails" = 0 ]

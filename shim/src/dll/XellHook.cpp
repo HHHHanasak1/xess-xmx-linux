@@ -213,9 +213,11 @@ static void ReportsDump(const XellFrameReport* r, uint32_t frame, uint64_t nowNs
         if (!r[i].id) continue;
         const AutoPace::Started& s = g_pace.ring[r[i].id % AutoPace::kRing];
         const bool ours = s.id == r[i].id;
-        o += snprintf(text + o, sizeof(text) - o, "\nrep %u %u %llu %llu %llu %llu %llu %llu %.3f %.3f", n, r[i].id, (unsigned long long) r[i].simS,
-                      (unsigned long long) r[i].simE, (unsigned long long) r[i].rsS, (unsigned long long) r[i].rsE, (unsigned long long) r[i].prS,
-                      (unsigned long long) r[i].prE, ours ? s.wait : -1.0, ours ? s.early : -1.0);
+        const int k = snprintf(text + o, sizeof(text) - o, "\nrep %u %u %llu %llu %llu %llu %llu %llu %.3f %.3f", n, r[i].id, (unsigned long long) r[i].simS,
+                               (unsigned long long) r[i].simE, (unsigned long long) r[i].rsS, (unsigned long long) r[i].rsE, (unsigned long long) r[i].prS,
+                               (unsigned long long) r[i].prE, ours ? s.wait : -1.0, ours ? s.early : -1.0);
+        if (k < 0 || k >= (int) sizeof(text) - o) break;   // a line that does not fit is left out, and the rest with it
+        o += k;
     }
     text[o] = 0;
     XLog("reports #%u at %llu ns, xellSleep frame %u, margin %.2f ms, cut %.2f ms, CPU term %.2f ms; per line: rep <#> <id> simS simE rsS rsE prS prE (ns) "

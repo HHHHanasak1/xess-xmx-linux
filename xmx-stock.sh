@@ -28,6 +28,8 @@
 PKG="$(cd "$(dirname "$0")" && pwd)"
 LAYER="$PKG/layer"
 say() { echo "xess-xmx: xmx-stock: $*" >&2; }
+# ':' separates the entries of VK_ADD_LAYER_PATH, which names the layer's folder
+case "$PKG" in *:*) say "the path of the package folder has a ':' in it ($PKG), which VK_ADD_LAYER_PATH cannot hold - the game starts unchanged (move the package to a folder without one)"; exec "$@" ;; esac
 # the loader's ICD folders (XMX_ICD_DIRS, a colon list, replaces them: tests only)
 ICDDIRS=(/usr/share/vulkan/icd.d /usr/local/share/vulkan/icd.d /etc/vulkan/icd.d "${XDG_DATA_HOME:-$HOME/.local/share}/vulkan/icd.d")
 [ -n "${XMX_ICD_DIRS:-}" ] && IFS=: read -r -a ICDDIRS <<< "$XMX_ICD_DIRS"

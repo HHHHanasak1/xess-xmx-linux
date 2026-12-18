@@ -26,7 +26,7 @@
 //   3. What else the check's new members are for: no cut where the wait costs nothing (by day; with vkd3d-proton's
 //      default frame latency, where Present absorbs a late frame), the ceiling for all cuts, a wait that gets longer
 //      again only at the regular checks and is checked soon after, and the check that comes early when the frame
-//      time has moved.
+//      time has moved (but not at every change of a game that goes back and forth between two scenes).
 //   4. A margin (IGDEXT_XELL_CAP=auto:<ms>) is there in every frame once the CPU term is known, in a game whose
 //      simulation times are those of 1200 real frames: the lowest of 64 such frames falls now and then by itself,
 //      and the margin was held back again after every fall.
@@ -828,6 +828,42 @@ static void SceneChange()
     Ok(da.hash == db.hash, "by day the frame time watched gives other waits than without");
 }
 
+static void BackAndForth()
+{
+    // a game whose frame time goes back and forth between two scenes 7 % apart (night and day), and a wait that costs
+    // nothing and lowers the latency: how often in an hour does the check take the wait away for its A window? The
+    // frame time watched brings each scene's check after a regular check (kEveryS), not one at every change (until
+    // 2026-12: 47 checks in place of 13 for a change every 45 s, 41 in place of 8 every 90 s)
+    printf("back and forth between two scenes\n");
+    const auto checks = [](double regimeFrame, double periodS) {
+        lowlat::Check chk;
+        chk.cutCost = AutoPace::kCutCost; chk.cutMaxMs = AutoPace::kCutMaxMs; chk.cutSumMs = AutoPace::kCutSumMs;
+        chk.regimeFrame = regimeFrame;
+        Rng rng(45);
+        double t = 0, wait = 10;
+        int n = 0;
+        bool wasA = false;
+        while (t < 3600)
+        {
+            const double frame = (((long) (t / periodS)) & 1 ? 26.3 * 1.07 : 26.3) + 0.15 * rng.Normal();
+            const bool may = chk.Frame(t, frame, wait, (wait > 0 ? 38.0 : 64.0) + 0.15 * rng.Normal(), true, nullptr);
+            t += frame / 1000;
+            const bool inA = chk.state == lowlat::Check::A;
+            if (inA && !wasA) ++n;
+            wasA = inA;
+            wait = may ? 10 : 0;
+        }
+        return n;
+    };
+    for (double period : { 45.0, 90.0, 180.0 })
+    {
+        const int off = checks(0, period), on = checks(AutoPace::kRegimeFrame, period);
+        const int most = off + (int) (3600 / lowlat::Check::kEveryS) + 2;
+        printf("  a change every %.0f s: %d checks with the frame time watched, %d without\n", period, on, off);
+        Ok(on <= most, "a change every %.0f s: %d checks with the frame time watched, %d without (%d at most)", period, on, off, most);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // 4. A margin of the user's stays (IGDEXT_XELL_CAP=auto:<ms>)
 
@@ -1190,6 +1226,7 @@ int main()
     Ceiling();
     LongerAgain();
     SceneChange();
+    BackAndForth();
     MarginStays();
     InsidePresent();
     DisplayRate();
