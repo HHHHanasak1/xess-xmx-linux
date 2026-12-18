@@ -34,6 +34,7 @@
 //      (Game::work) starts its frames later by most of that time, at the same frame time and with that much less
 //      latency; a scene whose render thread needs the whole frame takes it back before the GPU runs dry; and a game
 //      whose reports have no present start (all the games above) waits exactly as before.
+//   6. The display's rate (capHz): no more images than the display has refreshes.
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -918,6 +919,51 @@ static void InsidePresent()
     Ok(h.hash == a.hash && z.p.lateMs == 0, "at 3x the frames start %.2f ms later, and the waits are%s those with the switch off", z.p.lateMs, h.hash == a.hash ? "" : " not");
 }
 
+// 6. the display's rate
+
+static void DisplayRate()
+{
+    printf("the display's rate\n");
+    // a game at 4x whose GPU makes a frame in 23 ms: 174 images a second for a display of 144 Hz
+    auto game = [](uint64_t seed) { Game g = Fg4x(seed); g.stage = 23.0; g.work = 14.0; return g; };
+    const int n = 12000, from = 6000;
+    NewPace none, at144, at300;
+    none.p.genFrames = at144.p.genFrames = at300.p.genFrames = 3;
+    at144.p.capHz = 144; at300.p.capHz = 300;
+    const Run a = Play(game(61), none, n), b = Play(game(61), at144, n), c = Play(game(61), at300, n);
+    Show("no rate", a, from, n);
+    Show("144 images a second", b, from, n);
+    Lines(b, "images a second", 2);
+    const double ia = a.Mean(from, n, &Frame::interval), ib = b.Mean(from, n, &Frame::interval);
+    const double la = a.Mean(from, n, &Frame::latency), lb = b.Mean(from, n, &Frame::latency);
+    const double want = 4 * 1000.0 / 144 * AutoPace::kCapOver;
+    Ok(ia < 23.6, "without a rate the frame time is the GPU's: %.3f ms", ia);
+    Ok(fabs(ib - want) < 0.05, "at 144 Hz a frame of 4 images takes %.3f ms, %.3f expected (%.1f images a second)", ib, want, 4000.0 / ib);
+    Ok(lb < la - 1.0, "the latency is %.2f ms under the rate and %.2f ms without: nothing queues in front of a GPU that waits", lb, la);
+    const double ic = c.Mean(from, n, &Frame::interval), lc = c.Mean(from, n, &Frame::latency);
+    Ok(fabs(ic - ia) < 0.02 && fabs(lc - la) < 0.3, "a rate the game does not reach (300 Hz): a frame takes %.3f ms and the latency is %.2f ms, as without (%.3f and %.2f)",
+       ic, lc, ia, la);
+    // the rate goes: the frames are the GPU's again
+    NewPace back;
+    back.p.genFrames = 3; back.p.capHz = 144;
+    Game g = game(62);
+    Run d; g_log = &d.log;
+    {
+        XellFrameReport r[64]; double lastE = 0, sum = 0; int cnt = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            if (i == from) back.p.capHz = 0;
+            const double now = g.Call(); const uint32_t id = g.next;
+            g_logAt = now / 1000.0; g.Reports(now, r);
+            g.Start(back.Step(Game::Ns(now), r, id, true));
+            if (i >= from + 3000 && lastE) { sum += g.prE[id % Game::N] - lastE; ++cnt; }
+            lastE = g.prE[id % Game::N];
+        }
+        g_log = nullptr;
+        Ok(cnt && sum / cnt < 23.8, "3000 frames after the rate was taken away a frame takes %.3f ms again", cnt ? sum / cnt : 0.0);
+    }
+}
+
 int main()
 {
 #ifdef PACE_TEST_BEFORE
@@ -935,6 +981,7 @@ int main()
     SceneChange();
     MarginStays();
     InsidePresent();
+    DisplayRate();
     if (g_fails) printf("pace_test: %d of %d checks FAILED\n", g_fails, g_checks);
     else printf("pace_test: all %d checks passed\n", g_checks);
 #endif

@@ -79,6 +79,15 @@
 // 0.6 to 0.7 % of the frame rate (Cyberpunk 2077: 173.7 against 174.8 fps). In Death Stranding 2 the time inside
 // Present hardly moves at first: the frame has another wait before its Present, which shrinks first. Left on there,
 // lateMs settles at about 10 ms of a 42 ms frame, and the frame start to Present end at 36 to 38 ms instead of 47.
+//
+// The display's rate (capHz; IGDEXT_XELL_HZ, off unless set). Frame generation can make more images than the
+// display has refreshes (Cyberpunk 2077 4x on an Arc B390 at 35 W: 174 images a second for 144 refreshes), and the
+// ones over are never shown, in a pattern that beats. With a rate, a frame starts no sooner than
+// (genFrames + 1) refreshes, and kCapOver more, after the frame before it started: the game makes exactly the
+// images the display takes. It is a floor under the wait above, whatever that wait says and whether the check
+// leaves it out; the check and the time inside Present work on as before with the part of a wait that is not the
+// floor's (a frame that the floor holds back comes late for the render thread on purpose, and its Present does not
+// stand). Without a rate, and with one the game does not reach, every wait is as it was.
 #pragma once
 #include "../../../common/lowlat_check.h"
 #include <algorithm>
@@ -97,6 +106,7 @@ struct AutoPace
     static constexpr int kStartFrames = 90, kQueueFrames = 30, kKnownFrames = 64;
     static constexpr double kLateKeepMs = 1.25, kLateGain = 0.02, kLateUpMs = 0.04, kLateDownMs = 0.25, kLateGoneMs = 0.3, kLateMaxShare = 0.3;
     static constexpr int kLateFrames = 32, kLateNow = 8, kLateGenFrames = 3;
+    static constexpr double kCapOver = 1.004;
     enum { kRing = 128 };
 
     // the caller's
@@ -106,6 +116,8 @@ struct AutoPace
                                // (only the test sets it, to show what the rule above is for)
     bool late = true;          // IGDEXT_XELL_LATE=0: the time inside Present stays where it is (lateMs stays 0)
     int genFrames = 0;         // generated frames a rendered frame, as XeSS-FG last told the driver (0: not told)
+    double capHz = 0;          // IGDEXT_XELL_HZ: no more images a second than this, genFrames + 1 a rendered frame (0: no such floor)
+    double lastCapMs = 0, waitedCapMs = 0, sumCap = 0;   // what the floor added to the last wait, to the one before, and for the log
     double lateMs = 0;         // every frame starts this much later: what its Present would stand otherwise
     double inPresentLow = -1, inPresentMed = -1;   // of the reports' finished frames: the lower fifth and the median, ms; -1: not known
     double inPresentNow = -1;  // the median of the newest kLateNow
@@ -153,6 +165,7 @@ struct AutoPace
         nowNs = now;
         dtMs = lastNs ? (double) (nowNs - lastNs) / 1e6 : 0;   // this frame: from the xellSleep before to this one
         waitedMs = lastWaitMs;                                  // ... and the wait that was in it
+        waitedCapMs = lastCapMs; lastCapMs = 0;                 // ... and what of it was the display's rate
         lastNs = nowNs; lastWaitMs = 0;
         if (!fgOn || !reports) { Forget(true); lastNs = 0; return false; }
         return true;
@@ -284,8 +297,15 @@ struct AutoPace
         lastLeft = leftMs; lastG = g; lastQ = q; lastCpu = cpuMs;
         double sleepMs = leftMs < 0 ? 0 : leftMs > g * 2 ? g * 2 : leftMs;
         // the check: may this frame wait? (not asked during the very first start: the CPU time is a guess there)
-        if (chk.Frame((double) nowNs / 1e9, dtMs, waitedMs, latMs, started || cpuKept > 0, log)) ++waitRun;
+        if (chk.Frame((double) nowNs / 1e9, dtMs, waitedMs - waitedCapMs, latMs, started || cpuKept > 0, log)) ++waitRun;
         else { sleepMs = 0; waitRun = 0; queued = 0; }
+        // the display's rate (the top of this file): the frame before started dtMs - waitedMs before this call
+        if (capHz > 0 && genFrames > 0 && dtMs > 0)
+        {
+            const double floorMs = (genFrames + 1) * 1000.0 / capHz * kCapOver - (dtMs - waitedMs);
+            if (floorMs > sleepMs) { lastCapMs = floorMs - sleepMs; sleepMs = floorMs; }
+            sumCap += lastCapMs;
+        }
         sumLate += lateMs;
         if (dtMs > 0 && dtMs < 250) { sumFrame += dtMs; ++nFrame; }
         if (latMs > 0) { sumLat += latMs; ++nLat; }
@@ -318,8 +338,11 @@ struct AutoPace
                 log("low latency: inside Present %.1f ms a frame (the median of the reports' frames; four of five over %.1f now, %.1f when it does not stand); the frames start %.1f ms later for it%s",
                     sumInPresent / nInPresent, inPresentLow, inPresentFloor, sumLate / nCalls,
                     !late ? " (IGDEXT_XELL_LATE=0)" : genFrames < kLateGenFrames ? " (only at 4x and above)" : "");
+            if (capHz > 0)
+                log("low latency: no more than %.1f images a second (IGDEXT_XELL_HZ), %d a rendered frame: the frames started %.2f ms later for it",
+                    capHz / kCapOver, genFrames + 1, sumCap / nCalls);
             nCalls = slept = nFrame = nLat = 0; sumSleep = sumSpin = sumFrame = sumLat = 0;
-            sumLate = sumInPresent = 0; nInPresent = 0;
+            sumLate = sumInPresent = sumCap = 0; nInPresent = 0;
         }
     }
 };

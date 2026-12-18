@@ -17,6 +17,9 @@
 //   IGDEXT_XELL_CHECK=0     the low latency's wait is not checked
 //   IGDEXT_XELL_LATE=0      at 4x and above, the time a frame's Present call stands is not taken off the start of
 //                           the next frames (AutoPace.h, lateMs)
+//   IGDEXT_XELL_HZ=<Hz>     with the low latency: no more images a second than this, so that frame generation makes
+//                           no image the display has no refresh for (AutoPace.h, capHz); display: the rate of the
+//                           display mode. Off unless set
 //   IGDEXT_XELL_POLLS=0     the swap chain answers the game itself
 //   IGDEXT_XELL_LOG=1       append the parameters the game passes and xellSleep timing (real frame rate) to C:\igdext_xell.log;
 //                           with it, XInputGetState is watched too, for a second latency figure: from where the game
@@ -51,6 +54,7 @@ static bool g_capBad = false;
 // the low latency's wait (AutoPace.h): its state, the margin of IGDEXT_XELL_CAP=auto:<ms>, and the check of the wait
 // (IGDEXT_XELL_CHECK=0: g_pace.chk.on = false)
 static AutoPace g_pace;
+static bool g_hzDisplay = false;    // IGDEXT_XELL_HZ=display: g_pace.capHz follows the display mode
 #ifdef IGDEXT_DEBUG
 static bool g_logReports = false;   // IGDEXT_XELL_LOG=2
 #endif
@@ -221,6 +225,17 @@ static void AutoPaceWait(void* ctx, uint32_t frame)
     memset(r, 0, sizeof(r));
     if (g_reports(ctx, r) != 0) return;
     g_pace.genFrames = (int) g_xefgGenFrames;
+    if (g_hzDisplay)
+    {
+        // the display mode's rate, asked again every 600 frames (a game or the user can change the mode)
+        static uint32_t calls = 0;
+        if (calls++ % 600 == 0)
+        {
+            DEVMODEA dm = {}; dm.dmSize = sizeof(dm);
+            const double hz = EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 20 ? (double) dm.dmDisplayFrequency : 0;
+            if (hz != g_pace.capHz) { g_pace.capHz = hz; XLog("low latency: the display mode is at %.0f Hz (IGDEXT_XELL_HZ=display)%s", hz, hz > 0 ? "" : ": no rate"); }
+        }
+    }
     const double sleepMs = g_pace.Wait(r, frame, XLog);
 #ifdef IGDEXT_DEBUG
     if (g_logReports) ReportsDump(r, frame, nowNs);
@@ -406,6 +421,11 @@ void StartXellHook()
     if (!g_fixCap && !g_log && !g_capUs && !g_capAuto) return;
     if (GetEnvironmentVariableA("IGDEXT_XELL_CHECK", b, sizeof(b)) > 0 && !atoi(b)) g_pace.chk.on = false;
     if (GetEnvironmentVariableA("IGDEXT_XELL_LATE", b, sizeof(b)) > 0 && !atoi(b)) g_pace.late = false;
+    if (GetEnvironmentVariableA("IGDEXT_XELL_HZ", b, sizeof(b)) > 0)
+    {
+        if (!_stricmp(b, "display")) g_hzDisplay = true;
+        else if (atof(b) >= 20 && atof(b) <= 1000) g_pace.capHz = atof(b);
+    }
     if (GetEnvironmentVariableA("IGDEXT_XELL_POLLS", b, sizeof(b)) > 0 && !atoi(b)) g_polls = false;
     // the same line as in ffx_xefg.log (the FSR routes)
     XLog("low latency (IGDEXT_XELL_CAP): %s; the game's questions to the swap chain answered %s%s",
