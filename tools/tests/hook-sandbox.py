@@ -6,11 +6,11 @@
 #   1. the launch lines that existed before XESS=auto (OLD): the links and variables are the ones that hook made
 #   2. XESS=auto and the other new forms (NEW): the links of the old line for that kind of game, and the route and
 #      the reason in the hook's lines
-#   3. XESS_LL, XESS_ASYNC, XESS_LATENCY_FRAMES, XESS_LOG, the hook's own log
+#   3. XESS_LL, XESS_ASYNC, XESS_LATENCY_FRAMES, XESS_LOG, the hook's own log, digits int() refuses
 #   4. a run that is killed outright, and a second run of a game whose first run is still alive
 #   5. VKD3D_DISABLE_EXTENSIONS in stock, perf and patched mode, with lists and MESA of the launch options, and
 #      XESS_HEAP=1
-#   6. no_staggered_submit in VKD3D_CONFIG in stock, perf and patched mode, and with a value of the launch options
+#   6. VKD3D_CONFIG left alone in stock, perf and patched mode, and with a value of the launch options
 #   7. ANV_QUEUE_OVERRIDE=gc=4 in stock, perf and patched mode, and with a value of the launch options
 #   8. XMX_LAYER_PACE=1 in the launch options by the route the game runs on: anv_xe_timeslice_us=0 with a game's own
 #      XeSS-FG, IGDEXT_XEFG_LATENCY_FRAMES with OFLOW_FG, neither on the FSR routes nor in patched mode; also where
@@ -448,6 +448,15 @@ def main():
     ok("the hook's own log: named after the executable where there is no id at all",
        os.path.isfile(os.path.join(cache, "hook-game.exe.log")), " ".join(sorted(os.listdir(cache))))
 
+    # a digit that str.isdigit() takes and int() refuses: no number, and the run goes on (it used to end with
+    # "XESS: invalid literal for int()" before the defaults were set)
+    for game, line, want in (("neither", "XESS_FG=²", ""), ("neither", "XESS_LOG=²", " | LOGS"),
+                             ("fsr-fg", "XESS=auto XESS_FG=²", old[("fsr-fg", "FSR=xess")])):
+        r = run(game, line)
+        ok("%s [%s]: taken as no number, the run goes on" % (game, line),
+           r["out"] == want and not any("xess-xmx: XESS: " in l for l in r["log"]),
+           "[%s], want [%s]; %s" % (r["out"], want, "; ".join(r["log"])))
+
     # Steam's install-script helper runs before a game with the game's folder and the session's options
     r = run("old-xess+fsr", "XESS=auto XESS_FG=3", exe=os.path.join(sb, "steam", "legacycompat", "iscriptevaluator.exe"))
     ok("Steam's install-script helper: nothing is swapped in its run", r["out"] == "", r["out"] + " " + "; ".join(r["log"]))
@@ -527,35 +536,33 @@ def main():
             ("XESS_HEAP=2: refused, the list as it is", stock, "XESS_HEAP=2", "", "unknown value"),
             ("not installed, XESS_HEAP=1: nothing", {}, "XESS_HEAP=1", "", "nothing to do")):
         r = run("neither", line, session=session)
-        names = (["ANV_QUEUE_OVERRIDE=gc=4", "VKD3D_CONFIG=no_staggered_submit"] if session else []) + \
-            (["VKD3D_DISABLE_EXTENSIONS=" + want] if want else [])
+        names = (["ANV_QUEUE_OVERRIDE=gc=4"] if session else []) + (["VKD3D_DISABLE_EXTENSIONS=" + want] if want else [])
         exp = " | " + " ".join(names) if names else ""
         ok("VKD3D_DISABLE_EXTENSIONS, " + what,
            r["out"] == exp and (said is None or any(said in l for l in r["log"])),
            "[%s], want [%s]; %s" % (r["out"], exp, "; ".join(r["log"])))
 
-    # ---- 6. no_staggered_submit in VKD3D_CONFIG while the package's driver or layer is on (vkd3d-proton then does not
-    # submit the game's command lists one at a time next to XeSS-FG's own queue); added to a value of the launch
-    # options, an empty one turns it off
-    flag = "VKD3D_CONFIG=no_staggered_submit"
-    anv = "ANV_QUEUE_OVERRIDE=gc=4 "   # section 7's variable, next to it wherever the package is on
-    for what, session, line, want, said in (
-            ("stock mode: set", stock, "", " | " + anv + flag, None),
-            ("patched mode: set", patched, "", " | " + anv + flag, None),
-            ("perf mode: set", perf, "", " | " + anv + flag, None),
-            ("xmx-stock.sh: set", wrapper, "", " | " + anv + flag, None),
-            ("with XESS=auto as well", stock, "XESS=auto", None, None),
-            ("a value of the launch options: added to it, and said so", stock, "VKD3D_CONFIG=dxr,",
-             " | " + anv + "VKD3D_CONFIG=dxr,no_staggered_submit", "added"),
-            ("a value of the launch options that has it: as it is", stock, "VKD3D_CONFIG=dxr;no_staggered_submit",
-             " | " + anv.strip(), None),
-            ("an empty value of the launch options turns it off", stock, "VKD3D_CONFIG=", " | " + anv.strip(), None),
-            ("not installed: nothing", {}, "", "", None)):
+    # ---- 6. VKD3D_CONFIG is the user's and vkd3d-proton's: the hook neither sets it nor adds to a value of the launch
+    # options (release 20261213 put no_staggered_submit there; section 7's four queues end the staggering instead).
+    # The line for a game whose launch options keep the driver's two queues with frame generation stays as it is
+    q4 = " | ANV_QUEUE_OVERRIDE=gc=4"   # section 7's variable, there wherever the package is on
+    for what, session, line, want in (
+            ("stock mode: not set", stock, "", q4),
+            ("patched mode: not set", patched, "", q4),
+            ("perf mode: not set", perf, "", q4),
+            ("xmx-stock.sh: not set", wrapper, "", q4),
+            ("with XESS=auto as well: not set", stock, "XESS=auto", None),
+            ("a value of the launch options: as it is", stock, "VKD3D_CONFIG=dxr,", q4),
+            ("an empty value of the launch options: as it is", stock, "VKD3D_CONFIG=", q4),
+            ("two queues and no_staggered_submit in the launch options: both as they are", stock,
+             "ANV_QUEUE_OVERRIDE= VKD3D_CONFIG=no_staggered_submit", ""),
+            ("not installed: nothing", {}, "", "")):
         r = run("neither", line, session=session)
-        if want is None:   # the route's own variables next to it: only that this one is among them
-            good = flag in r["out"].split(" | ")[-1].split()
+        if want is None:   # the route's own variables next to it: only that this one is not among them
+            good = not any(n.startswith("VKD3D_CONFIG=") for n in r["out"].split(" | ")[-1].split())
         else:
-            good = r["out"] == want and (said is None or any(said in l for l in r["log"]))
+            good = r["out"] == want
+        good = good and not any("VKD3D_CONFIG" in l for l in r["log"])
         ok("VKD3D_CONFIG, " + what, good, "[%s], want [%s]; %s" % (r["out"], want, "; ".join(r["log"])))
 
     # ---- 7. ANV_QUEUE_OVERRIDE=gc=4 while the package's driver or layer is on (a Vulkan queue for each D3D12 direct
