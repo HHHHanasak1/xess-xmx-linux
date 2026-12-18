@@ -27,7 +27,9 @@
  * heap capture XMX_LAYER_HEAP_LOG).
  * Enabled with VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx (and VK_ADD_LAYER_PATH); log: XMX_LAYER_LOG=1 or a path. */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -5009,7 +5011,8 @@ mode_default(char *out, size_t n, bool on, bool dflt_vkd3d, const char *on_value
  * unset / bad: the mode's variable is not set / has a value the layer does not know (that value); wanted: the mode
  * is to act for this application (the variable, or its default); refused: wanted, but it does nothing on this
  * device (the reason of the mode's own line); dflt_on: the default turns the mode on for vkd3d-proton; no_dflt: the
- * default does not act on this device (the patched driver: refused says so and names the switch). */
+ * default does not act on this device (the patched driver, and for XMX_LAYER_FSR a driver not known to be safe with
+ * it: refused says so and names the switch). */
 static void
 mode_why(char *out, size_t n, const char *var, bool unset, const char *bad, bool wanted, const char *refused,
          bool dflt_on, const char *engine, bool no_dflt)
@@ -5230,6 +5233,30 @@ sub_setup(struct xdevice *d, struct xinstance *in, VkPhysicalDevice phys)
         "the %u command buffer commands of Vulkan headers %u are watched)",
         dflt, drv.driverInfo, kdrv[0] ? kdrv : "unknown", un.release, families,
         any ? ", XMX_LAYER_SUBMIT_BARRIER_ANY_DRIVER" : "", XSUB_NCMDS, XSUB_HEADER_VERSION);
+}
+
+/* XMX_LAYER_FSR unset: whether a device's driver is one the default acts on (fsr.h, xfsr_driver_known), from its
+ * driverInfo and whether its library is one of this package's drivers. The library is the one that holds a command of
+ * the device as the next element of the chain hands it out: a layer below this one with a function of its own for the
+ * command, or a library outside the package, makes the driver not the package's. what: the driver and its library,
+ * for the log. Another driver than Mesa's Intel one passes here: the mode's own condition turns it down. */
+static bool
+fsr_driver_known(struct xinstance *in, VkPhysicalDevice phys, VkDevice dev, PFN_vkGetDeviceProcAddr gdpa, char *what,
+                 size_t n)
+{
+   VkPhysicalDeviceDriverProperties drv = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+   VkPhysicalDeviceProperties2 q = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv };
+   in->GetPhysicalDeviceProperties2(phys, &q);
+   if (drv.driverID != VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA)
+      return true;
+   const PFN_vkVoidFunction f = gdpa(dev, "vkCmdSetLineWidth");
+   Dl_info lib, self;
+   const bool found = f && dladdr((void *)f, &lib) && lib.dli_fname;
+   const bool pkg = found && dladdr((void *)fsr_driver_known, &self) && self.dli_fname &&
+                    xfsr_package_driver(lib.dli_fname, self.dli_fname);
+   snprintf(what, n, "%s, %s%s", drv.driverInfo, found ? lib.dli_fname : "its library not found",
+            pkg ? ", the package's" : "");
+   return xfsr_driver_known(drv.driverInfo, pkg);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -5455,7 +5482,12 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
       self_test(d);
       d->no_dflt = !xmx_default_acts(in->engine, d->L == &d->Lp);
    }
-   d->fsr_want = in->fsr_want && !(xfsr_env_unset() && d->no_dflt);
+   /* XMX_LAYER_FSR unset: fixed only on a driver known not to hang the GPU with it (fsr.h); on another, none of the
+    * mode's functions, as next to the patched driver */
+   char fsr_drv[PATH_MAX + 320] = "";   /* the driver and its library, for the mode's line */
+   const bool fsr_unsafe = in->fsr_want && xfsr_env_unset() && !d->no_dflt &&
+                           !fsr_driver_known(in, phys, *out, gdpa, fsr_drv, sizeof(fsr_drv));
+   d->fsr_want = in->fsr_want && !(xfsr_env_unset() && (d->no_dflt || fsr_unsafe));
    d->fill_want = in->fill_want && !(xfill_env_unset() && d->no_dflt);
    /* XMX_LAYER_FSR (fsr.h): fixed variants on Mesa's Intel driver, which decides at compile time whether a fragment
     * shader runs per coarse pixel, where the application uses the shading rate extension and draws with pipelines */
@@ -5473,6 +5505,8 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
       const char *why = NULL;
       if (xfsr_env_unset() && d->no_dflt) {
          why = XMX_WHY_PATCHED("XMX_LAYER_FSR=fixed");
+      } else if (fsr_unsafe) {
+         why = XFSR_WHY_DRIVER;
       } else if (!has_ext(ci_in, "VK_KHR_fragment_shading_rate")) {
          why = "the application does not enable VK_KHR_fragment_shading_rate";
       } else if (has_ext(ci_in, "VK_EXT_shader_object")) {
@@ -5496,9 +5530,10 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
       if (d->fsr)
          xlog("fsr: XMX_LAYER_FSR=fixed%s: pipelines with the dynamic fragment shading rate are created with a "
               "fixed 1x1 rate, and as the application made them once another rate can apply (%s, strict multiply "
-              "%d)", fsr_dflt, drv.driverInfo, d->fsr_strict);
+              "%d)", fsr_dflt, fsr_drv[0] ? fsr_drv : drv.driverInfo, d->fsr_strict);
       else
-         xlog("fsr: XMX_LAYER_FSR=fixed%s does nothing on this device: %s", fsr_dflt, why);
+         xlog("fsr: XMX_LAYER_FSR=fixed%s does nothing on this device: %s%s%s%s", fsr_dflt, why,
+              fsr_unsafe ? " (" : "", fsr_unsafe ? fsr_drv : "", fsr_unsafe ? ")" : "");
    } else if (xfsr_env_bad()) {
       xlog("fsr: XMX_LAYER_FSR=%s is neither fixed nor app: pipelines stay as the application makes them (app)",
            xfsr_env_bad());
@@ -5534,7 +5569,7 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
    {
       char fw[320], lw[320], sw[320];
       mode_why(fw, sizeof(fw), "XMX_LAYER_FSR", xfsr_env_unset(), xfsr_env_bad(), in->fsr_want, d->fsr_why,
-               XFSR_DEFAULT_VKD3D, in->engine, d->no_dflt);
+               XFSR_DEFAULT_VKD3D, in->engine, d->no_dflt || fsr_unsafe);
       mode_why(lw, sizeof(lw), "XMX_LAYER_FILL", xfill_env_unset(), xfill_env_bad(), in->fill_want, d->fill_why,
                XFILL_DEFAULT_VKD3D, in->engine, d->no_dflt);
       /* (drop is for vkd3d-proton only: under another engine it is wanted, and refused, only when it is set) */

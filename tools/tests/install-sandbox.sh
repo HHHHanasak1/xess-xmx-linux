@@ -24,7 +24,7 @@ CALLS="$S/calls.log"
 unset XDG_CACHE_HOME XDG_DATA_HOME STEAM_DIR MESA VK_DRIVER_FILES VK_ICD_FILENAMES VK_ADD_LAYER_PATH \
   VK_LOADER_LAYERS_ENABLE VKD3D_DISABLE_EXTENSIONS XMX_LAYER_HELPER XMX_IGC_DIR XMX_DRIVER XMX_NO_ENV XMX_WAIT_PREFIX \
   XMX_APPID XMX_PREFIX XMX_CONF XMX_GAME XMX_STOCK_ICD XMX_ICD_DIRS XMX_CHECK_LIB XMX_CHECK_ICD force_vk_vendor \
-  INTC_ALT_DRIVER_EXTENSIONS_PATH XESS_HEAP DRIRC_CONFIGDIR XMX_TEST_SYS_MESA 2>/dev/null
+  INTC_ALT_DRIVER_EXTENSIONS_PATH XESS_HEAP DRIRC_CONFIGDIR XMX_TEST_SYS_MESA XMX_LAYER_FSR 2>/dev/null
 # the GPUs install.sh finds: made-up folders in place of /sys/bus/pci/devices, so that the machine's own GPU has no
 # say. None of the layer's unless a case names one
 pci() { # <name> <device id>...: one Intel display device per id
@@ -402,6 +402,12 @@ ok "xmx-stock.sh" run "$O/stock" env XMX_ICD_DIRS="$S/icd" bash "$PKG/xmx-stock.
 ok "stock wrapper: Intel first, then the others" line "$O/stock" "VK_DRIVER_FILES=$S/icd/intel_icd.x86_64.json:$S/icd/intel_icd.i686.json:$S/icd/radeon_icd.x86_64.json"
 ok "stock wrapper: layer" line "$O/stock" "VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx"
 ok "stock wrapper: extensions" line "$O/stock" "VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_buffer,VK_EXT_descriptor_heap,VK_KHR_present_wait2"
+# XMX_LAYER_FSR is the layer's to decide by the driver while it is unset; the line says whether it is set
+no "stock wrapper: XMX_LAYER_FSR not set" grep -q "^XMX_LAYER_FSR=" "$O/stock"
+ok "stock wrapper: the layer decides the fixed shading rate" has "$O/stock" "/layer, XMX_LAYER_FSR unset: the layer's fixed shading rate only if it knows this driver to be safe with it"
+ok "xmx-stock.sh with XMX_LAYER_FSR=fixed" run "$O/stock8" env XMX_ICD_DIRS="$S/icd" XMX_LAYER_FSR=fixed bash "$PKG/xmx-stock.sh" env
+ok "stock wrapper, XMX_LAYER_FSR=fixed: kept" line "$O/stock8" "XMX_LAYER_FSR=fixed"
+ok "stock wrapper, XMX_LAYER_FSR=fixed: says so" has "$O/stock8" "/layer, XMX_LAYER_FSR=fixed"
 ok "xmx-stock.sh in a session of the package" run "$O/stock2" env XMX_ICD_DIRS="$S/icd" VKD3D_DISABLE_EXTENSIONS=VK_EXT_foo \
   VK_DRIVER_FILES="$PKG/run/intel_icd.json:$S/icd/radeon_icd.x86_64.json" bash "$PKG/xmx-stock.sh" env
 ok "stock wrapper: the package's ICD left out" line "$O/stock2" "VK_DRIVER_FILES=$S/icd/intel_icd.x86_64.json:$S/icd/intel_icd.i686.json:$S/icd/radeon_icd.x86_64.json"

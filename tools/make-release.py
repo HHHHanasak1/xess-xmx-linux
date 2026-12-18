@@ -40,14 +40,24 @@ if active not in drivers:
 if b"xess-xmx: using the Mesa" not in open(os.path.join(libdir, "libvulkan_intel.so"), "rb").read():
     sys.exit("lib/libvulkan_intel.so must be the ICD built from icd/xmx-icd.c")
 # the drivers that go with the layer: lib/mesa-perf-<version>/ (the performance series, patches/mesa-26.3-perf/: Xe3's
-# session default) and lib/mesa-stock-<version>/ (unpatched: Xe2's default, and the way back from the series). The
-# series names its build in driverInfo ("xess-xmx-perf"). An artifact copied into the wrong folder would change what
-# a session runs without a word, so every driver is checked for the mark
+# session default) and lib/mesa-stock-<version>/ (unpatched: Xe2's default, and the way back from the series). An
+# artifact copied into the wrong folder would change what a session runs without a word (and the layer's fixed shading
+# rate is on by default for any driver in lib/, as they carry patches/mesa-26.3/0010), so every driver is checked: its
+# driconf defaults compiled in, as the package's recipes build it (a system's driver reads drirc.d), the XMX patches'
+# ANV_CM_KERNEL_DIR in the patched drivers only, the series' mark "xess-xmx-perf" in lib/mesa-perf-<version>/ only
 perf = [d for d in drivers if d.startswith("lib/mesa-perf-")]
 if not perf:
     sys.exit("lib/mesa-perf-<version>/libvulkan_intel.so is needed (CI artifact libvulkan_intel-perf-<version>)")
 for d in drivers:
-    if (b"xess-xmx-perf" in open(os.path.join(root, d), "rb").read()) != (d in perf):
+    so = open(os.path.join(root, d), "rb").read()
+    unpatched = d.startswith(("lib/mesa-perf-", "lib/mesa-stock-"))
+    if b"vkd3d|DXVK" not in so or b"/drirc.d" in so:
+        sys.exit("%s: not a build of the package's recipes (no driconf defaults compiled in; CI artifacts "
+                 "libvulkan_intel*)" % d)
+    if (b"ANV_CM_KERNEL_DIR" in so) == unpatched:
+        sys.exit("%s: %s" % (d, "a build with the XMX patches, which belongs in lib/mesa-<version>/" if unpatched else
+                             "a build without the XMX patches (lib/mesa-stock-<version>/, lib/mesa-perf-<version>/)"))
+    if (b"xess-xmx-perf" in so) != (d in perf):
         sys.exit("%s: %s" % (d, "not a build with patches/mesa-26.3-perf/" if d in perf else
                              "a build with patches/mesa-26.3-perf/, which belongs in lib/mesa-perf-<version>/"))
 for d in perf:

@@ -12,13 +12,14 @@
  * application's handle is this "fixed variant". The layer keeps a copy of the create info, follows the shading rate
  * state of every command buffer, and binds the "dynamic variant" (the pipeline as the application asked for it, created
  * on first need) while the rate in force is not certain to be 1x1 for every fragment. XMX_LAYER_FSR=app leaves
- * everything as the application made it. Unset: fixed for vkd3d-proton, app for every other application
- * (XFSR_DEFAULT_VKD3D below, engine.h).
+ * everything as the application made it. Unset: fixed for vkd3d-proton on a driver known not to hang the GPU with it,
+ * app otherwise (XFSR_DEFAULT_VKD3D and xfsr_driver_known below, engine.h).
  *
- * This file has the parts that need no driver, so that tests/test_fsr.c can run them: the rule (xfsr_rate_is_1x1), what
- * a SPIR-V module says (xfsr_spv_flags), the reading and the copy of a VkGraphicsPipelineCreateInfo (xfsr_classify,
- * xfsr_check, xfsr_save) and the state of a command buffer (xfsr_on_*). layer.c has the hooks, the pipelines and the
- * calls into the driver; docs/dev/how-it-works.md, "Fixed Fragment Shading Rate", has the rules and the reasons. */
+ * This file has the parts that need no driver, so that tests/test_fsr.c can run them: the drivers the unset switch
+ * acts on (xfsr_driver_known, xfsr_package_driver), the rule (xfsr_rate_is_1x1), what a SPIR-V module says
+ * (xfsr_spv_flags), the reading and the copy of a VkGraphicsPipelineCreateInfo (xfsr_classify, xfsr_check, xfsr_save)
+ * and the state of a command buffer (xfsr_on_*). layer.c has the hooks, the pipelines and the calls into the driver;
+ * docs/dev/how-it-works.md, "Fixed Fragment Shading Rate", has the rules and the reasons. */
 #pragma once
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -34,7 +35,8 @@
  * XeSS SR + FG 4x, Arc B390, 2026-12-08: the game never left 1x1, about 3% less GPU time in the graphics pipelines).
  * Its rules are the specification's and hold for any application, so XMX_LAYER_FSR=fixed opts another engine in,
  * and XMX_LAYER_FSR=app turns the mode off for vkd3d-proton too. Unset also means app next to this project's
- * patched driver, where the mode was not tested (engine.h; layer.c looks at the driver when a device is created). */
+ * patched driver, where the mode was not tested (engine.h; layer.c looks at the driver when a device is created),
+ * and on a driver not known to have the fix for a GPU hang at the fixed rate (xfsr_driver_known below). */
 #define XFSR_DEFAULT_VKD3D true
 /* XMX_LAYER_FSR (read once): xfsr_fixed: it says fixed; xfsr_env_unset: unset or empty; xfsr_env_bad: a value that is
  * neither "fixed" nor "app" (it counts as app), else NULL */
@@ -44,6 +46,28 @@ const char *xfsr_env_bad(void);
 /* The mode for an application with this Vulkan engine name (NULL or "": none given): what the variable says, and
  * while it is unset XFSR_DEFAULT_VKD3D for vkd3d-proton and app for everything else. */
 bool xfsr_wanted(const char *engine);
+
+/* ---- the driver: where the unset switch means fixed ----
+ * Mesa 26.3.0 to 26.3.2 as released end a fragment shader thread that writes no render target of its own (a shader
+ * that discards every pixel, or whose lanes are all demoted) with a plain SEND instead of SENDC (Jay: jay_emit_eot,
+ * setup_exit_block), so the thread can retire ahead of the threads before it on the same pixels. Compiled per pixel,
+ * as the fixed variants have it, such a shader can hang the render engine (Arc B390: the Black Myth: Wukong benchmark
+ * tool about 60 s in, every run; the coarse form of the application's own pipeline does not). So an unset
+ * XMX_LAYER_FSR acts only on a driver known not to do that; XMX_LAYER_FSR=fixed acts on any.
+ * xfsr_driver_known: whether Mesa's Intel driver with this driverInfo is one: Mesa 26.1 (brw compiles every shader),
+ * or one of the package's own drivers (package: xfsr_package_driver) from Mesa 26.3.2 on, which carry
+ * patches/mesa-26.3/0010. A Mesa release with Mesa's own fix (dc4d2685f2a, "Backport-to: 26.3") goes into the table
+ * in fsr.c once it is out and checked. */
+bool xfsr_driver_known(const char *driver_info, bool package);
+/* Whether the driver library at driver (the path the process loaded it from) is one of the package's drivers:
+ * lib/mesa-<build>/<file> of the package the layer at layer is in (<package>/layer/<file>), as icd/xmx-icd.c loads
+ * them. The two lib/ folders are compared as files (device and inode), since Steam's runtime container can show them
+ * under other paths. */
+bool xfsr_package_driver(const char *driver, const char *layer);
+/* why an unset XMX_LAYER_FSR does nothing on a driver xfsr_driver_known does not take, for the log */
+#define XFSR_WHY_DRIVER                                                                                               \
+   "a driver not known to have the fix for a GPU hang at the fixed rate (Mesa 26.3.0 to 26.3.2 as released lack "    \
+   "it); XMX_LAYER_FSR=fixed turns it on"
 
 /* ---- the rule ----
  * True if the fragment shading rate of every fragment is certain to be 1x1 with this pipeline rate (w x h) and these

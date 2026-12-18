@@ -423,8 +423,9 @@ jobs:
             echo "the driver still reads driconf files (a drirc.d folder, DRIRC_CONFIGDIR)"; exit 1
           fi
       # the performance series names its build in driverInfo ("xess-xmx-perf") and brings its switches; no other build
-      # may have either (tools/make-release.py checks the mark again when it packs lib/)
-      - name: the build is the one its name says (the performance series only in perf-*)
+      # may have either. The XMX patches (patches/0001, patches/mesa-26.3/0001) read ANV_CM_KERNEL_DIR: the patched
+      # builds only (tools/make-release.py checks both marks again when it packs lib/)
+      - name: the build is the one its name says (the performance series only in perf-*, the XMX patches only in the patched builds)
         run: |
           so=mesa/build/src/intel/vulkan/libvulkan_intel.so
           case "${{ matrix.name }}" in
@@ -436,6 +437,14 @@ jobs:
               if grep -aq 'xess-xmx-perf\|anv_shader_tune_defaults\|INTEL_SHADER_TUNE' "$so"; then
                 echo "${{ matrix.name }} has the performance series"; exit 1
               fi ;;
+          esac
+          case "${{ matrix.name }}" in
+            stock-*|perf-*)
+              if grep -aq 'ANV_CM_KERNEL_DIR' "$so"; then
+                echo "${{ matrix.name }} has the XMX patches"; exit 1
+              fi ;;
+            *)
+              grep -aq 'ANV_CM_KERNEL_DIR' "$so" || { echo "${{ matrix.name }} lacks the XMX patches"; exit 1; } ;;
           esac
       - name: dependencies of the driver (glibc / libstdc++ floor, unversioned sonames, run path lib/deps)
         run: |
