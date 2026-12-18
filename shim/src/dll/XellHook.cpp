@@ -17,6 +17,9 @@
 //   IGDEXT_XELL_CHECK=0     the low latency's wait is not checked
 //   IGDEXT_XELL_LATE=0      at 4x and above, the time a frame's Present call stands is not taken off the start of
 //                           the next frames (AutoPace.h, lateMs)
+//   IGDEXT_XELL_GPU=1       with the low latency: a frame also starts no sooner than its work is due at the GPU
+//                           (AutoPace.h, gpuMoreMs; GpuSide.cpp measures on the game's queue when the GPU gets to
+//                           each submission); log: only measured and logged. Off unless set
 //   IGDEXT_XELL_HZ=<Hz>     with the low latency: no more images a second than this, so that frame generation makes
 //                           no image the display has no refresh for (AutoPace.h, capHz); display: the rate of the
 //                           display mode. Off unless set
@@ -236,6 +239,13 @@ static void AutoPaceWait(void* ctx, uint32_t frame)
             if (hz != g_pace.capHz) { g_pace.capHz = hz; XLog("low latency: the display mode is at %.0f Hz (IGDEXT_XELL_HZ=display)%s", hz, hz > 0 ? "" : ": no rate"); }
         }
     }
+    if (g_gpuSide)
+    {
+        GpuSideFrame f;
+        while (GpuSideNext(&f)) g_pace.Gpu(f.start, f.end, f.gpu, f.after, f.turn);
+        static GpuStamps stamps[AutoPace::kGpuRing];
+        g_pace.GpuFrames(stamps, GpuSideStamps(stamps, AutoPace::kGpuRing));
+    }
     const double sleepMs = g_pace.Wait(r, frame, XLog);
 #ifdef IGDEXT_DEBUG
     if (g_logReports) ReportsDump(r, frame, nowNs);
@@ -421,6 +431,9 @@ void StartXellHook()
     if (!g_fixCap && !g_log && !g_capUs && !g_capAuto) return;
     if (GetEnvironmentVariableA("IGDEXT_XELL_CHECK", b, sizeof(b)) > 0 && !atoi(b)) g_pace.chk.on = false;
     if (GetEnvironmentVariableA("IGDEXT_XELL_LATE", b, sizeof(b)) > 0 && !atoi(b)) g_pace.late = false;
+    if (g_capAuto && GetEnvironmentVariableA("IGDEXT_XELL_GPU", b, sizeof(b)) > 0)
+        g_gpuSide = !_stricmp(b, "log") ? 2 : atoi(b) == 1 ? 1 : 0;
+    g_pace.gpu = g_gpuSide;
     if (GetEnvironmentVariableA("IGDEXT_XELL_HZ", b, sizeof(b)) > 0)
     {
         if (!_stricmp(b, "display")) g_hzDisplay = true;
@@ -431,6 +444,8 @@ void StartXellHook()
     XLog("low latency (IGDEXT_XELL_CAP): %s; the game's questions to the swap chain answered %s%s",
          g_capAuto ? "auto, the game's frames are held back in xellSleep" : g_capUs ? "XeLL's fixed cap" : g_capBad ? "off (not off, auto[:ms] or 0..1000000 us)" : "off",
          g_capAuto && g_polls ? "as of the last Present (no wait)" : "by the swap chain", g_capAuto && !g_pace.chk.on ? "; the wait is not checked" : "");
+    if (g_gpuSide)
+        XLog("low latency: the GPU's side %s (IGDEXT_XELL_GPU)", g_gpuSide == 1 ? "sets the frames' start too" : "is measured only");
     XLog("XellHook start in %s", exe);
     if (!StartModuleRefThread(XellThread)) XLog("XeLL hook thread not started (%lu)", GetLastError());
 }

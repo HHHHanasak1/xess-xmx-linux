@@ -35,6 +35,12 @@
 //      latency; a scene whose render thread needs the whole frame takes it back before the GPU runs dry; and a game
 //      whose reports have no present start (all the games above) waits exactly as before.
 //   6. The display's rate (capHz): no more images than the display has refreshes.
+//   7. The GPU's side (gpuMoreMs): a game whose work stands in the GPU's queue (Game::gpu; three submissions a
+//      frame, the first of them light) starts its frames later by a good part of that time, at the same frame time
+//      and without the GPU waiting for work in the middle of a frame, and the check keeps the wait by the latency to
+//      "the GPU has finished the frame"; a game whose work reaches an idle GPU, and the measuring mode, wait exactly
+//      as without; a scene in which the queue goes gets no later start; and where the later start costs frame time
+//      that the stamps do not show (Game::hidden), the check takes the rule away and leaves the wait as it was.
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -106,7 +112,23 @@ struct Game
     double work = 0, workSpread = 2.0, slack = 4.0, own = 0;
     const float* table = nullptr; int tableN = 0;   // (only for the test of the margin) the game thread's time for frame
                                                     // after frame as a game had it, in place of cpu and jitter
+    // (only for the test of the GPU's side) gpu > 0: the GPU needs `gpu` for the game's own work of a frame and
+    // `fgGpu` for XeSS-FG's, one frame after the other, and XeSS-FG lets the Present of a frame return `relAfter` after
+    // the GPU has finished the frame before. The render thread hands the frame's first work to the queue `submit`
+    // after it took the frame and calls Present `work` after it took it (XeSS-FG's work goes to the queue then);
+    // the call takes `own` at least. The GPU idles when the first work, or XeSS-FG's, is not there when it could
+    // begin with it. Nothing of the GPU's times is in XeLL's reports.
+    // The game's own work comes in three submissions: a share listShare[i] of `gpu`, listAt[i] after the first one.
+    double gpu = 0, fgGpu = 0, submit = 0, relAfter = 0, gpuSpread = 0.4;
+    double listShare[3] = { 1, 0, 0 }, listAt[3] = { 0, 0, 0 };
+    // hidden: the GPU can begin with a submission only this long after it was made, and no stamp says so (work of
+    // another queue that the frame's work waits for)
+    double hidden = 0;
     enum { N = 256, kFirst = 96 };
+    double gFirst[N] = {}, gFg[N] = {}, gOwn[N] = {}, gDone[N] = {};
+    double gSubT[N][4] = {}, gSubDone[N][4] = {};   // a frame's submissions: the game's three and XeSS-FG's
+    double gIdle = 0;                               // the time the GPU waited for work inside a frame or before it, so far
+    uint32_t gRead = kFirst + 3;   // the newest frame whose GPU times the pacer was given
     double simS[N] = {}, ready[N] = {}, rsS[N] = {}, prE[N] = {}, prS[N] = {};
     double release = 0;      // work > 0: when XeSS-FG let the newest frame's Present return (or would have)
     double dry = 0;          // ... and the time the GPU ran dry so far
@@ -120,7 +142,46 @@ struct Game
         {
             const double t = 1000.0 + (f - kFirst) * stage;
             simS[f % N] = t; ready[f % N] = t + cpu; rsS[f % N] = t + cpu; prE[f % N] = t + cpu + stage;
+            gFirst[f % N] = gFg[f % N] = gOwn[f % N] = gDone[f % N] = t + cpu + stage;
         }
+    }
+    // the newest Presents that have returned by `now`, with the stamps that exist by then, oldest first (GpuSide.cpp's
+    // GpuSideStamps)
+    int GpuStampsAt(double now, GpuStamps* out, int max) const
+    {
+        if (gpu <= 0) return 0;
+        int n = 0;
+        for (uint32_t f = next > kFirst + (uint32_t) max ? next - max : (uint32_t) kFirst; f < next && n < max; ++f)
+        {
+            if (prE[f % N] > now) break;
+            out[n].first = Ns(gFirst[f % N]); out[n].presS = Ns(prS[f % N]); out[n].fg = Ns(gFg[f % N]); out[n].presE = Ns(prE[f % N]);
+            out[n].doneR = gOwn[f % N] <= now ? Ns(gOwn[f % N]) : 0; out[n].doneD = gDone[f % N] <= now ? Ns(gDone[f % N]) : 0;
+            out[n].nsub = 0;
+            if (f % 8 == 0)   // a sampled frame
+                for (int i = 0; i < 4; ++i)
+                {
+                    if (gSubT[f % N][i] <= 0) continue;
+                    out[n].subT[out[n].nsub] = Ns(gSubT[f % N][i]);
+                    out[n].subDone[out[n].nsub] = gSubDone[f % N][i] <= now ? Ns(gSubDone[f % N][i]) : 0;
+                    ++out[n].nsub;
+                }
+            out[n].nall = out[n].nsub;
+            ++n;
+        }
+        return n;
+    }
+    // the frames the GPU has finished by `now` and the pacer has not been given yet, oldest first (GpuSide.cpp's
+    // GpuSideNext): false when there is none
+    bool GpuNext(double now, double* start, double* end, double* frame, double* after, double* turn)
+    {
+        if (gpu <= 0 || gRead + 1 >= next || gDone[(gRead + 1) % N] > now) return false;
+        const uint32_t f = ++gRead;
+        *start = gDone[(f - 1) % N] - gFirst[f % N];
+        *end = gOwn[f % N] - gFg[f % N];
+        *frame = gDone[f % N] - std::max(gFirst[f % N], gDone[(f - 1) % N]);
+        *after = gDone[f % N] - prE[f % N];
+        *turn = prE[f % N] - gOwn[f % N];
+        return true;
     }
     // when the game thread calls xellSleep for the frame `next`: it is done with the frame before, and the engine
     // lets it go on
@@ -151,6 +212,31 @@ struct Game
         const double late = std::max(0.0, ready[f % N] - free);
         rsS[f % N] = std::max(ready[f % N], free);
         const double took = std::max(5.0, stage + spread * rng.Normal()) + (wait > 0 ? waitCost : 0);
+        if (gpu > 0)
+        {
+            rsS[f % N] = std::max(ready[f % N], free);
+            gFirst[f % N] = rsS[f % N] + submit;
+            const double call = rsS[f % N] + std::max(submit + 0.2, work + workSpread * rng.Normal());
+            prS[f % N] = call;
+            prE[f % N] = std::max(call + own, gDone[(f - 1) % N] + relAfter);
+            gFg[f % N] = call + 0.3;
+            // the GPU: one submission after the other, each from where it is free and has it; then XeSS-FG's
+            const double own = std::max(1.0, gpu + gpuSpread * rng.Normal());
+            double at = gDone[(f - 1) % N];
+            for (int i = 0; i < 3; ++i)
+            {
+                if (listShare[i] <= 0) { gSubT[f % N][i] = gSubDone[f % N][i] = 0; continue; }
+                gSubT[f % N][i] = std::min(gFirst[f % N] + listAt[i], call);
+                if (gSubT[f % N][i] + hidden > at) { gIdle += gSubT[f % N][i] + hidden - at; at = gSubT[f % N][i] + hidden; }
+                at += own * listShare[i];
+                gSubDone[f % N][i] = at;
+            }
+            gOwn[f % N] = at;
+            if (gFg[f % N] + hidden > at) { gIdle += gFg[f % N] + hidden - at; at = gFg[f % N] + hidden; }
+            gDone[f % N] = at + fgGpu;
+            gSubT[f % N][3] = gFg[f % N]; gSubDone[f % N][3] = gDone[f % N];
+            return late;
+        }
         if (work > 0)
         {
             if (release <= 0) release = free;
@@ -186,6 +272,8 @@ struct OldPace
     uint64_t lastNs = 0;
     int fgSaid = -1, said = 0;
 
+    void Gpu(double, double, double, double, double) {}   // it knew nothing of the GPU's side
+    void GpuFrames(const GpuStamps*, int) {}
     double Step(uint64_t nowNs, const XellFrameReport* r, uint32_t frame, bool fgOnNow)
     {
         const double kStartCpuMs = 10, kQueueMs = 4, kCpuFloorMs = 0.5; const int kStartFrames = 90, kQueueFrames = 30;
@@ -275,6 +363,8 @@ struct OldPace
 struct NewPace
 {
     AutoPace p;
+    void Gpu(double start, double end, double frame, double after, double turn) { p.Gpu(start, end, frame, after, turn); }
+    void GpuFrames(const GpuStamps* f, int n) { p.GpuFrames(f, n); }
     double Step(uint64_t nowNs, const XellFrameReport* r, uint32_t frame, bool fgOn)
     {
         if (!p.Start(nowNs, fgOn, true, "test", Log)) return 0;
@@ -296,7 +386,7 @@ struct NewPace
 // ---------------------------------------------------------------------------------------------------------------
 // A run: a game, a pacer, and what happened
 
-struct Frame { double t, wait, submit, latency, interval, late, cut, term, verdict; };   // verdict: when the check last gave one (s)
+struct Frame { double t, wait, submit, latency, interval, late, cut, term, verdict, gpuLat, gpuInterval, gpuIdle, more; };   // verdict: when the check last gave one (s)
 struct Change { int at; void (*what)(Game&); };   // the game changes at this frame
 struct Run
 {
@@ -335,7 +425,7 @@ template <class Pace> static Run Play(Game game, Pace& pace, int frames, const s
     Run run;
     g_log = &run.log;
     XellFrameReport r[64];
-    double lastE = 0;
+    double lastE = 0, lastD = 0;
     for (int i = 0; i < frames; ++i)
     {
         for (const Change& c : changes) if (c.at == i) c.what(game);
@@ -344,9 +434,17 @@ template <class Pace> static Run Play(Game game, Pace& pace, int frames, const s
         g_logAt = now / 1000.0;
         game.Reports(now, r);
         const bool fgOn = !(i >= fgOffFrom && i < fgOffTo);
+        double gs, ge, gf, ga, gt;
+        while (game.GpuNext(now, &gs, &ge, &gf, &ga, &gt)) pace.Gpu(gs, ge, gf, ga, gt);
+        GpuStamps stamps[32];
+        pace.GpuFrames(stamps, game.GpuStampsAt(now, stamps, 32));
         const double wait = pace.Step(Game::Ns(now), r, id, fgOn);
         const double late = game.Start(wait);
         Frame fr;
+        fr.gpuLat = game.gpu > 0 ? game.gDone[id % Game::N] - game.simS[id % Game::N] : 0;
+        fr.gpuInterval = game.gpu > 0 && lastD ? game.gDone[id % Game::N] - lastD : 0;
+        lastD = game.gDone[id % Game::N];
+        fr.gpuIdle = game.gIdle;   // so far
         fr.t = now / 1000.0;
         fr.wait = wait;
         fr.submit = game.rsS[id % Game::N] - game.simS[id % Game::N];
@@ -356,6 +454,7 @@ template <class Pace> static Run Play(Game game, Pace& pace, int frames, const s
         fr.cut = pace_cut(pace);
         fr.term = pace_term(pace);
         fr.verdict = pace_verdict(pace);
+        fr.more = pace_more(pace);
         lastE = game.prE[id % Game::N];
         run.f.push_back(fr);
         uint64_t bits;
@@ -368,10 +467,12 @@ template <class Pace> static Run Play(Game game, Pace& pace, int frames, const s
 static double pace_cut(const OldPace& p) { return p.chk.shortMs; }
 static double pace_term(const OldPace& p) { return p.lastCpu; }
 static double pace_verdict(const OldPace& p) { return p.chk.lastAt; }
+static double pace_more(const OldPace&) { return 0; }
 #ifndef PACE_TEST_BEFORE
 static double pace_cut(const NewPace& p) { return p.p.chk.shortMs; }
 static double pace_term(const NewPace& p) { return p.p.lastCpu; }
 static double pace_verdict(const NewPace& p) { return p.p.chk.lastAt; }
+static double pace_more(const NewPace& p) { return p.p.gpuMoreMs; }
 #endif
 
 // the games
@@ -964,6 +1065,116 @@ static void DisplayRate()
     }
 }
 
+// 7. the GPU's side
+
+static Game GpuQueue(uint64_t seed)
+{
+    // Wuthering Waves 4x on an Arc B390 at 22 W as the GPU's side saw it (2026-12-16): a frame of 31 ms on the GPU,
+    // 23 for the game's own work and 8 for XeSS-FG's; XeSS-FG lets Present return 8 ms after the GPU has finished the
+    // frame before. The render thread hands the first work to the queue 9.5 ms after it took the frame (13.6 ms
+    // before the GPU is free for it) and calls Present 24 ms after it took it, 7 ms before it can return; the call
+    // takes 1.8 ms when it does not stand.
+    // Its own work goes to the queue in three submissions over 13 ms, and the first is light for the GPU (3 ms of the
+    // 23): with the first work alone in time, the second came after the GPU was through with the first.
+    Game g(seed);
+    g.cpu = 10.7; g.jitter = 1.2; g.stage = 31.0; g.work = 24.0; g.workSpread = 1.5; g.own = 1.8;
+    g.gpu = 23.0; g.fgGpu = 8.0; g.submit = 9.5; g.relAfter = 8.0;
+    g.listShare[0] = 3.0 / 23; g.listShare[1] = 13.0 / 23; g.listShare[2] = 7.0 / 23; g.listAt[1] = 7.0; g.listAt[2] = 13.0;
+    // the frames before the first one that is simulated: the GPU's clock behind the Presents'
+    for (uint32_t f = Game::kFirst; f < g.next; ++f)
+    {
+        g.gDone[f % Game::N] = g.prE[f % Game::N] + 23.0; g.gOwn[f % Game::N] = g.gDone[f % Game::N] - g.fgGpu;
+        g.prS[f % Game::N] = g.prE[f % Game::N] - 7.0; g.gFg[f % Game::N] = g.prS[f % Game::N] + 0.3; g.gFirst[f % Game::N] = g.prS[f % Game::N] - 14.5;
+    }
+    return g;
+}
+
+static void GpuSide()
+{
+    printf("the GPU's side\n");
+    const int n = 24000, from = 12000;
+    // the time inside Present is on in all of them (4x): the rule comes on top of it
+    NewPace off, on, logOnly;
+    off.p.genFrames = on.p.genFrames = logOnly.p.genFrames = 3;
+    on.p.gpu = 1; logOnly.p.gpu = 2;
+    Game g0 = GpuQueue(71), g1 = GpuQueue(71), g2 = GpuQueue(71);
+    const Run a = Play(g0, off, n), b = Play(g1, on, n), c = Play(g2, logOnly, n);
+    Show("frames start as before", a, from, n);
+    Show("frames start no sooner than the GPU's side says", b, from, n);
+    Lines(b, "the GPU's side", 3);
+    Lines(b, "is kept", 2);
+    const double la = a.Mean(from, n, &Frame::gpuLat), lb = b.Mean(from, n, &Frame::gpuLat);
+    const double ia = a.Mean(from, n, &Frame::gpuInterval), ib = b.Mean(from, n, &Frame::gpuInterval);
+    const double pa = a.Mean(from, n, &Frame::latency), pb = b.Mean(from, n, &Frame::latency);
+    Ok(la - lb > 3.0 && la - lb < 10.0, "start -> GPU done is %.2f ms with it and %.2f ms without: %.2f ms less, 3 to 10 expected", lb, la, la - lb);
+    Ok(ib < ia * 1.003, "the GPU finishes a frame every %.3f ms with it and every %.3f ms without", ib, ia);
+    const double wa = a.f[n - 1].gpuIdle - a.f[from].gpuIdle, wb = b.f[n - 1].gpuIdle - b.f[from].gpuIdle;
+    Ok(wb < wa + 0.0015 * (n - from) * 31.0, "the GPU waited %.0f ms for work in %d frames with it and %.0f ms without", wb, n - from, wa);
+    Ok(on.p.gpuMidN >= 100, "%d sampled frames told what the submissions in between ask for", on.p.gpuMidN);
+    Ok(pb < pa, "start -> present end is %.2f ms with it and %.2f ms without", pb, pa);
+    Ok(on.p.gpuAdaptMs < 2.0, "the rule keeps %.2f ms more than its %.1f ms in the queue at the end", on.p.gpuAdaptMs, AutoPace::kGpuKeepMs);
+    Ok(b.Count("does not lower the latency") == 0 && b.Count("costs frame time") == 0 && b.Count("the GPU's side in it") == 0,
+       "the check: %d times kept, %d times no gain, %d times a cost, %d times against the GPU's side", b.Count("is kept"), b.Count("does not lower the latency"),
+       b.Count("costs frame time"), b.Count("the GPU's side in it"));
+    // measured only: every wait as without
+    Ok(c.hash == a.hash && logOnly.p.gpuMoreMs == 0, "measured only, the waits are%s those without it", c.hash == a.hash ? "" : " not");
+
+    // a game whose work reaches an idle GPU (it needs 12 + 4 ms for what the render thread makes in 26): the rule
+    // gives no later start, and every wait is as without it
+    auto idle = [](uint64_t seed) { Game g = GpuQueue(seed); g.gpu = 12.0; g.fgGpu = 4.0; return g; };
+    NewPace x, y;
+    x.p.genFrames = y.p.genFrames = 3;
+    y.p.gpu = 1;
+    Game g3 = idle(72), g4 = idle(72);
+    const Run d = Play(g3, x, 12000), e = Play(g4, y, 12000);
+    Ok(e.hash == d.hash && y.p.gpuMoreMs == 0, "a game whose work reaches an idle GPU: the waits are%s those without it", e.hash == d.hash ? "" : " not");
+
+    // the scene gets heavier for the render thread from frame 12000 on (33 ms from where it takes a frame to its
+    // Present: it is the limit now, and the GPU idles before XeSS-FG's work comes): the later start goes, and the
+    // frames are no longer than with the old start
+    auto heavy = [](Game& g) { g.work = 33.0; g.submit = 12.0; };
+    NewPace on2, off2;
+    on2.p.genFrames = off2.p.genFrames = 3;
+    on2.p.gpu = 1;
+    Game g5 = GpuQueue(73), g6 = GpuQueue(73);
+    const Run f = Play(g5, on2, n, { { 12000, heavy } }), h = Play(g6, off2, n, { { 12000, heavy } });
+    Show("a scene whose render thread is the limit", f, 12600, n);
+    Show("... with the frames started as before", h, 12600, n);
+    Ok(f.Mean(12600, n, &Frame::gpuInterval) < h.Mean(12600, n, &Frame::gpuInterval) * 1.005, "a frame takes %.3f ms in that scene with it and %.3f ms without",
+       f.Mean(12600, n, &Frame::gpuInterval), h.Mean(12600, n, &Frame::gpuInterval));
+    Ok(f.Mean(12000, 12600, &Frame::gpuInterval) < h.Mean(12000, 12600, &Frame::gpuInterval) * 1.02, "the 600 frames after the change take %.3f ms with it and %.3f ms without",
+       f.Mean(12000, 12600, &Frame::gpuInterval), h.Mean(12000, 12600, &Frame::gpuInterval));
+    Ok(f.Mean(from - 3000, from, &Frame::more) > 1.0 && f.Mean(12600, n, &Frame::more) < 0.02,
+       "the frames started %.2f ms later for the GPU's side before that scene and %.3f ms later in it", f.Mean(from - 3000, from, &Frame::more),
+       f.Mean(12600, n, &Frame::more));
+
+    // the later start costs frame time that the GPU's side cannot see: the GPU can begin with a submission only 5 ms
+    // after it was made. The rule holds each submission 1.5 ms in front of the GPU by its stamps, the GPU waits
+    // 3.5 ms a frame, and the check's verdict goes to the rule: the wait is as without it, and is not cut. The check
+    // needs a steady frame time for a verdict, and this rule makes it unsteady: it is back in the waits for a minute
+    // or two each time, with twice as long a time off after each verdict.
+    auto blind = [](uint64_t seed) { Game g = GpuQueue(seed); g.hidden = 5.0; return g; };
+    NewPace on3, off3;
+    on3.p.genFrames = off3.p.genFrames = 3;
+    on3.p.gpu = 1;
+    Game g7 = blind(74), g8 = blind(74);
+    const Run k = Play(g7, on3, n), l = Play(g8, off3, n);
+    Show("a later start that costs what the stamps do not show", k, from, n);
+    Show("... with the frames started as before", l, from, n);
+    Lines(k, "the GPU's side in it", 3);
+    int in = 0;
+    for (int i = from; i < n; ++i) in += k.f[i].more > 0;
+    Ok(k.Count("the GPU's side in it") >= 2 && k.Count("the GPU's side in it") <= 8, "the check's verdict went to the GPU's side %d times", k.Count("the GPU's side in it"));
+    Ok(on3.p.chk.shortMs == 0 && on3.p.chk.fails == 0 && on3.p.chk.state != lowlat::Check::Off && k.Mean(0, n, &Frame::cut) == 0,
+       "the wait itself: cut by %.1f ms at the end and by %.3f ms in the mean of all frames, %d times off", on3.p.chk.shortMs, k.Mean(0, n, &Frame::cut),
+       on3.p.chk.fails);
+    Ok(in * 2 < n - from, "%d of %d frames started later for the GPU's side in the second half", in, n - from);
+    Ok(k.Mean(from, n, &Frame::gpuInterval) < l.Mean(from, n, &Frame::gpuInterval) * 1.03, "a frame takes %.3f ms there with it and %.3f ms without",
+       k.Mean(from, n, &Frame::gpuInterval), l.Mean(from, n, &Frame::gpuInterval));
+    Ok(k.Mean(from, n, &Frame::gpuLat) < l.Mean(from, n, &Frame::gpuLat) + 1.5, "start -> GPU done is %.2f ms there with it and %.2f ms without",
+       k.Mean(from, n, &Frame::gpuLat), l.Mean(from, n, &Frame::gpuLat));
+}
+
 int main()
 {
 #ifdef PACE_TEST_BEFORE
@@ -982,6 +1193,7 @@ int main()
     MarginStays();
     InsidePresent();
     DisplayRate();
+    GpuSide();
     if (g_fails) printf("pace_test: %d of %d checks FAILED\n", g_fails, g_checks);
     else printf("pace_test: all %d checks passed\n", g_checks);
 #endif

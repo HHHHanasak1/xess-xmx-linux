@@ -110,10 +110,13 @@ void ScWaited(const char* what, const LARGE_INTEGER& t0)
         XLog("the game's %s waited %.1f ms in the swap chain (for XeSS-FG's presentation thread)", what, ms);
 }
 
-// the thread inside the proxy's Present (one at a time presents to a swap chain): the proxy's Present1 may call its
-// own Present, and the proxy may ask the swap chain itself in there; those calls pass through
-volatile DWORD g_presentTid;
+// the thread inside the proxy's Present (g_presentTid; one at a time presents to a swap chain): the proxy's Present1
+// may call its own Present, and the proxy may ask the swap chain itself in there; those calls pass through
 inline bool InPresent() { return g_presentTid == GetCurrentThreadId(); }
+
+// The GPU's side of the low latency (GpuSide.cpp) takes its times around the game's own Present of a swap chain that
+// no wrapper owns, while frame generation runs
+inline bool GpuSideOn(void* sc) { return g_gpuSide && g_capAuto && g_fgState == 1 && !ScOwned(sc); }
 
 // IGDEXT_XEFG_ASYNC=1: while frame generation runs, the game's Present hands the frame to a thread of the
 // shim, which calls the proxy's Present (where XeSS-FG holds the frame for its pacing), and returns at once; the next
@@ -226,9 +229,12 @@ HRESULT STDMETHODCALLTYPE Hook_ScPresent(IDXGISwapChain* sc, UINT sync, UINT fla
     const bool outer = !InPresent();
     HRESULT ahr;
     if (outer && AsyncPresent(sc, sync, flags, nullptr, false, &ahr)) return ahr;
+    const bool gpu = outer && !(flags & DXGI_PRESENT_TEST) && GpuSideOn(sc);
     if (outer) { AnswersTake(sc); g_presentTid = GetCurrentThreadId(); }
+    if (gpu) GpuSidePresentBegin();
     const HRESULT hr = ((PFN_ScPresent) g_scOrig[SC_PRESENT])(sc, sync, flags);
     if (outer) g_presentTid = 0;
+    if (gpu) GpuSidePresentEnd(SUCCEEDED(hr));
     return hr;
 }
 
@@ -237,9 +243,12 @@ HRESULT STDMETHODCALLTYPE Hook_ScPresent1(IDXGISwapChain* sc, UINT sync, UINT fl
     const bool outer = !InPresent();
     HRESULT ahr;
     if (outer && AsyncPresent(sc, sync, flags, pp, true, &ahr)) return ahr;
+    const bool gpu = outer && !(flags & DXGI_PRESENT_TEST) && GpuSideOn(sc);
     if (outer) { AnswersTake(sc); g_presentTid = GetCurrentThreadId(); }
+    if (gpu) GpuSidePresentBegin();
     const HRESULT hr = ((PFN_ScPresent1) g_scOrig[SC_PRESENT1])(sc, sync, flags, pp);
     if (outer) g_presentTid = 0;
+    if (gpu) GpuSidePresentEnd(SUCCEEDED(hr));
     return hr;
 }
 
@@ -336,7 +345,7 @@ HRESULT STDMETHODCALLTYPE Hook_ScResize1(IDXGISwapChain* sc, UINT n, UINT w, UIN
 // comes with a fresh one)
 void ProxyHook(IUnknown* unk)
 {
-    if (!unk || ((!g_capAuto || !g_polls) && !g_xefgAsync)) return;
+    if (!unk || ((!g_capAuto || (!g_polls && !g_gpuSide)) && !g_xefgAsync)) return;
     IDXGISwapChain3* sc = nullptr;
     if (FAILED(unk->QueryInterface(__uuidof(IDXGISwapChain3), (void**) &sc)) || !sc) return;
     void** vt = *(void***) sc;

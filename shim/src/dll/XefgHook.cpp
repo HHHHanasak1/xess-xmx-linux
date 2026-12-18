@@ -275,6 +275,7 @@ static int32_t Hook_XefgInit(void* ctx, void* queue, const void* params)
     __try { r = g_fgInit(ctx, queue, params); }
     __finally { SwapChainAfter(); }   // also when the call is left by an exception: the frame latency never stays
     XefgInitAfter(ctx, r);
+    if (r == 0 && g_gpuSide && !FromPackageFg(_ReturnAddress())) GpuSideQueue(queue);
     return r;
 }
 // xefgSwapChainD3D12InitFromSwapChainDesc(ctx, hWnd, desc, fullscreenDesc, queue, dxgiFactory, params)
@@ -288,6 +289,7 @@ static int32_t Hook_XefgInitDesc(void* ctx, HWND wnd, const void* desc, const vo
     __try { r = g_fgInitDescFn(ctx, wnd, desc, fsDesc, queue, factory, params); }
     __finally { SwapChainAfter(); }
     XefgInitAfter(ctx, r);
+    if (r == 0 && g_gpuSide && !FromPackageFg(_ReturnAddress())) GpuSideQueue(queue);
     return r;
 }
 

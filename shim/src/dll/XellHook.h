@@ -70,7 +70,25 @@ static HMODULE SelfModule(DWORD flags)
 
 // XefgAnswers.cpp: a game's questions to XeSS-FG's swap chain
 inline void** volatile g_scVt;          // the virtual table the hooks are in
+inline volatile DWORD g_presentTid;     // the thread inside the proxy's Present (0: none)
 void ProxyHook(IUnknown* unk);
+
+// GpuSide.cpp: the GPU's side of the frames of a game's own XeSS-FG (IGDEXT_XELL_GPU, off unless set): when the GPU
+// has finished a frame's work on the game's queue, and when the next work reached that queue
+inline int g_gpuSide = 0;               // 0 off, 1 the low latency's wait follows it, 2 measured and logged only
+void GpuSideQueue(void* queue);         // XeSS-FG is initialized with this D3D12 queue (the game's)
+void GpuSidePresentBegin();             // the game's thread enters the proxy's Present (g_presentTid is set) ...
+void GpuSidePresentEnd(bool ok);        // ... and is back from it
+// One finished frame, times in ms. start: its first work reached the queue this long before the GPU had finished the
+// frame before (negative: after it, the GPU idled). end: XeSS-FG's work of the frame (its first submission inside
+// Present) reached the queue this long before the GPU had finished the game's own work of the frame (negative: after).
+// gpu: the GPU's time for the frame, from its first work or from when the GPU got free for it. after: the end of its
+// Present -> the GPU has finished it. turn: the GPU had finished the game's own work this long before the Present
+// returned (negative: after).
+struct GpuSideFrame { double start, end, gpu, after, turn; };
+bool GpuSideNext(GpuSideFrame* f);      // the next finished frame, each once, oldest first; false: none
+struct GpuStamps;                       // AutoPace.h
+int GpuSideStamps(GpuStamps* out, int max);   // the newest Presents with their stamps as they are now, oldest first
 
 // HookUtil.cpp
 bool PatchThunk(void* thunk, void* hook, void** orig, const char* name);
