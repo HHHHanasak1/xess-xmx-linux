@@ -26,7 +26,7 @@ If the game still runs XeSS on DP4a or sees no Intel GPU, see [troubleshooting.m
 |---|---|---|---|
 | Wuthering Waves | XeSS SR, XeSS-FG | None | Arc B390 |
 | Cyberpunk 2077 (2.31) | XeSS SR, XeSS-FG | `XESS=auto`, `XESS_FG=<n>` | Arc B390 |
-| Forza Horizon 6 | XeSS SR, XeSS-FG from FSR upscaling | `XESS=auto XESS_FG=<n>` | Arc B390 |
+| Forza Horizon 6 | XeSS SR, XeSS-FG from FSR upscaling | `XESS=auto XESS_FG=<n>`; at 4x also `ANV_QUEUE_OVERRIDE=`, for 7 ms less latency ([launch-options.md](launch-options.md#when-something-does-not-work)) | Arc B390 |
 | CONTROL Resonant | XeSS SR, XeSS-FG from FSR | `XESS=auto` | Arc B390 |
 | Resident Evil Requiem | XeSS-FG from FSR (XeSS SR too with `FSR=xess`) | `FSR=xess` or `FSR_FG=xess` | Arc B390 |
 | Resident Evil 4 (2023) | XeSS-FG from optical flow | `OFLOW_FG=1` | Arc B390 |

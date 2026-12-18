@@ -386,9 +386,12 @@ anvbin_kernel(const struct anvbin *t, const struct anvbin_kernel *kc, struct anv
    /* binding table: BTI bti[k] = the entry of (set, binding k); BTI 0 and the gaps = the null surface, or where
     * its id is not measured, the kernel's first surface (those slots are never accessed) */
    unsigned top = 1;
-   for (unsigned k = 0; k < nsurf; k++)
-      if (xmx_rd32(h + XMX_H_BTI + 4 * k) + 1 > top)
-         top = xmx_rd32(h + XMX_H_BTI + 4 * k) + 1;
+   if (nsurf <= 24)   /* the header has room for 24 BTIs: the count is checked before they are read */
+      for (unsigned k = 0; k < nsurf; k++) {
+         const uint32_t bti = xmx_rd32(h + XMX_H_BTI + 4 * k);
+         if (bti >= top)
+            top = bti < 240 ? bti + 1 : 241;
+      }
    if (nsurf > 24 || top > 240) {
       snprintf(err, errlen, "binding table out of range (%u surfaces, top %u)", nsurf, top);
       return false;

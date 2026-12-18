@@ -1,5 +1,7 @@
 /* test_fsr.c - src/fsr.c (XMX_LAYER_FSR) without a driver:
  *   switch    the variable's values, and what it means for which Vulkan engine while it is unset (XFSR_DEFAULT_VKD3D)
+ *   driver    the drivers the unset switch acts on: driverInfo strings, and the package's drivers told by their
+ *             folders in made-up packages (links included)
  *   rule      xfsr_rate_is_1x1 against every value the primitive's and the attachment's rate can have
  *   spv       xfsr_spv_flags on hand-made modules and, with a folder, on glslang's (tests/fsr_*.vert, .geom, .frag,
  *             ph.comp)
@@ -16,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1656,6 +1659,124 @@ test_switch(const char *self)
    check_env(self, "cs", "0 0 cs on: 0 0 0 0 0 0");
 }
 
+/* ---- the driver: where the unset switch means fixed ---- */
+static void
+test_driver(void)
+{
+   static const struct {
+      const char *info;
+      bool any, pkg;   /* xfsr_driver_known for a driver of any place / for one of the package's drivers */
+   } t[] = {
+      /* the drivers an Arc B390 was measured with: SteamOS's Mesa, where brw compiles every shader */
+      { "Mesa 26.1.2 (git-18b3910ac0)", true, true },
+      /* Mesa 26.3.2 as released, which hangs the GPU at the fixed rate */
+      { "Mesa 26.3.2", false, true },
+      /* the package's stock, stock with 0011, perf and patched builds: a distribution's build from git looks the
+       * same, and the perf build's name does not make a driver the package's either */
+      { "Mesa 26.3.2 (git-2f413fd541)", false, true },
+      { "Mesa 26.3.2 (git-14817c6cb1)", false, true },
+      { "Mesa 26.3.2 (git-d67a8facbc) xess-xmx-perf", false, true },
+      { "Mesa 26.3.2 (git-eaf29a4847)", false, true },
+      /* the package's from 26.3.2 on only: a 26.3.1 build of an older release may lack 0010 */
+      { "Mesa 26.3.1 (git-0123456789)", false, false },
+      { "Mesa 26.3.0-rc3 (git-0123456789)", false, false },
+      { "Mesa 26.3.3", false, true },   /* no release with Mesa's own fix is in the table yet */
+      { "Mesa 27.0.0-devel (git-3c83f865bf)", false, true },
+      { "Mesa 26.10.0", false, true },
+      { "Mesa 26.1.0-rc1", true, true },
+      { "Mesa 26.2.8", false, false },
+      { "Mesa 26.1", false, false },
+      { "Mesa  26.1.2", false, false },
+      { "mesa 26.1.2", false, false },
+      { "26.1.2", false, false },
+      { "", false, false },
+   };
+   for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+      checks += 2;
+      if (xfsr_driver_known(t[i].info, false) != t[i].any || xfsr_driver_known(t[i].info, true) != t[i].pkg) {
+         fails++;
+         printf("FAIL xfsr_driver_known(\"%s\"): %d %d, expected %d %d\n", t[i].info,
+                xfsr_driver_known(t[i].info, false), xfsr_driver_known(t[i].info, true), t[i].any, t[i].pkg);
+      }
+   }
+   CHECK(!xfsr_driver_known(NULL, false) && !xfsr_driver_known(NULL, true));
+}
+
+/* under the folder r: a folder (a name ending in '/'), an empty file, or a symbolic link to "to" */
+static void
+mkent(const char *r, const char *name, const char *to)
+{
+   char p[600];
+   snprintf(p, sizeof(p), "%s/%s", r, name);
+   if (to) {
+      CHECK(symlink(to, p) == 0);
+   } else if (name[strlen(name) - 1] == '/') {
+      CHECK(mkdir(p, 0755) == 0);
+   } else {
+      FILE *f = fopen(p, "w");
+      CHECK(f != NULL);
+      if (f)
+         fclose(f);
+   }
+}
+
+static bool
+pkg_driver(const char *r, const char *driver, const char *layer)
+{
+   char d[600], l[600];
+   snprintf(d, sizeof(d), "%s/%s", r, driver);
+   snprintf(l, sizeof(l), "%s/%s", r, layer);
+   return xfsr_package_driver(d, l);
+}
+
+/* xfsr_package_driver on made-up packages in a temporary folder */
+static void
+test_package(void)
+{
+   char r[] = "/tmp/test_fsr.XXXXXX", p[600];
+   if (!mkdtemp(r)) {
+      CHECK(!"mkdtemp");
+      return;
+   }
+   static const char *const tree[] = {
+      "pkg/", "pkg/layer/", "pkg/layer/libVkLayer_xess_xmx.so", "pkg/lib/", "pkg/lib/libvulkan_intel.so",
+      "pkg/lib/mesa-stock-26.3.2/", "pkg/lib/mesa-stock-26.3.2/libvulkan_intel.so", "pkg/lib/bundled/",
+      "pkg/lib/bundled/libvulkan_intel.so", "other/", "other/layer/", "other/layer/libVkLayer_xess_xmx.so",
+      "other/lib/", "other/lib/mesa-stock-26.3.2/", "other/lib/mesa-stock-26.3.2/libvulkan_intel.so",
+      "copy/", "copy/layer/", "copy/layer/libVkLayer_xess_xmx.so", "host/", "elsewhere/",
+      "elsewhere/libvulkan_intel.so", "libVkLayer_xess_xmx.so",
+   };
+   for (size_t i = 0; i < sizeof(tree) / sizeof(tree[0]); i++)
+      mkent(r, tree[i], NULL);
+   mkent(r, "alias", "pkg");                /* the package through a link to its folder */
+   mkent(r, "copy/lib", "../pkg/lib");      /* a layer built elsewhere, next to a link to the package's lib/ */
+   snprintf(p, sizeof(p), "%s/pkg/lib/mesa-stock-26.3.2/libvulkan_intel.so", r);
+   mkent(r, "host/libvulkan_intel.so", p);  /* a container's link to the host's file */
+   snprintf(p, sizeof(p), "%s/elsewhere", r);
+   mkent(r, "pkg/lib/mesa-linked", p);      /* a driver folder of the package that is a link to another place */
+   const char *L = "pkg/layer/libVkLayer_xess_xmx.so";
+   CHECK(pkg_driver(r, "pkg/lib/mesa-stock-26.3.2/libvulkan_intel.so", L));
+   CHECK(pkg_driver(r, "alias/lib/mesa-stock-26.3.2/libvulkan_intel.so", L));
+   CHECK(pkg_driver(r, "pkg/lib/mesa-stock-26.3.2/libvulkan_intel.so", "alias/layer/libVkLayer_xess_xmx.so"));
+   CHECK(pkg_driver(r, "pkg/lib/mesa-stock-26.3.2/libvulkan_intel.so", "copy/layer/libVkLayer_xess_xmx.so"));
+   CHECK(pkg_driver(r, "host/libvulkan_intel.so", L));
+   CHECK(pkg_driver(r, "pkg/lib/mesa-linked/libvulkan_intel.so", L));
+   CHECK(pkg_driver(r, "pkg/lib/mesa-26.3.2/libvulkan_intel.so", L));   /* removed after it was loaded */
+   /* not the package's: its ICD itself, a file outside a mesa-* folder, another package's driver or layer, a file
+    * elsewhere, a layer outside a package or not there */
+   CHECK(!pkg_driver(r, "pkg/lib/libvulkan_intel.so", L));
+   CHECK(!pkg_driver(r, "pkg/lib/bundled/libvulkan_intel.so", L));
+   CHECK(!pkg_driver(r, "other/lib/mesa-stock-26.3.2/libvulkan_intel.so", L));
+   CHECK(!pkg_driver(r, "pkg/lib/mesa-stock-26.3.2/libvulkan_intel.so", "other/layer/libVkLayer_xess_xmx.so"));
+   CHECK(!pkg_driver(r, "elsewhere/libvulkan_intel.so", L));
+   CHECK(!pkg_driver(r, "pkg/lib/mesa-stock-26.3.2/libvulkan_intel.so", "libVkLayer_xess_xmx.so"));
+   CHECK(!pkg_driver(r, "pkg/lib/mesa-stock-26.3.2/libvulkan_intel.so", "pkg/layer/missing.so"));
+   CHECK(!xfsr_package_driver(NULL, "x") && !xfsr_package_driver("x", NULL));
+   CHECK(!xfsr_package_driver("libvulkan_intel.so", "libVkLayer_xess_xmx.so"));
+   snprintf(p, sizeof(p), "rm -rf '%s'", r);
+   CHECK(system(p) == 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1666,6 +1787,8 @@ main(int argc, char **argv)
       return 0;
    }
    test_switch(argv[0]);
+   test_driver();
+   test_package();
    /* the variable is read once: "fixed" */
    setenv("XMX_LAYER_FSR", "fixed", 1);
    CHECK(xfsr_fixed() && !xfsr_env_bad() && !xfsr_env_unset() && xfsr_wanted("fsrtest") && xfsr_wanted(NULL));

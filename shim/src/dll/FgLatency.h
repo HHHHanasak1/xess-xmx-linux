@@ -80,15 +80,22 @@
 //     frame generation): a frame's Presents and two more return without waiting for the GPU. With 3 images the
 //     submitting thread still waits for an image, so up to (frame latency - 1) Presents, and the game's work
 //     between them, can stand in front of vkQueuePresentKHR, where neither the shim's latency figure nor a
-//     measurement at vkQueuePresentKHR sees them (by reading; not measured). In FIFO the frame latency is the
-//     length of the display's queue: 5 unshown Presents instead of 2 at 4x, up to 3 refresh intervals more
-//     wherever the frame rate reaches the limit (by reading; not measured). And Present no longer waits for the
-//     GPU, which the low latency's wait used to lean on (measured; AutoPace.h).
+//     measurement at vkQueuePresentKHR sees them (by reading, with 3 images; with the default 5 a Present stood
+//     0.6 ms there, above). In FIFO the frame latency could, by reading, be the length of the display's queue:
+//     5 unshown Presents instead of 2 at 4x, up to 3 refresh intervals more. Measured 2026-12-15 with SteamOS's
+//     frame limiter, which makes it FIFO: Cyberpunk 2077 at 4x, limit 144 on a 144 Hz VRR panel, 5 images, an
+//     implicit layer above gamescope's WSI layer. With frame latency 6 no more than 2 Presents were unshown when
+//     vkd3d-proton called vkQueuePresentKHR (2.00 on average; 1.78 with 3), and an image was shown 20.8 ms after
+//     that call on average, against 18.7 ms with 3 (p50 20.6 against 20.1 ms): 2 ms, not 3 refresh intervals. The
+//     game's Present waited 1 ms of every second with 6 and 721 ms with 3; with 6 the vkQueuePresentKHR calls came
+//     one per refresh (7.0 ms apart, p50), with 3 in pairs (0.9 and 14.0 ms, p10 and p90); 141.4 against 141.1 fps.
+//     And Present no longer waits for the GPU, which the low latency's wait used to lean on (measured; AutoPace.h).
 // kAutomatic says which of the two the package does by itself: both. Either can be turned off, or given another
 // number, with its switch.
 // Not measured: 2x, 3x and more than 4x; a frame rate below the display's refresh rate; a swap chain that is
 // initialized for 4x while the game's menu is at 2x; frame generation switched off on such a swap chain; the low
-// latency off; the package's own frame generation DLL (ffxfg/); V-Sync or a frame limiter with either number.
+// latency off; the package's own frame generation DLL (ffxfg/); V-Sync in the game, and a frame limit below the
+// refresh rate, with either number.
 //
 // How vkd3d-proton gets them. XeSS-FG creates the D3D12 swap chain inside xefgSwapChainD3D12InitFromSwapChainDesc,
 // and inside xefgSwapChainD3D12InitFromSwapChain too, where it makes a new one in the place of the game's (Intel's
@@ -123,9 +130,10 @@ constexpr const char* kImagesSwitch = "IGDEXT_XEFG_SWAPCHAIN_IMAGES";    // auto
 //   AutoLatency   the frame latency, as IGDEXT_XEFG_LATENCY_FRAMES=auto
 //   AutoBoth      both; IGDEXT_XEFG_SWAPCHAIN_IMAGES=off and IGDEXT_XEFG_LATENCY_FRAMES=off turn each off
 // AutoBoth since 2026-12-08: it is the set that was measured as the best by day and at night (the table at the top),
-// and this shim was device-tested with both on. What it rests on a reading for, not on a measurement: with V-Sync
-// in the game or SteamOS's frame limiter (FIFO) the larger frame latency is a longer queue to the display
-// (the Presents per rendered frame + 1 unshown in place of 2), which IGDEXT_XEFG_LATENCY_FRAMES=off takes away.
+// and this shim was device-tested with both on. Under SteamOS's frame limiter (FIFO) the larger frame latency did
+// not make the queue to the display longer (2026-12-15, the frame latency at the top): 2 ms more to the display at
+// 4x, and the Presents more even. With V-Sync in the game it is not measured; by reading it can queue the Presents
+// per rendered frame + 1 unshown in place of 2, which IGDEXT_XEFG_LATENCY_FRAMES=off takes away.
 enum Automatic { AutoNothing, AutoImages, AutoLatency, AutoBoth };
 const Automatic kAutomatic = AutoBoth;
 

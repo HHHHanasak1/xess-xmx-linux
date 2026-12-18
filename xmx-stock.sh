@@ -21,11 +21,15 @@
 #   force_vk_vendor, INTC_ALT_DRIVER_EXTENSIONS_PATH   install.sh's values, unless already set
 #   ANV_CM_KERNEL_DIR, ANV_CM_HELPER   left as they are: only the patched driver reads them, and the layer prefers
 #                     XMX_LAYER_HELPER
+#   XMX_LAYER_FSR     left as it is: unset, the layer turns its fixed shading rate on only for a driver it knows not
+#                     to hang the GPU with it (Mesa 26.3.0 to 26.3.2 as released do), and its log says which
 # XMX_STOCK_ICD=<json>[:<json>]: the Intel ICD(s) to use instead of the system's (e.g. a Mesa built by hand).
 # If the layer or a system Intel ICD is missing, the game starts unchanged (one line on stderr says why).
 PKG="$(cd "$(dirname "$0")" && pwd)"
 LAYER="$PKG/layer"
 say() { echo "xess-xmx: xmx-stock: $*" >&2; }
+# ':' separates the entries of VK_ADD_LAYER_PATH, which names the layer's folder
+case "$PKG" in *:*) say "the path of the package folder has a ':' in it ($PKG), which VK_ADD_LAYER_PATH cannot hold - the game starts unchanged (move the package to a folder without one)"; exec "$@" ;; esac
 # the loader's ICD folders (XMX_ICD_DIRS, a colon list, replaces them: tests only)
 ICDDIRS=(/usr/share/vulkan/icd.d /usr/local/share/vulkan/icd.d /etc/vulkan/icd.d "${XDG_DATA_HOME:-$HOME/.local/share}/vulkan/icd.d")
 [ -n "${XMX_ICD_DIRS:-}" ] && IFS=: read -r -a ICDDIRS <<< "$XMX_ICD_DIRS"
@@ -116,5 +120,8 @@ export INTC_ALT_DRIVER_EXTENSIONS_PATH="${INTC_ALT_DRIVER_EXTENSIONS_PATH:-C:\\w
 note=" (no compiler bundle in $XMX_IGC_DIR: kernels cannot be compiled until tools/get-igc.sh has run)"
 for f in "$XMX_IGC_DIR"/neo/bin/ocloc*; do [ -x "$f" ] && { note=""; break; }; done
 [ "$heap" = 1 ] && note="$note; XESS_HEAP=1: vkd3d-proton in its descriptor heap mode"
-say "driver ${stock[0]}${XMX_STOCK_ICD:+ (XMX_STOCK_ICD)}, layer VK_LAYER_XESS_xmx from $LAYER$note"
+# the fixed shading rate: the layer decides an unset XMX_LAYER_FSR by the driver it finds, not this script
+fsr="XMX_LAYER_FSR unset: the layer's fixed shading rate only if it knows this driver to be safe with it (its log's modes: line)"
+[ -n "${XMX_LAYER_FSR:-}" ] && fsr="XMX_LAYER_FSR=$XMX_LAYER_FSR"
+say "driver ${stock[0]}${XMX_STOCK_ICD:+ (XMX_STOCK_ICD)}, layer VK_LAYER_XESS_xmx from $LAYER, $fsr$note"
 exec "$@"

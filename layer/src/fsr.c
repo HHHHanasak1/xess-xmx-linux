@@ -4,9 +4,11 @@
 
 #include "engine.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <threads.h>
 
 #define LIB_VI VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT
@@ -58,6 +60,83 @@ xfsr_env_bad(void)
 {
    call_once(&env_once, env_init);
    return env_bad;
+}
+
+/* ---- the driver (fsr.h) ----
+ * Mesa versions whose every build the unset switch acts on: the text after "Mesa " in driverInfo, then its end or a
+ * blank (a text that ends in '.' takes every version it begins). In 26.1 Jay's code is there, but nothing turns it on
+ * (process_intel_debug_variable does not read INTEL_JAY), and brw sends every render target write with SENDC; SteamOS's
+ * 26.1.2 ran the measurements with the mode. Jay compiles by default from 26.3.0 on (Xe2, Xe3). To add a release with
+ * Mesa's own fix (dc4d2685f2a, the half of 0010 in jay_emit_eot, with which a 26.3.2 build ran the Wukong benchmark
+ * through): check that the release has the commit, then add its version, e.g. "26.3.3". */
+static const char *const known_any[] = {
+   "26.1.",
+};
+/* the package's own drivers from this version on: every build of the package's recipes from Mesa 26.3.2 on carries
+ * patches/mesa-26.3/0010 (.github/workflows/build.yml), not every 26.3.1 build did */
+static const unsigned known_package[3] = { 26, 3, 2 };
+
+bool
+xfsr_driver_known(const char *driver_info, bool package)
+{
+   if (!driver_info || strncmp(driver_info, "Mesa ", 5))
+      return false;
+   const char *v = driver_info + 5;
+   for (size_t i = 0; i < sizeof(known_any) / sizeof(known_any[0]); i++) {
+      const size_t n = strlen(known_any[i]);
+      if (!strncmp(v, known_any[i], n) && (known_any[i][n - 1] == '.' || !v[n] || v[n] == ' '))
+         return true;
+   }
+   unsigned x[3];
+   if (!package || sscanf(v, "%u.%u.%u", &x[0], &x[1], &x[2]) != 3)
+      return false;
+   for (int i = 0; i < 3; i++)
+      if (x[i] != known_package[i])
+         return x[i] > known_package[i];
+   return true;
+}
+
+/* <dir>/<name>/<file> -> <dir> in p, and <name> in *name; false if p does not have that shape */
+static bool
+up2(char *p, const char **name)
+{
+   char *s = strrchr(p, '/');
+   if (!s || s == p)
+      return false;
+   *s = 0;
+   s = strrchr(p, '/');
+   if (!s)
+      return false;
+   *name = s + 1;
+   *s = 0;
+   return true;
+}
+
+static bool
+same_folder(const char *a, const char *b)
+{
+   struct stat x, y;
+   return !stat(a, &x) && !stat(b, &y) && S_ISDIR(x.st_mode) && x.st_dev == y.st_dev && x.st_ino == y.st_ino;
+}
+
+bool
+xfsr_package_driver(const char *driver, const char *layer)
+{
+   char lib[PATH_MAX + 8], p[PATH_MAX];
+   const char *name;
+   /* <package>/layer/<file> -> <package>/lib (up2 took at least as many characters as "/lib" has) */
+   if (!driver || !layer || !realpath(layer, lib) || !up2(lib, &name))
+      return false;
+   strcat(lib, "/lib");
+   /* <package>/lib/mesa-<build>/<file>: the driver's file with its links resolved (a container's link to the host's
+    * file), or the path it was loaded by (a folder mesa-<build> that is a link to another place) */
+   for (int i = 0; i < 2; i++) {
+      if (i ? snprintf(p, sizeof(p), "%s", driver) >= (int)sizeof(p) : !realpath(driver, p))
+         continue;
+      if (up2(p, &name) && !strncmp(name, "mesa-", 5) && same_folder(p, lib))
+         return true;
+   }
+   return false;
 }
 
 /* ---- the rule ----
@@ -231,6 +310,7 @@ xfsr_reason_name(enum xfsr_reason r)
       [XFSR_R_XFB] = "transform feedback",
       [XFSR_R_PART] = "part left as made",
       [XFSR_R_MEMORY] = "out of memory",
+      [XFSR_R_CAP] = "kept code at its cap",
    };
    return (unsigned)r < XFSR_R_N ? names[r] : "?";
 }

@@ -1,7 +1,7 @@
 #!/bin/bash
 # build.sh [out dir] - build the layer (Linux: gcc, glslangValidator, python3). VULKAN_HEADERS: a Vulkan-Headers
 # checkout whose include/ is used instead of the system headers. XMX_LAYER_TOOLS=1: the layer with the developer
-# tools, as the debug package has it (XMX_LAYER_PROF, XMX_LAYER_PACE, XMX_LAYER_FORCE_GRF, XMX_LAYER_DRAWPROF,
+# tools, as the debug package has it (XMX_LAYER_PROF, XMX_LAYER_FORCE_GRF, XMX_LAYER_DRAWPROF,
 # XMX_LAYER_MEMSTATS, XMX_LAYER_HEAP_LOG, XMX_LAYER_HEAP_DUMP; src/tools.h, docs/dev/debugging.md); without, they are
 # left out.
 set -eu
@@ -12,7 +12,7 @@ mkdir -p "$O/gen"
 INC=(-I"$O/gen")
 [ -n "${VULKAN_HEADERS:-}" ] && INC+=(-I"$VULKAN_HEADERS/include")
 if [ -n "${XMX_LAYER_TOOLS:-}" ] && [ "$XMX_LAYER_TOOLS" != 0 ]; then
-  TOOLS=(-DXMX_LAYER_TOOLS=1 "$S/prof.c" "$S/pace.c" "$S/drawprof.c" "$S/memstats.c" "$S/heaplog.c")
+  TOOLS=(-DXMX_LAYER_TOOLS=1 "$S/prof.c" "$S/drawprof.c" "$S/memstats.c" "$S/heaplog.c")
   WITH=" (with the developer tools)"
 else
   TOOLS=(-DXMX_LAYER_TOOLS=0); WITH=""
@@ -56,7 +56,7 @@ gcc -std=c11 -O2 -g -fPIC -shared -fvisibility=hidden -Wall -Wextra -Werror -Wno
   -Wno-unused-parameter -Wno-missing-field-initializers "${INC[@]}" \
   -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 -DBLAKE3_USE_NEON=0 \
   -o "$O/libVkLayer_xess_xmx.so" "$S/layer.c" "$S/placeholder.c" "$S/cmk.c" "$S/compile.c" "$S/prologue.c" \
-  "$S/anvbin.c" "$S/map.c" "$S/fsr.c" "$S/fill.c" "$S/submit.c" "${TOOLS[@]}" \
+  "$S/anvbin.c" "$S/map.c" "$S/fsr.c" "$S/fill.c" "$S/submit.c" "$S/pace.c" "${TOOLS[@]}" \
   "$B3/blake3.c" "$B3/blake3_dispatch.c" "$B3/blake3_portable.c" \
   -Wl,--no-undefined -lpthread
 cp "$L/VkLayer_xess_xmx.json" "$O/"

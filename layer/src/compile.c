@@ -75,17 +75,33 @@ xmx_mkdirs(const char *path)
    mkdir(tmp, 0755);
 }
 
+/* <XDG_CACHE_HOME or ~/.cache>/xess-xmx, as the patched driver's anv_cm_cache_base: a relative path counts as unset.
+ * False if neither is an absolute path: then there is no kernel cache and no compile log (not a shared folder such as
+ * /tmp/.cache, where another user could have put kernels or a link in place of the log). */
+static bool
+cache_base(char *buf, size_t len)
+{
+   const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+   if (xdg && xdg[0] == '/')
+      snprintf(buf, len, "%s/xess-xmx", xdg);
+   else if (home && home[0] == '/')
+      snprintf(buf, len, "%s/.cache/xess-xmx", home);
+   else
+      return false;
+   return true;
+}
+
 void
 xmx_compile_log(const char *fmt, ...)
 {
-   char path[600];
-   const char *log = getenv("CM_LOG"), *xdg = getenv("XDG_CACHE_HOME");
+   char path[600], base[540];
+   const char *log = getenv("CM_LOG");
    if (log && log[0])
       snprintf(path, sizeof(path), "%s", log);
-   else if (xdg && xdg[0])
-      snprintf(path, sizeof(path), "%s/xess-xmx/compile.log", xdg);
+   else if (cache_base(base, sizeof(base)))
+      snprintf(path, sizeof(path), "%s/compile.log", base);
    else
-      snprintf(path, sizeof(path), "%s/.cache/xess-xmx/compile.log", getenv("HOME") ? getenv("HOME") : "/tmp");
+      return;
    /* compiles run in parallel (see prefetch): one line at a time */
    static pthread_mutex_t lm = PTHREAD_MUTEX_INITIALIZER;
    pthread_mutex_lock(&lm);
@@ -119,15 +135,34 @@ helper_path(char *buf, size_t len)
    return true;
 }
 
-static uint32_t gen_value;
-static once_flag gen_once = ONCE_FLAG_INIT;
-static void
-gen_init(void)
+uint32_t
+xmx_script_hash(uint32_t h, const uint8_t *s, size_t n)
+{
+   uint32_t kept = 0;
+   for (size_t i = 0, e; i < n; i = e + 1) {
+      for (e = i; e < n && s[e] != '\n'; e++)
+         ;
+      size_t k = i;
+      while (k < e && (s[k] == ' ' || s[k] == '\t'))
+         k++;
+      if (k == e || s[k] == '#')
+         continue;   /* a blank line or a comment */
+      for (size_t j = i; j < e; j++)
+         h = (h ^ s[j]) * 16777619u;
+      h = (h ^ (uint8_t)'\n') * 16777619u;
+      kept += (uint32_t)(e - i + 1);
+   }
+   return (h ^ kept) * 16777619u;
+}
+
+uint32_t
+xmx_toolchain_gen_for(const char *helper_script)
 {
    uint32_t h = 2166136261u;
 #define MIX(byte) (h = (h ^ (uint8_t)(byte)) * 16777619u)
    char helper[600], dir[700];
-   if (helper_path(helper, sizeof(helper))) {
+   if (helper_script) {
+      snprintf(helper, sizeof(helper), "%s", helper_script);
       char *slash = strrchr(helper, '/');
       if (slash)
          *slash = 0;
@@ -146,14 +181,13 @@ gen_init(void)
          }
          closedir(d);
       }
+      /* the script's code: a change of its comments keeps the cached kernels (xmx_script_hash) */
       snprintf(dir, sizeof(dir), "%s/cm-compile.sh", helper);
       size_t size;
       uint8_t *data = read_file(dir, &size);
       if (data) {
-         for (size_t k = 0; k < size; k++)
-            MIX(data[k]);
+         h = xmx_script_hash(h, data, size);
          free(data);
-         h = (h ^ (uint32_t)size) * 16777619u;
       }
    }
    for (const char *c = XMX_PACKER_VERSION; *c; c++)
@@ -162,7 +196,16 @@ gen_init(void)
    for (const char *c = cmdev ? cmdev : ""; *c; c++)
       MIX(*c);
 #undef MIX
-   gen_value = h;
+   return h;
+}
+
+static uint32_t gen_value;
+static once_flag gen_once = ONCE_FLAG_INIT;
+static void
+gen_init(void)
+{
+   char helper[600];
+   gen_value = xmx_toolchain_gen_for(helper_path(helper, sizeof(helper)) ? helper : NULL);
 }
 
 uint32_t
@@ -172,14 +215,19 @@ xmx_toolchain_gen(void)
    return gen_value;
 }
 
-void
+bool
 xmx_cache_path(const struct xmx_dev_info *dev, const char *hash, char *dir, size_t dirlen, char *path, size_t pathlen)
 {
-   const char *xdg = getenv("XDG_CACHE_HOME");
-   if (xdg && xdg[0])
-      snprintf(dir, dirlen, "%s/xess-xmx/kernels", xdg);
-   else
-      snprintf(dir, dirlen, "%s/.cache/xess-xmx/kernels", getenv("HOME") ? getenv("HOME") : "/tmp");
+   char base[500];
+   if (!cache_base(base, sizeof(base))) {
+      static atomic_bool said;
+      if (!atomic_exchange(&said, true))
+         fprintf(stderr, "xess-xmx layer: neither XDG_CACHE_HOME nor HOME is an absolute path: no kernel cache, "
+                 "kernels cannot be compiled\n");
+      dir[0] = path[0] = 0;
+      return false;
+   }
+   snprintf(dir, dirlen, "%s/kernels", base);
    /* the GRF cap goes into the toolchain value as well as into the name */
    uint32_t tc = xmx_toolchain_gen();
    for (unsigned i = 0; i < 4; i++)
@@ -192,6 +240,7 @@ xmx_cache_path(const struct xmx_dev_info *dev, const char *hash, char *dir, size
       snprintf(grf + strlen(grf), sizeof(grf) - strlen(grf), "-bl");
    }
    snprintf(path, pathlen, "%s/%s_%04x_%s%s_%08x.cml", dir, hash, dev->pci_id, dev->gen ? dev->gen : "any", grf, tc);
+   return true;
 }
 
 static void
@@ -605,8 +654,7 @@ prefetch(const struct xmx_dev_info *dev, const char *sdir)
       hash[16] = 0;
       if (!hash_ok(hash))
          continue;
-      xmx_cache_path(dev, hash, cdir, sizeof(cdir), path, sizeof(path));
-      if (access(path, R_OK) == 0)
+      if (!xmx_cache_path(dev, hash, cdir, sizeof(cdir), path, sizeof(path)) || access(path, R_OK) == 0)
          continue;
       snprintf(opt, sizeof(opt), "%s/%s.opt", sdir, hash);
       if (access(opt, R_OK) != 0)
@@ -694,15 +742,16 @@ xmx_kernel_get(const struct xmx_dev_info *dev, const char *sdir, int id, const c
                uint8_t **img, size_t *n)
 {
    char cdir[512], path[700];
-   xmx_cache_path(dev, hash, cdir, sizeof(cdir), path, sizeof(path));
+   const bool cache = xmx_cache_path(dev, hash, cdir, sizeof(cdir), path, sizeof(path));
    struct xmx_cml m;
    int (*parse)(const uint8_t *, size_t, struct xmx_cml *) = dev->bindless ? xmx_cmlb_parse : xmx_cml_parse;
-   if ((*img = read_file(path, n)) && parse(*img, *n, &m))
+   *img = NULL;
+   if (cache && (*img = read_file(path, n)) && parse(*img, *n, &m))
       return true;
    free(*img);
    *img = NULL;
-   bool fresh;
-   if (compile_needed(dev, sdir, name, hash, cdir, path, id < 0, &fresh) && (*img = read_file(path, n)) &&
+   bool fresh = true;   /* no cache folder: nothing can be compiled, and the kernel is marked as the driver marks it */
+   if (cache && compile_needed(dev, sdir, name, hash, cdir, path, id < 0, &fresh) && (*img = read_file(path, n)) &&
        parse(*img, *n, &m))
       return true;
    free(*img);

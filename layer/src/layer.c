@@ -27,7 +27,9 @@
  * heap capture XMX_LAYER_HEAP_LOG).
  * Enabled with VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx (and VK_ADD_LAYER_PATH); log: XMX_LAYER_LOG=1 or a path. */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -125,8 +127,10 @@ static struct xmap trbufs, trimgs;
 /* XMX_LAYER_FSR=fixed (fsr.h): graphics pipeline with the dynamic shading rate (the application's handle) -> struct
  * xfsr_pipe, shader module with a graphics stage -> struct xfsr_mod, hash of a module's SPIR-V -> struct xfsr_code
  * (those with that hash); pipeline layout, and pipeline library, that a kept create info names -> struct xfsr_held;
- * pipeline layout, and pipeline library, created with allocation callbacks -> its device */
-static struct xmap fsr_pipes, fsr_mods, fsr_codes, fsr_layouts, fsr_libs, fsr_cb_layouts, fsr_cb_libs;
+ * pipeline layout, and pipeline library, created with allocation callbacks -> its device. fsr_pipes is looked up at
+ * every graphics bind, without a lock (struct xlmap). */
+static struct xlmap fsr_pipes = XLMAP_INIT;
+static struct xmap fsr_mods, fsr_codes, fsr_layouts, fsr_libs, fsr_cb_layouts, fsr_cb_libs;
 static mtx_t fsr_mtx;   /* the kept SPIR-V and the references of what is held */
 /* XMX_LAYER_FILL=cs (fill.h): buffer that a fill can be replaced for -> struct xfill_buf; query pool of pipeline
  * statistics that count compute shader invocations -> its device (fill_statpools: how many there are) */
@@ -140,7 +144,7 @@ maps_init(void)
    xmap_init(&set_layouts); xmap_init(&pipe_layouts); xmap_init(&pipelines); xmap_init(&cmdbufs);
    xmap_init(&cmdpools); xmap_init(&modhash); xmap_init(&dpipes); xmap_init(&poolfam);
    xmap_init(&trbufs); xmap_init(&trimgs);
-   xmap_init(&fsr_pipes); xmap_init(&fsr_mods); xmap_init(&fsr_codes); xmap_init(&fsr_layouts);
+   xmap_init(&fsr_mods); xmap_init(&fsr_codes); xmap_init(&fsr_layouts);
    xmap_init(&fsr_libs); xmap_init(&fsr_cb_layouts); xmap_init(&fsr_cb_libs);
    xmap_init(&fill_bufs); xmap_init(&fill_qpools);
    mtx_init(&fsr_mtx, mtx_plain);
@@ -582,7 +586,6 @@ struct xfsr_pipe {
    struct xfsr_held **held;         /* or the library itself: dyn is linked from it, and so is what links dyn */
 };
 
-static atomic_uint fsr_epoch;       /* bumped at every change of fsr_pipes: empties the threads' lookup caches */
 static atomic_uint fsr_gone;        /* bumped when a pipeline leaves fsr_pipes: command buffers look theirs up again */
 
 static uint64_t
@@ -596,7 +599,49 @@ fsr_hash(const uint32_t *w, size_t words)
    return h == 0 || h == ~(uint64_t)0 ? 1 : h;   /* not the map's two reserved keys */
 }
 
-/* the kept copy of a module's code, with a reference; NULL: not SPIR-V with a graphics stage, or no memory */
+/* XMX_LAYER_FSR_KEEP: the most memory in MiB kept for dynamic variants, the SPIR-V of shader modules and the copies of
+ * create infos (default 512: a benchmark run of Forza Horizon 6 keeps 246 MiB, and it grows with the number of
+ * pipelines a game creates). From there on no more code is kept, and new pipelines with the dynamic shading rate are left as the
+ * application made them ("kept code at its cap" in the log): the driver compiles their fragment shaders for coarse
+ * pixels, as without the layer. What is kept goes when the pipelines go, and below the cap new ones get fixed variants
+ * again. */
+static uint64_t
+fsr_keep_cap(void)
+{
+   static atomic_uint_fast64_t cap;   /* bytes + 1, 0 until read */
+   uint_fast64_t c = atomic_load_explicit(&cap, memory_order_relaxed);
+   if (!c) {
+      const char *s = getenv("XMX_LAYER_FSR_KEEP");
+      unsigned long long mib = 512;
+      char *end;
+      if (s && s[0] >= '0' && s[0] <= '9') {
+         const unsigned long long v = strtoull(s, &end, 10);
+         if (!*end && v <= 1048576)
+            mib = v;
+      }
+      c = ((uint_fast64_t)mib << 20) + 1;
+      atomic_store_explicit(&cap, c, memory_order_relaxed);
+   }
+   return c - 1;
+}
+
+/* true (and a line in the log the first time) when what is kept has reached the cap */
+static bool
+fsr_over_cap(void)
+{
+   const uint64_t kept = atomic_load_explicit(&xfsr_stats.code.bytes, memory_order_relaxed) +
+                         atomic_load_explicit(&xfsr_stats.saved.bytes, memory_order_relaxed);
+   if (kept < fsr_keep_cap())
+      return false;
+   static atomic_flag said = ATOMIC_FLAG_INIT;
+   if (!atomic_flag_test_and_set(&said))
+      xlog("fsr: what is kept for dynamic variants has reached %.1f MiB (XMX_LAYER_FSR_KEEP, default 512): from now "
+           "on, pipelines with the dynamic shading rate are left as the application makes them", kept / 1048576.0);
+   return true;
+}
+
+/* the kept copy of a module's code, with a reference; NULL: not SPIR-V with a graphics stage, no memory, or new code
+ * over the cap */
 static struct xfsr_code *
 fsr_code_get(const uint32_t *code, size_t bytes)
 {
@@ -609,7 +654,7 @@ fsr_code_get(const uint32_t *code, size_t bytes)
    struct xfsr_code *const head = xmap_get(&fsr_codes, h), *c = head;
    while (c && (c->size != words * 4 || memcmp(c->code, code, words * 4)))
       c = c->next;
-   if (!c && (c = malloc(sizeof(*c) + words * 4))) {
+   if (!c && !fsr_over_cap() && (c = malloc(sizeof(*c) + words * 4))) {
       c->next = head;
       c->hash = h;
       c->refs = 0;
@@ -886,22 +931,12 @@ fsr_get_dyn(struct xdevice *d, struct xfsr_pipe *e)
    return p;
 }
 
-/* The entry of a pipeline (NULL: none, the pipeline has a static rate), on every graphics bind: each recording
- * thread keeps its last lookups, as kernel_of does. */
-#define FSR_CACHE 8
-static _Thread_local struct { VkPipeline p; struct xfsr_pipe *e; unsigned epoch; } fsr_cache[FSR_CACHE];
+/* The entry of a pipeline (NULL: none, the pipeline has a static rate), on every graphics bind: a lookup without a
+ * lock, so that recording threads do not wait for each other (struct xlmap). */
 static struct xfsr_pipe *
 fsr_of(VkPipeline p)
 {
-   const unsigned ep = atomic_load_explicit(&fsr_epoch, memory_order_acquire);
-   const unsigned s = (unsigned)((HKEY(p) * 0x9e3779b97f4a7c15ull) >> 61) & (FSR_CACHE - 1);
-   if (fsr_cache[s].p == p && fsr_cache[s].epoch == ep)
-      return fsr_cache[s].e;
-   struct xfsr_pipe *e = xmap_get(&fsr_pipes, HKEY(p));
-   fsr_cache[s].p = p;
-   fsr_cache[s].e = e;
-   fsr_cache[s].epoch = ep;
-   return e;
+   return xlmap_get(&fsr_pipes, HKEY(p));
 }
 
 /* what one create info of a vkCreateGraphicsPipelines call becomes */
@@ -957,6 +992,8 @@ fsr_plan_one(struct xdevice *d, const VkGraphicsPipelineCreateInfo *ci, const Vk
       why = XFSR_R_ALLOCATOR;
    if (why == XFSR_OK && pass)
       why = XFSR_R_PART;
+   if (why == XFSR_OK && fsr_over_cap())
+      why = XFSR_R_CAP;
    struct xfsr_saved *s = NULL;
    if (why == XFSR_OK || var) {
       enum xfsr_reason w = XFSR_OK;
@@ -1038,12 +1075,17 @@ fsr_plan_one(struct xdevice *d, const VkGraphicsPipelineCreateInfo *ci, const Vk
       return 1;
    }
    /* That cannot be done: a chained structure before the libraries whose size the layer does not know, or a variant
-    * the driver refused. The pipeline is linked from the fixed variants, as the application's create info says, so
-    * its rate is 1x1 whatever is set: for the layer a fixed variant without a dynamic one (counted and logged). */
+    * the driver refused. The pipeline is linked from the fixed variants, as the application's create info says
+    * (counted and logged). If they are all of its shading rate state, its rate is 1x1 whatever is set: for the layer
+    * a fixed variant without a dynamic one. If it has the dynamic rate as state of its own, or links a library left
+    * as made, that part takes the rate state: it stays a pipeline left as made, which gets the state the application
+    * sets (only the parts from the fixed variants shade at 1x1). */
    fsr_drop_libs(d, e);
    free(pl->relink);
    pl->relink = NULL;
    pl->stuck = true;
+   if (in.dyn_rate || pass)
+      return 0;
    e->kind = XFSR_PIPE_VAR;
    e->what = XFSR_FIXED_LINKED;
    e->prim = prim;
@@ -1076,12 +1118,12 @@ fsr_plan_done(struct xdevice *d, struct fsr_plan *pl, VkPipeline p)
          xlog("fsr: pipeline 0x%llx left as the application made it: %s", (unsigned long long)HKEY(p),
               xfsr_reason_name(pl->why));
       if (pl->stuck && atomic_fetch_add(&xfsr_stats.stuck, 1) < 16)
-         xlog("fsr: pipeline 0x%llx links fixed variants and could not be linked from their dynamic variants: it "
-              "shades at 1x1 whatever rate is set", (unsigned long long)HKEY(p));
+         xlog("fsr: pipeline 0x%llx links fixed variants and could not be linked from their dynamic variants: %s",
+              (unsigned long long)HKEY(p), e->kind == XFSR_PIPE_VAR ? "it shades at 1x1 whatever rate is set"
+              : "their parts shade at 1x1, the rest of it gets the rate state the application sets");
    }
-   struct xfsr_pipe *old = xmap_get(&fsr_pipes, HKEY(p));   /* a handle whose destruction the layer did not see */
-   xmap_put(&fsr_pipes, HKEY(p), e);
-   atomic_fetch_add(&fsr_epoch, 1);
+   /* old: the entry of a handle whose destruction the layer did not see */
+   struct xfsr_pipe *old = xlmap_put(&fsr_pipes, HKEY(p), e);
    if (old) {
       atomic_fetch_add(&fsr_gone, 1);
       fsr_pipe_unref(d, old);
@@ -1126,10 +1168,9 @@ static bool
 fsr_pipeline_gone(struct xdevice *d, VkPipeline p)
 {
    xmap_take(&fsr_cb_libs, HKEY(p));
-   struct xfsr_pipe *e = xmap_take(&fsr_pipes, HKEY(p));
+   struct xfsr_pipe *e = xlmap_take(&fsr_pipes, HKEY(p));
    if (!e)
       return fsr_held_gone(&fsr_libs, HKEY(p));
-   atomic_fetch_add(&fsr_epoch, 1);
    atomic_fetch_add(&fsr_gone, 1);
    fsr_pipe_unref(d, e);
    return false;
@@ -1570,11 +1611,15 @@ x_CreatePipelineLayout(VkDevice device, const VkPipelineLayoutCreateInfo *ci, co
    if (r || ci->setLayoutCount > 7 || ci->pushConstantRangeCount > 8)
       return r;
    struct xpipelayout *pl = calloc(1, sizeof(*pl));
+   if (!pl)
+      return r;
    pl->dev = d;
    pl->nsets = ci->setLayoutCount;
-   memcpy(pl->sets, ci->pSetLayouts, pl->nsets * sizeof(VkDescriptorSetLayout));
+   if (pl->nsets)   /* (the arrays may be NULL when their count is 0) */
+      memcpy(pl->sets, ci->pSetLayouts, pl->nsets * sizeof(VkDescriptorSetLayout));
    pl->npc = ci->pushConstantRangeCount;
-   memcpy(pl->pc, ci->pPushConstantRanges, pl->npc * sizeof(VkPushConstantRange));
+   if (pl->npc)
+      memcpy(pl->pc, ci->pPushConstantRanges, pl->npc * sizeof(VkPushConstantRange));
    for (uint32_t i = 0; i < pl->npc; i++)
       if (pl->pc[i].offset + pl->pc[i].size > pl->push_size)
          pl->push_size = pl->pc[i].offset + pl->pc[i].size;
@@ -4841,8 +4886,7 @@ fsr_device_gone(struct xdevice *d)
 {
    struct fsr_purge pp = { d, NULL, 0, 0 };
    fsr_log_stats(true);
-   xmap_take_if(&fsr_pipes, fsr_of_dev, fsr_collect, &pp);
-   atomic_fetch_add(&fsr_epoch, 1);
+   xlmap_take_if(&fsr_pipes, fsr_of_dev, fsr_collect, &pp);
    atomic_fetch_add(&fsr_gone, 1);
    for (unsigned i = 0; i < pp.n; i++)
       fsr_pipe_unref(d, pp.v[i]);
@@ -4968,8 +5012,7 @@ static void
 tools_hint(void)
 {
    static const char *const vars[] = {
-      "XMX_LAYER_PROF", "XMX_LAYER_PROF_SEC", "XMX_LAYER_PACE", "XMX_LAYER_PACE_IMAGES", "XMX_LAYER_PACE_K",
-      "XMX_LAYER_PACE_LOG", "XMX_LAYER_PACE_TRACE", "XMX_LAYER_FORCE_GRF", "XMX_LAYER_DRAWPROF",
+      "XMX_LAYER_PROF", "XMX_LAYER_PROF_SEC", "XMX_LAYER_FORCE_GRF", "XMX_LAYER_DRAWPROF",
       "XMX_LAYER_DRAWPROF_CMDS", "XMX_LAYER_DRAWPROF_CMDS_TRACE", "XMX_LAYER_DRAWPROF_SPV", "XMX_LAYER_DRAWPROF_TRACE",
       "XMX_LAYER_MEMSTATS", "XMX_LAYER_HEAP_LOG", "XMX_LAYER_HEAP_LOG_N", "XMX_LAYER_HEAP_LOG_DESC",
       "XMX_LAYER_HEAP_DUMP",
@@ -4977,7 +5020,7 @@ tools_hint(void)
    static atomic_flag said = ATOMIC_FLAG_INIT;
    if (XMX_LAYER_TOOLS)
       return;
-   char set[512] = "";   /* all 18 names and their separators are 388 characters */
+   char set[512] = "";   /* all 13 names and their separators are 289 characters */
    for (size_t i = 0; i < sizeof(vars) / sizeof(vars[0]); i++) {
       const char *e = getenv(vars[i]);
       if (e && *e && strcmp(e, "0"))
@@ -5010,7 +5053,8 @@ mode_default(char *out, size_t n, bool on, bool dflt_vkd3d, const char *on_value
  * unset / bad: the mode's variable is not set / has a value the layer does not know (that value); wanted: the mode
  * is to act for this application (the variable, or its default); refused: wanted, but it does nothing on this
  * device (the reason of the mode's own line); dflt_on: the default turns the mode on for vkd3d-proton; no_dflt: the
- * default does not act on this device (the patched driver: refused says so and names the switch). */
+ * default does not act on this device (the patched driver, and for XMX_LAYER_FSR a driver not known to be safe with
+ * it: refused says so and names the switch). */
 static void
 mode_why(char *out, size_t n, const char *var, bool unset, const char *bad, bool wanted, const char *refused,
          bool dflt_on, const char *engine, bool no_dflt)
@@ -5233,6 +5277,30 @@ sub_setup(struct xdevice *d, struct xinstance *in, VkPhysicalDevice phys)
         any ? ", XMX_LAYER_SUBMIT_BARRIER_ANY_DRIVER" : "", XSUB_NCMDS, XSUB_HEADER_VERSION);
 }
 
+/* XMX_LAYER_FSR unset: whether a device's driver is one the default acts on (fsr.h, xfsr_driver_known), from its
+ * driverInfo and whether its library is one of this package's drivers. The library is the one that holds a command of
+ * the device as the next element of the chain hands it out: a layer below this one with a function of its own for the
+ * command, or a library outside the package, makes the driver not the package's. what: the driver and its library,
+ * for the log. Another driver than Mesa's Intel one passes here: the mode's own condition turns it down. */
+static bool
+fsr_driver_known(struct xinstance *in, VkPhysicalDevice phys, VkDevice dev, PFN_vkGetDeviceProcAddr gdpa, char *what,
+                 size_t n)
+{
+   VkPhysicalDeviceDriverProperties drv = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+   VkPhysicalDeviceProperties2 q = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv };
+   in->GetPhysicalDeviceProperties2(phys, &q);
+   if (drv.driverID != VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA)
+      return true;
+   const PFN_vkVoidFunction f = gdpa(dev, "vkCmdSetLineWidth");
+   Dl_info lib, self;
+   const bool found = f && dladdr((void *)f, &lib) && lib.dli_fname;
+   const bool pkg = found && dladdr((void *)fsr_driver_known, &self) && self.dli_fname &&
+                    xfsr_package_driver(lib.dli_fname, self.dli_fname);
+   snprintf(what, n, "%s, %s%s", drv.driverInfo, found ? lib.dli_fname : "its library not found",
+            pkg ? ", the package's" : "");
+   return xfsr_driver_known(drv.driverInfo, pkg);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkAllocationCallbacks *alloc,
                VkDevice *out)
@@ -5290,9 +5358,48 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
       }
       ci.pNext = chain;
    }
+   /* XMX_LAYER_QUEUE_PRIORITY=low: the queues get the low global priority where the application asks for none.
+    * A compositor that has to draw the game's image itself (HDR, a scaled or a covered image under gamescope on
+    * this driver) is of the default priority like the game: gamescope 3.17.1 asks for realtime, ANV on xe has nothing
+    * above high, and gamescope falls back to the default. Its pass then waits for the time slices of the game's
+    * queues before the image can be shown. Under a game of low priority it goes first. */
+   VkDeviceQueueCreateInfo qcis[16];
+   VkDeviceQueueGlobalPriorityCreateInfoKHR qprio[16];
+   bool lowprio = false;
+   const char *qp = getenv("XMX_LAYER_QUEUE_PRIORITY");
+   const char *gpext = phys_has_ext(in, phys, "VK_KHR_global_priority") ? "VK_KHR_global_priority" :
+                       phys_has_ext(in, phys, "VK_EXT_global_priority") ? "VK_EXT_global_priority" : NULL;
+   if (qp && !strcmp(qp, "low") && gpext && ci.queueCreateInfoCount <= 16 && ci.enabledExtensionCount < 250) {
+      if (ci.ppEnabledExtensionNames != exts) {
+         memcpy(exts, ci.ppEnabledExtensionNames, ci.enabledExtensionCount * sizeof(char *));
+         ci.ppEnabledExtensionNames = exts;
+      }
+      if (!has_ext(&ci, "VK_KHR_global_priority") && !has_ext(&ci, "VK_EXT_global_priority"))
+         exts[ci.enabledExtensionCount++] = gpext;
+      uint32_t set = 0;
+      for (uint32_t i = 0; i < ci.queueCreateInfoCount; i++) {
+         qcis[i] = ci.pQueueCreateInfos[i];
+         bool has = false;
+         for (const VkBaseInStructure *s = qcis[i].pNext; s; s = s->pNext)
+            if (s->sType == VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR)
+               has = true;
+         if (has)
+            continue;
+         qprio[i] = (VkDeviceQueueGlobalPriorityCreateInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR, .pNext = qcis[i].pNext,
+            .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR };
+         qcis[i].pNext = &qprio[i];
+         set++;
+      }
+      ci.pQueueCreateInfos = qcis;
+      lowprio = set > 0;
+      xlog("XMX_LAYER_QUEUE_PRIORITY=low: the low global priority for the queues of %u of %u families", set,
+           ci.queueCreateInfoCount);
+   }
    VkResult r = create(phys, &ci, alloc, out);
-   if (r && want) {
-      xlog("device with pipeline binaries failed (%d), created without the layer's features", r);
+   if (r && (want || lowprio)) {
+      xlog("device with %s failed (%d), created without the layer's features",
+           want ? "pipeline binaries" : "queues of low priority", r);
       r = create(phys, ci_in, alloc, out);
       want = false;
    }
@@ -5417,7 +5524,12 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
       self_test(d);
       d->no_dflt = !xmx_default_acts(in->engine, d->L == &d->Lp);
    }
-   d->fsr_want = in->fsr_want && !(xfsr_env_unset() && d->no_dflt);
+   /* XMX_LAYER_FSR unset: fixed only on a driver known not to hang the GPU with it (fsr.h); on another, none of the
+    * mode's functions, as next to the patched driver */
+   char fsr_drv[PATH_MAX + 320] = "";   /* the driver and its library, for the mode's line */
+   const bool fsr_unsafe = in->fsr_want && xfsr_env_unset() && !d->no_dflt &&
+                           !fsr_driver_known(in, phys, *out, gdpa, fsr_drv, sizeof(fsr_drv));
+   d->fsr_want = in->fsr_want && !(xfsr_env_unset() && (d->no_dflt || fsr_unsafe));
    d->fill_want = in->fill_want && !(xfill_env_unset() && d->no_dflt);
    /* XMX_LAYER_FSR (fsr.h): fixed variants on Mesa's Intel driver, which decides at compile time whether a fragment
     * shader runs per coarse pixel, where the application uses the shading rate extension and draws with pipelines */
@@ -5435,6 +5547,8 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
       const char *why = NULL;
       if (xfsr_env_unset() && d->no_dflt) {
          why = XMX_WHY_PATCHED("XMX_LAYER_FSR=fixed");
+      } else if (fsr_unsafe) {
+         why = XFSR_WHY_DRIVER;
       } else if (!has_ext(ci_in, "VK_KHR_fragment_shading_rate")) {
          why = "the application does not enable VK_KHR_fragment_shading_rate";
       } else if (has_ext(ci_in, "VK_EXT_shader_object")) {
@@ -5458,9 +5572,10 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
       if (d->fsr)
          xlog("fsr: XMX_LAYER_FSR=fixed%s: pipelines with the dynamic fragment shading rate are created with a "
               "fixed 1x1 rate, and as the application made them once another rate can apply (%s, strict multiply "
-              "%d)", fsr_dflt, drv.driverInfo, d->fsr_strict);
+              "%d)", fsr_dflt, fsr_drv[0] ? fsr_drv : drv.driverInfo, d->fsr_strict);
       else
-         xlog("fsr: XMX_LAYER_FSR=fixed%s does nothing on this device: %s", fsr_dflt, why);
+         xlog("fsr: XMX_LAYER_FSR=fixed%s does nothing on this device: %s%s%s%s", fsr_dflt, why,
+              fsr_unsafe ? " (" : "", fsr_unsafe ? fsr_drv : "", fsr_unsafe ? ")" : "");
    } else if (xfsr_env_bad()) {
       xlog("fsr: XMX_LAYER_FSR=%s is neither fixed nor app: pipelines stay as the application makes them (app)",
            xfsr_env_bad());
@@ -5496,7 +5611,7 @@ x_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci_in, const VkA
    {
       char fw[320], lw[320], sw[320];
       mode_why(fw, sizeof(fw), "XMX_LAYER_FSR", xfsr_env_unset(), xfsr_env_bad(), in->fsr_want, d->fsr_why,
-               XFSR_DEFAULT_VKD3D, in->engine, d->no_dflt);
+               XFSR_DEFAULT_VKD3D, in->engine, d->no_dflt || fsr_unsafe);
       mode_why(lw, sizeof(lw), "XMX_LAYER_FILL", xfill_env_unset(), xfill_env_bad(), in->fill_want, d->fill_why,
                XFILL_DEFAULT_VKD3D, in->engine, d->no_dflt);
       /* (drop is for vkd3d-proton only: under another engine it is wanted, and refused, only when it is set) */

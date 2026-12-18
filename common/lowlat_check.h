@@ -63,7 +63,7 @@ struct Check
     double cutCost = 0;        // > 0: a wait that costs gets cutCost x that cost shorter (kLessMs at least), not by its length
     double cutMaxMs = 0;       // > 0: the most that one such cut takes
     double cutSumMs = 0;       // > 0: the most that all cuts together take (shortMs); past it the wait is off for a while
-    double regimeFrame = 0;    // > 0: a check is also due when the frame time is this share away from the last verdict's
+    double regimeFrame = 0;    // > 0: a check is also due when the frame time is this share beyond what the verdicts saw
 
     enum State { Run, B1, A, B2, Off };
     int state = Run;
@@ -82,7 +82,10 @@ struct Check
     double waitThen = -1;      // ... as it was at the last verdict
     double frameSlow = 0;      // the frame time, smoothed over some hundred frames (regimeFrame) ...
     int slowN = 0;             // ... and the frames it is of since a pause (it counts from kSlowFrames on)
-    double frameThen = 0;      // the frame time with the wait at the last verdict
+    double frameLo = 0, frameHi = 0;   // the frame times with the wait that the verdicts saw: the last one's, widened by
+                                       // those of the checks that the frame time asked for since (0: none yet)
+    bool byFrame = false;      // the check under way is one the frame time asked for ...
+    bool retry = false;        // ... and stays so when it is put off and started again
     double shortMs = 0;        // every frame starts this much earlier (what a wait that cost was shortened by)
     double idleSince = -1;     // shortened and not waiting since then (s)
     int fails = 0, kept = 0, putOff = 0, said = 0;
@@ -107,6 +110,7 @@ struct Check
             state = Run;
             nextAt = -1;   // due again at once, kFirstS after frames are steady again (Frame sets it)
         }
+        retry = false;
         frameMs = 0;
         frameSlow = 0;
         slowN = 0;
@@ -155,7 +159,7 @@ struct Check
         };
         const auto mean = [&]() { return (sum[0] + sum[1]) / kFrames; };
         switch (state) {
-        case Run:
+        case Run: {
             if (nextAt < 0)
                 nextAt = t + kFirstS;
             if (shortMs > 0 && waitSlow < kNoWaitMs) {
@@ -172,16 +176,24 @@ struct Check
             if (waitSlow < kNoWaitMs)
                 return true;   // nothing waits: nothing to check
             // due; or, kRegimeS after the last verdict at the earliest, the wait is another one than it was then, or
-            // (regimeFrame) the frame time is: the scene changed, and what the last check found may not hold any more
-            if (t >= nextAt || (waitThen >= 0 && t - lastAt > kRegimeS &&
-                                (std::abs(waitSlow - waitThen) > std::max(kRegimeMs, kRegime * waitThen) ||
-                                 (regimeFrame > 0 && frameThen > 0 && slowN >= kSlowFrames &&
-                                  std::abs(frameSlow - frameThen) > regimeFrame * frameThen)))) {
+            // (regimeFrame) the frame time is: the scene changed, and what the last check found may not hold any more.
+            // The frame time counts as another one when it is beyond all those the verdicts saw since the last check
+            // it did not ask for: a game that goes back and forth between two scenes has each checked once, not at
+            // every change
+            const bool due = t >= nextAt, later = waitThen >= 0 && t - lastAt > kRegimeS;
+            const bool waitMoved = later && std::abs(waitSlow - waitThen) > std::max(kRegimeMs, kRegime * waitThen);
+            const bool frameMoved = later && regimeFrame > 0 && frameHi > 0 && slowN >= kSlowFrames &&
+                                    (frameSlow > frameHi * (1 + regimeFrame) || frameSlow < frameLo * (1 - regimeFrame));
+            if (due || waitMoved || frameMoved) {
+                if (!retry)
+                    byFrame = !due && !waitMoved;
+                retry = false;
                 before = -1;
                 steadyN = 0;
                 begin(B1, 0);
             }
             return true;
+        }
         case B1:
             if (window()) {
                 const double h0 = sum[0] / (kFrames / 2), h1 = sum[1] / (kFrames - kFrames / 2);
@@ -190,6 +202,7 @@ struct Check
                     // the frame time is changing (or the wait has gone): later, without having taken the wait away
                     state = Run;
                     nextAt = t + kPutOffS;
+                    retry = true;
                     return true;
                 }
                 // steady in itself: it also has to agree with the windows right before it
@@ -242,17 +255,19 @@ private:
         lastAt = t;
         if (std::abs(b2 - b1) > kDrift * limit) {
             // the scene changed during the check: no verdict, again later (twice as long each time)
-            const double retry = std::min(kRetryS * (double)(1 << std::min(putOff, 8)), kRetryMaxS);
+            const double again = std::min(kRetryS * (double)(1 << std::min(putOff, 8)), kRetryMaxS);
             if (putOff++ < 3 && log)
                 log("low latency: the check of the wait is put off for %.0f s, the frame time is changing (%.2f ms, %.2f ms "
                     "without the wait, %.2f ms)",
-                    retry, b1, a, b2);
-            nextAt = t + retry;
+                    again, b1, a, b2);
+            nextAt = t + again;
+            retry = true;
             return true;
         }
         putOff = 0;
         waitThen = waited;
-        frameThen = with;
+        frameLo = byFrame && frameHi > 0 ? std::min(frameLo, with) : with;
+        frameHi = byFrame && frameHi > 0 ? std::max(frameHi, with) : with;
         if (waited < kNoWaitMs) {
             nextAt = t + kAgainS;
             return true;

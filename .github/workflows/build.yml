@@ -58,6 +58,8 @@ jobs:
   # install.sh, uninstall.sh, enable.sh / disable.sh, xmx-launch.sh, xmx-stock.sh, tools/switch-driver.sh,
   # tools/session-check.sh and tools/fsr-fg.sh in a sandbox: a made-up HOME and Steam tree, stand-ins for the binaries,
   # stub systemctl / vulkaninfo. No network, GPU or root; the Steam libraries must end as if nothing had been installed.
+  # Also paths with the characters systemd's files read specially (the runner's environment.d generator and
+  # systemd-analyze read what install.sh wrote), and tools/get-igc.sh against made-up GitHub releases.
   # tools/proton-hook.py, run as Proton runs it on made-up game folders: every launch line swaps what it swapped
   # before XESS=auto, XESS=auto swaps what the old line for that kind of game swaps, and the folders end as they were
   # tools/make-release.py on a made-up tree: each archive takes its own builds (regular or debug) only, and a binary of
@@ -135,12 +137,14 @@ jobs:
               echo "out/libVkLayer_xess_xmx.so has the developer tools ($s)"; exit 1
             fi
           done
-          # all five tools by their functions (drawprof, memstats, heaplog, pace, prof): the two texts above are in
-          # two of them only
-          tools() { nm "$1" | grep -c ' [tT] \(xdp\|xms\|xhl\|xpace\|xprof\)_' || true; }
+          # all four tools by their functions (drawprof, memstats, heaplog, prof): the two texts above are in two of
+          # them only
+          tools() { nm "$1" | grep -c ' [tT] \(xdp\|xms\|xhl\|xprof\)_' || true; }
           r=$(tools out/libVkLayer_xess_xmx.so); t=$(tools out-debug/libVkLayer_xess_xmx.so)
           echo "functions of the developer tools: $r in the regular layer, $t in the debug layer"
           [ "$r" = 0 ] && [ "$t" -gt 0 ]
+          # XMX_LAYER_PACE is in both
+          for so in out/libVkLayer_xess_xmx.so out-debug/libVkLayer_xess_xmx.so; do nm $so | grep -q ' [tT] xpace_create$'; done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: xmx-layer
@@ -158,7 +162,8 @@ jobs:
   # glibc >= 2.36 (the drivers need 2.38)
   deps:
     runs-on: ubuntu-latest
-    container: debian:bookworm
+    # by digest, as the mesa job's image (it says how to move it)
+    container: debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: build
@@ -198,7 +203,8 @@ jobs:
         shell: bash
         run: |
           for s in IGDEXT_XELL_PROBE IGDEXT_XELL_TELEMETRY IGDEXT_FAMILY IGDEXT_OPTIONS1 IGDEXT_OPTIONS2 IGDEXT_OPTIONS2_FG \
-                   IGDEXT_GTGEN IGDEXT_GTNAME IGDEXT_EUS IGDEXT_SKIP_SELFTEST igdext_dump; do
+                   IGDEXT_GTGEN IGDEXT_GTNAME IGDEXT_EUS IGDEXT_SKIP_SELFTEST IGDEXT_XELL_AB IGDEXT_XELL_LATE_KEEP \
+                   IGDEXT_XELL_LATE_SHARE IGDEXT_XELL_WAITS igdext_dump; do
             if grep -aq "$s" shim/build/igdext64.dll; then echo "$s is in the regular igdext64.dll"; exit 1; fi
             grep -aq "$s" shim/build-debug/igdext64.dll || { echo "$s is not in the debug igdext64.dll"; exit 1; }
           done
@@ -310,7 +316,12 @@ jobs:
   mesa:
     name: mesa ${{ matrix.name }}
     runs-on: ubuntu-latest
-    container: archlinux:latest
+    # The image by digest, as every other input of the released binaries is pinned (actions by commit, sources by hash,
+    # the packages by the archive snapshot): a tag that moved would go into the drivers unseen. This one built release
+    # 20261213. Move it with the newest arch_snapshot (an image older than the snapshot can lack keys of newer
+    # packagers): docker buildx imagetools inspect archlinux:latest (the first Digest), or the "Digest:" line of the
+    # docker pull in a run's "Initialize containers" step
+    container: archlinux:latest@sha256:7ce4d7b3fadf988721f261c0905557907eaa30f6edc3ada279b0515cdfe567bc
     strategy:
       fail-fast: false
       matrix:
@@ -420,8 +431,9 @@ jobs:
             echo "the driver still reads driconf files (a drirc.d folder, DRIRC_CONFIGDIR)"; exit 1
           fi
       # the performance series names its build in driverInfo ("xess-xmx-perf") and brings its switches; no other build
-      # may have either (tools/make-release.py checks the mark again when it packs lib/)
-      - name: the build is the one its name says (the performance series only in perf-*)
+      # may have either. The XMX patches (patches/0001, patches/mesa-26.3/0001) read ANV_CM_KERNEL_DIR: the patched
+      # builds only (tools/make-release.py checks both marks again when it packs lib/)
+      - name: the build is the one its name says (the performance series only in perf-*, the XMX patches only in the patched builds)
         run: |
           so=mesa/build/src/intel/vulkan/libvulkan_intel.so
           case "${{ matrix.name }}" in
@@ -433,6 +445,14 @@ jobs:
               if grep -aq 'xess-xmx-perf\|anv_shader_tune_defaults\|INTEL_SHADER_TUNE' "$so"; then
                 echo "${{ matrix.name }} has the performance series"; exit 1
               fi ;;
+          esac
+          case "${{ matrix.name }}" in
+            stock-*|perf-*)
+              if grep -aq 'ANV_CM_KERNEL_DIR' "$so"; then
+                echo "${{ matrix.name }} has the XMX patches"; exit 1
+              fi ;;
+            *)
+              grep -aq 'ANV_CM_KERNEL_DIR' "$so" || { echo "${{ matrix.name }} lacks the XMX patches"; exit 1; } ;;
           esac
       - name: dependencies of the driver (glibc / libstdc++ floor, unversioned sonames, run path lib/deps)
         run: |

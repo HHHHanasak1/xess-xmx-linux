@@ -31,6 +31,16 @@
 #   XMX_DRIVER=auto goes back to the choice by GPU.
 set -u
 PKG="$(cd "$(dirname "$0")" && pwd)"
+# The package folder's path goes into the session's environment file and into systemd units, escaped for each (below).
+# Two kinds of characters fit neither: a control character (a line break ends the line), and ':' in the session
+# environment, where it separates the entries of VK_DRIVER_FILES and VK_ADD_LAYER_PATH
+case "$PKG" in
+  *[[:cntrl:]]*) printf 'the path of the package folder has a control character in it (%q): move the package to a folder without one\n' "$PKG"; exit 1 ;;
+  *:*) if [ "${XMX_NO_ENV:-0}" != 1 ]; then
+         echo "the path of the package folder has a ':' in it ($PKG), which the session's list of Vulkan drivers cannot hold: move the package to a folder without one"
+         exit 1
+       fi ;;
+esac
 . "$PKG/tools/steam-libraries.sh"
 STEAM="$(steam_root)"
 LIBS=$(steam_libraries "$STEAM")   # every library root (SD card, second disk): Protons and prefixes live under each steamapps/
@@ -102,8 +112,14 @@ fi
 # what the session runs, for the session check (tools/session-check.sh); PREV: what it ran before this run
 PREV=$(cat "$PKG/run/session-driver" 2>/dev/null)
 [ "$MANUAL" = 1 ] && echo "$MODE" > "$PKG/run/session-driver"
-grep -q "\"library_path\": \"$PKG/lib/libvulkan_intel.so\"" "$PKG/run/intel_icd.json" 2>/dev/null || \
-  xmx_icd_json "$PKG/lib/libvulkan_intel.so" > "$PKG/run/intel_icd.json"
+icd=$(xmx_icd_json "$PKG/lib/libvulkan_intel.so")
+[ "$(cat "$PKG/run/intel_icd.json" 2>/dev/null)" = "$icd" ] || printf '%s\n' "$icd" > "$PKG/run/intel_icd.json"
+# The two files systemd reads, each with its own escapes. environment.d: "$" starts a variable and "\" escapes, so they
+# are written "$$" and "\\", and a quote as "\'" / "\"" (which would start a quoted value). A unit: "%" starts a
+# specifier ("%%"); an argument of ExecStart= is quoted, and systemd expands variables in it as well ("$$")
+envd_value() { local b='\' d='$' q="'" w='"' v=$1; v=${v//"$b"/"$b$b"}; v=${v//"$d"/"$d$d"}; v=${v//"$q"/"$b$q"}; v=${v//"$w"/"$b$w"}; printf '%s' "$v"; }
+unit_path() { local p='%'; printf '%s' "${1//"$p"/"$p$p"}"; }
+unit_arg() { local b='\' d='$' p='%' w='"' v=$1; v=${v//"$b"/"$b$b"}; v=${v//"$w"/"$b$w"}; v=${v//"$p"/"$p$p"}; v=${v//"$d"/"$d$d"}; printf '"%s"' "$v"; }
 # every igdext64.dll this package installed gets this file's modification time (an even whole second, so that any file
 # system keeps it exactly): the watcher's poll then tells a file Steam wrote apart from ours without reading it
 STAMP="$PKG/run/shim-stamp"
@@ -139,12 +155,12 @@ if [ "${XMX_NO_ENV:-0}" != 1 ]; then
   mkdir -p "$ENVD"
   {
     echo "# XeSS XMX (xess-xmx-linux): the package's ANV as the Intel Vulkan driver + native CM kernels for every game of this session"
-    echo "VK_DRIVER_FILES=$drivers"
+    echo "VK_DRIVER_FILES=$(envd_value "$drivers")"
     echo "# vkd3d-proton: the classic descriptor heap (the kernel binding code needs it) and present wait 1 (with present wait 2,"
     echo "# frame generation's high present rate crashed Cyberpunk 2077 in vkWaitForPresent2KHR within minutes)"
     echo "VKD3D_DISABLE_EXTENSIONS=$XMX_VKD3D_OFF"
-    echo "ANV_CM_KERNEL_DIR=$PKG/kernels"
-    echo "ANV_CM_HELPER=$PKG/tools/cm-compile.sh"
+    echo "ANV_CM_KERNEL_DIR=$(envd_value "$PKG/kernels")"
+    echo "ANV_CM_HELPER=$(envd_value "$PKG/tools/cm-compile.sh")"
     echo "# Mesa hides the Intel vendor id from some games (force_vk_vendor=-1 profiles), which keeps XeSS on DP4a there;"
     echo "# an option set in the environment overrides the profile. One game back to Mesa's default: force_vk_vendor=-1 %command%"
     echo "force_vk_vendor=0"
@@ -158,11 +174,11 @@ if [ "${XMX_NO_ENV:-0}" != 1 ]; then
         echo "# stock mode (the default on Xe2; XMX_DRIVER=patched ./install.sh for the patched driver): the package's"
         echo "# unpatched Mesa, the XMX kernels from VK_LAYER_XESS_xmx"
       fi
-      echo "MESA=$LAYERV"
-      echo "VK_ADD_LAYER_PATH=$PKG/layer"
+      echo "MESA=$(envd_value "$LAYERV")"
+      echo "VK_ADD_LAYER_PATH=$(envd_value "$PKG/layer")"
       echo "VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx"
-      echo "XMX_LAYER_HELPER=$PKG/tools/cm-compile.sh"
-      echo "XMX_IGC_DIR=$PKG/igc"
+      echo "XMX_LAYER_HELPER=$(envd_value "$PKG/tools/cm-compile.sh")"
+      echo "XMX_IGC_DIR=$(envd_value "$PKG/igc")"
     fi
   } > "$ENVD/50-xess-xmx.conf"
   systemctl --user set-environment "VK_DRIVER_FILES=$drivers" \
@@ -281,8 +297,8 @@ install_controllib() { # <prefix system32>: ControlLib.dll, the stand-in for Int
 shim_pass() { # every Proton that bundles the library, and every prefix.
   # With "poll": the same places, but each file is read (cmp) or written only when a bash test says it must be - the
   # watcher's loop below asks this every few seconds, and a full pass forks several times per Proton and prefix
-  local poll=${1:-} f d lib s
-  local -a dirs repo
+  local poll=${1:-} f d lib s r
+  local -a dirs faux
   # Protons: Valve's in every library, the user's own (compatibilitytools.d), a distribution's (XMX_SYSTOOLS). The hook goes
   # into every Proton, also one without its own igdext (Proton 11.0): the launch options work the same there
   while IFS= read -r lib; do
@@ -302,9 +318,11 @@ shim_pass() { # every Proton that bundles the library, and every prefix.
     done
   done
   # prefixes in every library: the shim into the driver store folder igd_faux.inf_1, ControlLib.dll into system32.
-  # Any case: Wine finds a file case-insensitively, and a prefix can hold both "driverstore" and "DriverStore"
-  # (proton-cachyos makes the latter, with its own igdext64.dll); the shim goes into each, whichever Wine picks. The
-  # brackets make bash glob those components, nocaseglob applies only to globbed ones.
+  # Any case: a prefix can hold both "driverstore" and "DriverStore" (proton-cachyos makes the latter, with its own
+  # igdext64.dll, next to the former of Proton's template; two folders where the file system does not fold case).
+  # Wine looks a path up one folder at a time and takes a name as it is written wherever that exists, so every driver
+  # store gets the folder and the shim, whichever spelling XeSS asks for. The brackets make bash glob those
+  # components, nocaseglob applies only to globbed ones.
   # Proton Experimental makes the folder at each launch (a new prefix has it a few seconds after compatdata/<id>
   # appears, without the file) and copies its own igdext64.dll over ours. Proton 11.0 has no Intel driver store and
   # makes none: the folder is made here, in the driverstore/filerepository that every prefix has from Proton's
@@ -313,13 +331,17 @@ shim_pass() { # every Proton that bundles the library, and every prefix.
   shopt -s nocaseglob nullglob
   while IFS= read -r lib; do
     for s in "$lib"/steamapps/compatdata/*/pfx/drive_c/windows/system32; do
-      dirs=("$s"/[d]riverstore/[f]ilerepository/[i]gd_faux.inf_1)
-      if [ ${#dirs[@]} = 0 ]; then
-        repo=("$s"/[d]riverstore/[f]ilerepository)
-        { [ ${#repo[@]} != 0 ] && mkdir "${repo[0]}/igd_faux.inf_1" 2>/dev/null; } || continue
-        : > "${repo[0]}/igd_faux.inf_1/$XMX_FAUX_MARK"
-        dirs=("${repo[0]}/igd_faux.inf_1")
-      fi
+      dirs=()
+      for r in "$s"/[d]riverstore/[f]ilerepository; do
+        faux=("$r"/[i]gd_faux.inf_1)
+        if [ ${#faux[@]} = 0 ]; then
+          mkdir "$r/igd_faux.inf_1" 2>/dev/null || continue
+          : > "$r/igd_faux.inf_1/$XMX_FAUX_MARK"
+          faux=("$r/igd_faux.inf_1")
+        fi
+        dirs+=("${faux[@]}")
+      done
+      [ ${#dirs[@]} != 0 ] || continue
       for d in "${dirs[@]}"; do
         if [ ! -f "$d/igdext64.dll" ]; then put_shim "$d/igdext64.dll"
         elif [ -z "$poll" ] || changed "$d/igdext64.dll"; then install_shim "$d/igdext64.dll"; fi
@@ -360,20 +382,20 @@ put_unit() { # <unit file>: <unit file>.new becomes the file, unless the file al
 watch=""
 while IFS= read -r lib; do
   for p in "$lib"/steamapps/common/Proton*/files/lib/wine/igdext/x86_64-windows/igdext64.dll; do [ -f "$p" ] && watch="$watch
-PathChanged=$p"; done
+PathChanged=$(unit_path "$p")"; done
   for p in "$lib/steamapps/compatdata" "$lib/steamapps/common"; do [ -d "$p" ] && watch="$watch
-PathModified=$p"; done
+PathModified=$(unit_path "$p")"; done
 done <<< "$LIBS"
 [ -d "$STEAM/compatibilitytools.d" ] && watch="$watch
-PathModified=$STEAM/compatibilitytools.d"
+PathModified=$(unit_path "$STEAM/compatibilitytools.d")"
 if [ -n "$watch" ]; then
   { echo "[Unit]"; echo "Description=Re-install the XeSS XMX shim after a Proton update or for a new prefix"; echo "[Path]";
     printf '%s\n' "${watch#
 }"; echo "TriggerLimitIntervalSec=10"; echo "TriggerLimitBurst=20"; echo "[Install]"; echo "WantedBy=default.target"; } > "$UNITD/xess-xmx-shim.path.new"
   put_unit "$UNITD/xess-xmx-shim.path"
   # without the package folder (moved or deleted without uninstall.sh) the watcher's runs are skipped, not failures
-  { echo "[Unit]"; echo "Description=XeSS XMX shim re-install"; echo "ConditionPathExists=$PKG/install.sh"; echo "[Service]"; echo "Type=oneshot";
-    echo "ExecStart=/bin/bash \"$PKG/install.sh\""; echo "Environment=XMX_NO_ENV=1 XMX_WAIT_PREFIX=90"; } > "$UNITD/xess-xmx-shim.service.new"
+  { echo "[Unit]"; echo "Description=XeSS XMX shim re-install"; echo "ConditionPathExists=$(unit_path "$PKG/install.sh")"; echo "[Service]"; echo "Type=oneshot";
+    echo "ExecStart=/bin/bash $(unit_arg "$PKG/install.sh")"; echo "Environment=XMX_NO_ENV=1 XMX_WAIT_PREFIX=90"; } > "$UNITD/xess-xmx-shim.service.new"
   put_unit "$UNITD/xess-xmx-shim.service"
   # the watcher itself leaves systemd alone unless a unit changed (a new library or Proton to watch)
   if [ "$unit_changed" = 1 ] || [ "$MANUAL" = 1 ]; then
@@ -417,7 +439,7 @@ EOF
     echo "[Service]"
     echo "Type=oneshot"
     echo "RemainAfterExit=yes"
-    echo "ExecStart=/bin/bash \"$CFGD/session-check.sh\""
+    echo "ExecStart=/bin/bash $(unit_arg "$CFGD/session-check.sh")"
     echo "[Install]"
     echo "WantedBy=graphical-session-pre.target default.target"
   } > "$UNITD/xess-xmx-check.service.new"

@@ -8,8 +8,9 @@
 #   3. a version that only looks like a debug one (-debug2, -DEBUG, debug) is a regular archive
 #   4. a binary that is absent is refused as missing, not passed because there was nothing to look at
 #   5. a file that is not this project's build under one of the borrowed names: refused
-#   6. the drivers that go with the layer: the performance series' mark (xess-xmx-perf) in lib/mesa-perf-<version>/
-#      only, the unpatched driver of the same version next to it, and lib/active on a patched driver
+#   6. the drivers: the XMX patches' mark (ANV_CM_KERNEL_DIR) in the patched drivers only, the performance series'
+#      mark (xess-xmx-perf) in lib/mesa-perf-<version>/ only, no driver that reads the system's driconf files, the
+#      unpatched driver of the same version next to the one with the series, and lib/active on a patched driver
 # The other files of the archive are empty stand-ins; their names come from the script's own "missing:" answer, so
 # the list is not repeated here. The sandbox is a temporary folder: nothing outside it is touched.
 # Run: python3 tools/tests/release-sandbox.py     (KEEP=1 keeps the sandbox and prints its path)
@@ -26,9 +27,10 @@ BINARIES = {
 }
 # the other files whose content the script looks at
 OWN = {"ffxfg/dxgi.dll": b"MZ dxgi_xefg.log", "vkwrap/vulkan-1.dll": b"MZ xess-xmx vkwrap",
-       "lib/libvulkan_intel.so": b"\x7fELF xess-xmx: using the Mesa", "lib/mesa-26.3.2/libvulkan_intel.so": b"\x7fELF",
-       "lib/mesa-perf-26.3.2/libvulkan_intel.so": b"\x7fELF xess-xmx-perf",
-       "lib/mesa-stock-26.3.2/libvulkan_intel.so": b"\x7fELF", "lib/active": b"26.3.2\n"}
+       "lib/libvulkan_intel.so": b"\x7fELF xess-xmx: using the Mesa",
+       "lib/mesa-26.3.2/libvulkan_intel.so": b"\x7fELF vkd3d|DXVK ANV_CM_KERNEL_DIR",
+       "lib/mesa-perf-26.3.2/libvulkan_intel.so": b"\x7fELF vkd3d|DXVK xess-xmx-perf",
+       "lib/mesa-stock-26.3.2/libvulkan_intel.so": b"\x7fELF vkd3d|DXVK", "lib/active": b"26.3.2\n"}
 checks = fails = 0
 
 
@@ -134,9 +136,7 @@ def main():
     builds(sb, False)
     foreign = dict(OWN)
     foreign.update({rel: base for rel, (base, mark) in BINARIES.items()})
-    for rel in ("lib/mesa-26.3.2/libvulkan_intel.so", "lib/mesa-stock-26.3.2/libvulkan_intel.so",
-                "lib/active"):
-        del foreign[rel]   # in a driver only the mark of the performance series is looked for (part 6)
+    del foreign["lib/active"]   # the name of a driver, not a binary (part 6)
     for rel, data in foreign.items():
         put(sb, rel, b"MZ somebody else's file\n")
         rc, out, z = release(sb, "20270101")
@@ -147,10 +147,19 @@ def main():
 
     # 6. the drivers that go with the layer
     perf_so, stock_so = "lib/mesa-perf-26.3.2/libvulkan_intel.so", "lib/mesa-stock-26.3.2/libvulkan_intel.so"
-    for rel, data, what in ((perf_so, b"\x7fELF", "a driver without the mark in lib/mesa-perf-26.3.2/"),
-                            (stock_so, b"\x7fELF xess-xmx-perf", "the mark in the unpatched driver"),
-                            ("lib/mesa-26.3.2/libvulkan_intel.so", b"\x7fELF xess-xmx-perf",
-                             "the mark in a patched driver")):
+    patched_so = "lib/mesa-26.3.2/libvulkan_intel.so"
+    for rel, data, what in ((perf_so, b"\x7fELF vkd3d|DXVK", "a driver without the mark in lib/mesa-perf-26.3.2/"),
+                            (stock_so, b"\x7fELF vkd3d|DXVK xess-xmx-perf", "the mark in the unpatched driver"),
+                            (patched_so, b"\x7fELF vkd3d|DXVK ANV_CM_KERNEL_DIR xess-xmx-perf",
+                             "the mark in a patched driver"),
+                            (stock_so, b"\x7fELF vkd3d|DXVK ANV_CM_KERNEL_DIR",
+                             "a patched driver as the unpatched one"),
+                            (perf_so, b"\x7fELF vkd3d|DXVK ANV_CM_KERNEL_DIR xess-xmx-perf",
+                             "the XMX patches in the driver with the series"),
+                            (patched_so, b"\x7fELF vkd3d|DXVK", "an unpatched driver as the patched one"),
+                            (stock_so, b"\x7fELF /usr/share/drirc.d", "a system's driver as the unpatched one"),
+                            (patched_so, b"\x7fELF vkd3d|DXVK ANV_CM_KERNEL_DIR /usr/share/drirc.d",
+                             "a patched driver that reads the system's driconf files")):
         put(sb, rel, data)
         rc, out, z = release(sb, "20270101")
         check(rc != 0 and not z and rel in out, "%s: %s" % (what, "archive written" if z else out))

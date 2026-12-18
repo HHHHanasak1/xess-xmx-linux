@@ -17,8 +17,9 @@ struct xmx_dev_info {
 
 /* Cache file of a kernel: <XDG_CACHE_HOME or ~/.cache>/xess-xmx/kernels/<hash>_<pci>_<gen>[-g128]_<toolchain>.cml;
  * the toolchain value (xmx_toolchain_gen) is mixed with max_grf as well, so that 128- and 256-GRF images never share
- * a file. */
-void xmx_cache_path(const struct xmx_dev_info *dev, const char *hash, char *dir, size_t dirlen, char *path,
+ * a file. False (dir and path empty) if neither XDG_CACHE_HOME nor HOME is an absolute path: no cache, and no
+ * compiles. */
+bool xmx_cache_path(const struct xmx_dev_info *dev, const char *hash, char *dir, size_t dirlen, char *path,
                     size_t pathlen);
 
 /* The CML1 image of a kernel, compiled from <sdir>/<name>.spv + .opt on a cache miss (name: the hash, or dyn_<id> of
@@ -54,8 +55,16 @@ int xmx_failed_heap_aside(const char *sdir);
  * kernels it listed, 0 if nothing was set aside. */
 unsigned xmx_failed_heap_back(const char *sdir);
 
-/* Generation of the toolchain (IGC/ocloc file names, the helper scripts, the layer's packer version, CM_DEVICE). */
+/* Generation of the toolchain (IGC/ocloc file names, the compile script's code, the layer's packer version,
+ * CM_DEVICE), for this process's compile script; xmx_toolchain_gen_for: for the script at that path (NULL: none). */
 uint32_t xmx_toolchain_gen(void);
+uint32_t xmx_toolchain_gen_for(const char *helper_script);
+/* FNV-1a step over a script's code: blank lines and comment lines (the first character other than a space or a tab is
+ * '#') are left out, every other line goes in with a '\n' (also the last one if it has none), then the number of bytes
+ * that went in. So a change of a comment keeps the cached kernels. tools/session-check.sh computes the same, to find
+ * the cache files of older generations; the patched driver (patches/0001, anv_cm_toolchain_gen) still hashes its
+ * scripts byte for byte. A comment at the end of a line of code counts as code. */
+uint32_t xmx_script_hash(uint32_t h, const uint8_t *s, size_t n);
 
 /* Appends a line to the compile log (CM_LOG, else ~/.cache/xess-xmx/compile.log), as the driver does. */
 void xmx_compile_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

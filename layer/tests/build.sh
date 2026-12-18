@@ -38,12 +38,20 @@ glslangValidator -V --target-env vulkan1.1 -S comp "$T/../src/fill.comp" -o "$O/
 # shape, which command buffers of a call are left out against the rule written a second time, the line of counters
 "${CC[@]}" "${INC[@]}" -o "$O/test_submit" "$T/test_submit.c" "$T/../src/submit.c"
 "$O/test_submit" "$O"
+# XMX_LAYER_PACE (src/pace.c) against a model of a driver and of an application that presents as vkd3d-proton does, in
+# real time (17 s): presents at even intervals stay on the caller's thread, frame generation's move to the layer's
+# thread in their order and go out apart, with the structures they came with, and pass through again afterwards
+"${CC[@]}" "${INC[@]}" -o "$O/test_pace" "$T/test_pace.c" "$T/../src/pace.c" -lpthread
+"$O/test_pace" "$O"
 "${CC[@]}" -o "$O/test_cmk" "$T/test_cmk.c" "$T/../src/cmk.c"
 # the offline kernel set (zebins with the cmk_pack.py image of each), if present
 CMK_SET="${CMK_SET:-$HOME/decouple-exp/out/nlpi}"
 if [ -d "$CMK_SET" ]; then "$O/test_cmk" "$CMK_SET"; else echo "test_cmk: skipped, no $CMK_SET"; fi
 "${CC[@]}" -o "$O/test_compile" "$T/test_compile.c" "$T/../src/compile.c" "$T/../src/cmk.c" \
   "$T/../src/placeholder.c"
+# the generation in the cache file names: a change of the compile script's comments keeps it, one of its code does not
+rm -rf "$O/gen-scripts"
+"$O/test_compile" gen "$T/../../tools/cm-compile.sh" "$O/gen-scripts"
 # a helper that hangs: killed after ANV_CM_COMPILE_TIMEOUT with its child, the kernel marked failed
 "${CC[@]}" -o "$O/test_compile_timeout" \
   "$T/test_compile_timeout.c" "$T/../src/compile.c" "$T/../src/cmk.c"
@@ -207,3 +215,19 @@ echo "int main(void) { return 0; }" | "${CC[@]}" "${SAN[@]}" -x c - -o "$O/san_p
 "${CC[@]}" ${SAN[@]+"${SAN[@]}"} "${B3DEF[@]}" -o "$O/test_synth" "$T/test_synth.c" "$T/../src/cmk.c" \
   "$T/../src/prologue.c" "$T/../src/anvbin.c" "$T/../src/compile.c" "$T/../src/placeholder.c" "${B3SRC[@]}" -lpthread
 "$O/test_synth" "$O"
+# the map whose lookups take no lock (src/map.h, struct xlmap): against a model, then lookups on six threads while
+# another thread adds and removes keys; with the sanitizers above, and with the thread sanitizer where it runs
+"${CC[@]}" -o "$O/test_map" "$T/test_map.c" "$T/../src/map.c" -lpthread
+"$O/test_map" 1
+if [ ${#SAN[@]} -gt 0 ]; then
+  "${CC[@]}" "${SAN[@]}" -o "$O/test_map_san" "$T/test_map.c" "$T/../src/map.c" -lpthread
+  "$O/test_map_san" 1
+fi
+TSAN=(-fsanitize=thread -Wno-error)
+if echo "int main(void) { return 0; }" | "${CC[@]}" "${TSAN[@]}" -x c - -o "$O/tsan_probe" 2>/dev/null &&
+   "$O/tsan_probe"; then
+  "${CC[@]}" "${TSAN[@]}" -o "$O/test_map_tsan" "$T/test_map.c" "$T/../src/map.c" -lpthread
+  TSAN_OPTIONS=halt_on_error=1 "$O/test_map_tsan" 1
+else
+  echo "test_map: the thread sanitizer is not available here, skipped"
+fi
