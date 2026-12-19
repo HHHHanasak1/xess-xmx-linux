@@ -116,7 +116,7 @@ tar -xf mesa-26.3.2.tar.xz && cd mesa-26.3.2 && git init -q && git add -A && git
 git am ../patches/mesa-26.3/0006-anv-cmat-vars-before-jay.patch ../patches/mesa-26.3/0007-jay-avoid-lowering-helper-predication.patch \
   ../patches/mesa-26.3/0008-brw-systolic-vectorize-leftover-matrices.patch ../patches/mesa-26.3/0009-anv-re-engine-games-keep-jay.patch \
   ../patches/mesa-26.3/0010-jay-sendc-for-the-closing-null-rt-write.patch \
-  ../patches/mesa-26.3/0011-jay-lower-halt-to-returns.patch ../patches/mesa-26.3-perf/0*.patch
+  ../patches/mesa-26.3/0011-jay-emit-no-reconverging-halt.patch ../patches/mesa-26.3-perf/0*.patch
 ```
 
 Then configure and build as for the other drivers ([docs/dev/building.md](../../docs/dev/building.md)). The patches are `git format-patch` files and apply in order; 0001 to 0020 keep the content of the test series' patches (0017 follows 26.3.2's `anv_enable_push_pointer_promotion`, see above), so a fix there should be a new patch at the end or a change of the one patch it belongs to, not a reordering.

@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xess-xmx <noreply@example.invalid>
+Date: Tue, 15 Dec 2026 03:06:14 +0900
+Subject: [PATCH] jay: emit no HALT instructions (xess-xmx-linux)
+
+Fixes a GPU hang with ray tracing: the benchmark of Cyberpunk 2077 with path
+tracing hung 30-50 s into every run on an Arc B390 (Xe3), and runs through
+with this patch. The same game hangs with ray tracing on an Arc B570 (Xe2,
+xess-xmx-linux issue #110).
+
+Mesa 26.3.2's Jay emits HALT instructions that reconverge: for terminate (NIR
+halt) and as an early-out after a demote. Mesa main stopped that in
+040087be371 ("jay: Drop support for any reconverging HALT instructions"), the
+first commit of main without the hang on the Arc B390 (bisected). That commit
+does not apply to 26.3.2. This patch takes its NIR part (halt lowered to
+returns and IF/ELSE before Jay sees it) and leaves out the early-out HALT
+after a demote, which only saves time, instead of retargeting it at the EOT
+as main does.
+---
+ src/intel/compiler/jay/jay_lower_helpers.c |  6 +++++-
+ src/intel/compiler/jay/jay_nir.c           | 14 ++++++++++++++
+ 2 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/compiler/jay/jay_lower_helpers.c b/src/intel/compiler/jay/jay_lower_helpers.c
+index 5338ec6..bdd17db 100644
+--- a/src/intel/compiler/jay/jay_lower_helpers.c
++++ b/src/intel/compiler/jay/jay_lower_helpers.c
+@@ -142,8 +142,12 @@ process_block(struct ctx *ctx, jay_builder *b, jay_block *block)
+           * here. Strictly there's a corner case here if all non-helpers are
+           * terminated but lanes spawned as helpers are not terminated, but
+           * this is probably reasonable as a tradeoff.
++          *
++          * xess-xmx-linux: no early-out HALT at all. The reconverging HALT
++          * hangs the GPU (Mesa main dropped it in 040087be371); the early-out
++          * only saves time.
+           */
+-         if (ctx->instr_left > 6 && !ctx->uses_terminate) {
++         if (false && ctx->instr_left > 6 && !ctx->uses_terminate) {
+             jay_inst *halt = jay_HALT(b, true);
+             halt = jay_add_predicate(b, halt, ctx->helper_flag, jay_null());
+             ctx->halted = true;
+diff --git a/src/intel/compiler/jay/jay_nir.c b/src/intel/compiler/jay/jay_nir.c
+index 109da31..6def483 100644
+--- a/src/intel/compiler/jay/jay_nir.c
++++ b/src/intel/compiler/jay/jay_nir.c
+@@ -1031,6 +1031,20 @@ jay_process_nir(const struct intel_device_info *devinfo,
+       BRW_NIR_PASS(nir_opt_offsets, &offset_options);
+    }
+ 
++   /* Jay cannot model reconvergence from HALT instructions without introducing
++    * lots of hidden, UGPR-only basic blocks to join the critical edges, and
++    * fixing things up in NIR cancels most of the benefits that HALT provided
++    * in the first place, so for now we'll just lower HALT away to more IF/ELSE
++    *
++    * This can make loops divergent, so it must come before uniform loads are
++    * blockified based on the divergence of their offsets.
++    */
++   if (JAY_NIR_PASS(nir_lower_halt_to_return)) {
++      JAY_NIR_PASS(nir_lower_returns);
++      JAY_NIR_PASS(nir_lower_vars_to_ssa);
++      JAY_NIR_PASS(nir_opt_if, nir_opt_if_optimize_phi_true_false);
++   }
++
+    brw_postprocess_nir_opts(pt);
+ }
+ 
+-- 
+2.53.0
+
