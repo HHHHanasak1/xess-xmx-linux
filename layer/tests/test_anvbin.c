@@ -5,14 +5,14 @@
  * for the exports of `probe export`: <name>.so is a shader object (80-byte header), <name>.pb a pipeline binary (the
  * payload alone, no hash to check).
  * test_anvbin --builds : which build of a Mesa version wrote a template (anvbin_detect), on made-up binaries: for every
- * version of the table and each of its builds (Mesa as released, this project's patched driver, a build with the
- * performance series) a binary written with that layout is taken by that layout alone, whatever the bytes of the
- * blocks that differ; and the heap template's push range is read where the layout has it. No driver needed.
+ * version of the table and each of its builds (Mesa as released, this project's patched driver) a binary written with
+ * that layout is taken by that layout alone, whatever the bytes of the blocks that differ; and the heap template's
+ * push range is read where the layout has it. No driver needed.
  * test_anvbin -f <fixture.hex>... : the same on what real drivers exported (tests/fixtures: the layer's template as a
- * pipeline binary, as hexadecimal text; the lines "# driverInfo: <string>" and "# build: mesa|patched|perf" say what
- * wrote it): the build is found, by one layout only, and the binary is written back byte-identical. And the rule of
- * the modes that are on without their switch (src/engine.h), asked as the layer asks it: next to a build with the
- * performance series and next to Mesa as released they act for vkd3d-proton, next to the patched driver they do not.
+ * pipeline binary, as hexadecimal text; the lines "# driverInfo: <string>" and "# build: mesa|patched" say what wrote
+ * it): the build is found, by one layout only, and the binary is written back byte-identical. And the rule of the
+ * modes that are on without their switch (src/engine.h), asked as the layer asks it: next to Mesa as released they act
+ * for vkd3d-proton, next to the patched driver they do not.
  * Prints counts and sizes only. */
 #include "../src/anvbin.h"
 #include "../src/engine.h"
@@ -42,7 +42,8 @@ rd(const char *p, size_t *n)
 #define ANV_INLINE_PUSH_LDW 255
 #define ANV_INLINE_PUSH_UDW 254
 
-static const enum anvbin_build all_builds[] = { ANVBIN_BUILD_MESA, ANVBIN_BUILD_PATCHED, ANVBIN_BUILD_PERF };
+static const enum anvbin_build all_builds[] = { ANVBIN_BUILD_MESA, ANVBIN_BUILD_PATCHED };
+#define NBUILDS (sizeof(all_builds) / sizeof(all_builds[0]))
 
 /* the layout of a build of a version; false if the version has no such build */
 static bool
@@ -54,8 +55,6 @@ layout_of(const struct anv_layout *L, enum anvbin_build build, struct anv_layout
       return true;
    case ANVBIN_BUILD_PATCHED:
       return anv_layout_patched(L, out);
-   case ANVBIN_BUILD_PERF:
-      return anv_layout_perf(L, out);
    default:
       return false;
    }
@@ -132,7 +131,7 @@ test_builds(void)
    for (unsigned v = 0; v < sizeof(anv_layouts) / sizeof(anv_layouts[0]); v++) {
       const struct anv_layout *L = &anv_layouts[v];
       unsigned nbuilds = 0;
-      for (unsigned bi = 0; bi < 3; bi++) {
+      for (unsigned bi = 0; bi < NBUILDS; bi++) {
          struct anv_layout lb;
          if (!layout_of(L, all_builds[bi], &lb))
             continue;
@@ -176,19 +175,11 @@ test_builds(void)
             const bool r3 = anvbin_heap_template(&t, &so, info, sizeof(info));
             put_range(&lb, t.push_ranges, 0, 0, 0, 8);
             const bool r4 = anvbin_heap_template(&t, &so, info, sizeof(info));
-            /* and a range that is right for the other struct only is refused */
-            struct anv_layout other;
-            bool r5 = false;
-            if (layout_of(L, all_builds[bi] == ANVBIN_BUILD_PERF ? ANVBIN_BUILD_MESA : ANVBIN_BUILD_PERF, &other)) {
-               memset(t.push_ranges, 0, sizeof(t.push_ranges));
-               put_range(&other, t.push_ranges, 0, ANV_SET_PUSH_CONSTANTS, 0, 8);
-               r5 = anvbin_heap_template(&t, &so, info, sizeof(info));
-            }
             cases++;
-            if (!good || r1 || r2 || r3 || r4 || r5) {
+            if (!good || r1 || r2 || r3 || r4) {
                bad++;
-               printf("%s, %s: heap template check: good %d, wrong ones taken %d %d %d %d %d\n", L->version,
-                      anvbin_build_name(all_builds[bi]), good, r1, r2, r3, r4, r5);
+               printf("%s, %s: heap template check: good %d, wrong ones taken %d %d %d %d\n", L->version,
+                      anvbin_build_name(all_builds[bi]), good, r1, r2, r3, r4);
             }
          }
       }
@@ -238,7 +229,7 @@ static int
 test_fixtures(int argc, char **argv)
 {
    int ok = 0, bad = 0;
-   int acting[4] = { 0 }, standing[4] = { 0 };   /* per build: files whose driver the defaults act next to / not */
+   int acting[3] = { 0 }, standing[3] = { 0 };   /* per build: files whose driver the defaults act next to / not */
    for (int i = 0; i < argc; i++) {
       const char *name = strrchr(argv[i], '/') ? strrchr(argv[i], '/') + 1 : argv[i];
       char driver_info[256], build[32], err[200] = "";
@@ -247,8 +238,7 @@ test_fixtures(int argc, char **argv)
       const struct anv_layout *L = d ? anv_layout_for(driver_info) : NULL;
       const enum anvbin_build want = !d ? ANVBIN_BUILD_NONE :
                                      !strcmp(build, "mesa") ? ANVBIN_BUILD_MESA :
-                                     !strcmp(build, "patched") ? ANVBIN_BUILD_PATCHED :
-                                     !strcmp(build, "perf") ? ANVBIN_BUILD_PERF : ANVBIN_BUILD_NONE;
+                                     !strcmp(build, "patched") ? ANVBIN_BUILD_PATCHED : ANVBIN_BUILD_NONE;
       if (!L || want == ANVBIN_BUILD_NONE) {
          printf("%s: %s\n", name, !d ? "unreadable" : !L ? "no layout table for its driverInfo" : "no build line");
          bad++;
@@ -257,7 +247,7 @@ test_fixtures(int argc, char **argv)
       }
       /* each layout of the version by itself: only the one of the build may take it */
       unsigned takes = 0;
-      for (unsigned bi = 0; bi < 3; bi++) {
+      for (unsigned bi = 0; bi < NBUILDS; bi++) {
          struct anv_layout lb;
          struct anvbin p;
          char e[200];
@@ -290,9 +280,8 @@ test_fixtures(int argc, char **argv)
       free(w);
       free(d);
    }
-   printf("test_anvbin -f: %d ok, %d failed; the modes' defaults act next to %d build(s) with the performance series "
-          "and %d of Mesa as released, and stand back from %d patched driver(s)\n", ok, bad,
-          acting[ANVBIN_BUILD_PERF], acting[ANVBIN_BUILD_MESA], standing[ANVBIN_BUILD_PATCHED]);
+   printf("test_anvbin -f: %d ok, %d failed; the modes' defaults act next to %d build(s) of Mesa as released, and "
+          "stand back from %d patched driver(s)\n", ok, bad, acting[ANVBIN_BUILD_MESA], standing[ANVBIN_BUILD_PATCHED]);
    return bad != 0 || ok == 0;
 }
 

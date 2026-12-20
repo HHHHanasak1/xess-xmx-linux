@@ -28,8 +28,8 @@
 #                           off), served by the layer as well: VK_EXT_descriptor_heap is taken out of
 #                           VKD3D_DISABLE_EXTENSIONS (heap_mode). Less CPU time per frame, a little more GPU time in
 #                           XeSS' kernels (docs/launch-options.md). Only for the layer on a Mesa without the XMX
-#                           patches (perf mode, stock mode, xmx-stock.sh): the patched driver binds the kernels in the
-#                           classic descriptor heap only
+#                           patches (stock mode, xmx-stock.sh): the patched driver binds the kernels in the classic
+#                           descriptor heap only
 #   XESS_LOG=1 %command%    the shim's trace and the XeLL, XeSS-FG and ControlLib.dll logs (IGDEXT_TRACE=1
 #                           IGDEXT_XELL_LOG=1 IGDEXT_XEFG_LOG=1 XESS_FG_LOG=1)
 #   XESS_LOG=2 %command%    a whole report: also Proton's log (PROTON_LOG=1; it has the game's stderr, where the
@@ -62,11 +62,8 @@
 # Vulkan queue with the game's (anv_queues). VKD3D_CONFIG is left alone (anv_queues says why). Where the package's
 # layer is on (not in patched mode), by the route the game runs on (pacing): XMX_LAYER_PACE=1 with a game's own
 # XeSS-FG, FSR's frame generation on XeSS-FG, FSR_FG=inject and OFLOW_FG, IGDEXT_XELL_GPU=1 with a game's own XeSS-FG;
-# and with the pacing on, with a game's own XeSS-FG
-# anv_xe_timeslice_us=0, the kernel's own time slice for the perf driver's queues, and next to that slice (not next to
-# another one of the launch options) XMX_LAYER_QUEUE_PRIORITY=low;
-# with OFLOW_FG a frame latency of the Presents per rendered frame + 2 for XeSS-FG's swap chain
-# (IGDEXT_XEFG_LATENCY_FRAMES)
+# and with the pacing on: XMX_LAYER_QUEUE_PRIORITY=low with a game's own XeSS-FG, and with OFLOW_FG a frame latency of
+# the Presents per rendered frame + 2 for XeSS-FG's swap chain (IGDEXT_XEFG_LATENCY_FRAMES)
 # XESS=latest: while the game runs, each libxess.dll / libxess_fg.dll / libxell.dll in the game folder that is older
 # than the SDK's is renamed to <name>.xmx-orig and replaced by a link to the SDK's file; each libxess_dx11.dll by a link
 # to the package's (dx11bridge/, XeSS for D3D11 on D3D12), with the SDK's libxess.dll added next to it if the game has
@@ -672,16 +669,16 @@ def add_env(key, value, has):
 def patched_driver(env):
     """whether the game runs on one of the package's patched drivers, which inject XeSS' kernels into vkd3d-proton's
     classic descriptor heap only: always without the layer (patched mode, enable.sh), and with it where the package's
-    Intel driver is in the driver list and MESA does not pick one of its builds without the XMX patches
-    (stock-<version>, perf-<version>, or a prefix of one such as "stock" or "perf"), e.g. MESA=26.3 in the launch
-    options of a game in a perf-mode or stock-mode session. The layer on a Mesa without the XMX patches (perf mode,
-    stock mode, xmx-stock.sh with the system's) serves vkd3d-proton's VK_EXT_descriptor_heap mode as well"""
+    Intel driver is in the driver list and MESA does not pick its build without the XMX patches (stock-<version>, or
+    a prefix of it such as "stock"), e.g. MESA=26.3 in the launch options of a game in a stock-mode session. The
+    layer on a Mesa without the XMX patches (stock mode, xmx-stock.sh with the system's) serves vkd3d-proton's
+    VK_EXT_descriptor_heap mode as well"""
     if "VK_LAYER_XESS_xmx" not in env.get("VK_LOADER_LAYERS_ENABLE", ""):
         return True
     ours = os.path.realpath(os.path.join(PKG, "run", "intel_icd.json"))
     icds = (env.get("VK_DRIVER_FILES") or env.get("VK_ICD_FILENAMES") or "").split(":")
-    # MESA is a version or a prefix of one (icd/xmx-icd.c): "stock" or "perf" names that build as "stock-26.3.2" or
-    # "perf-26.3.2" does
+    # MESA is a version or a prefix of one (icd/xmx-icd.c): "stock" names that build as "stock-26.3.2" does, and the
+    # ICD loads it for MESA=perf-<version> of the retired perf mode as well
     mesa = env.get("MESA", "")
     unpatched = bool(mesa) and any(mesa.startswith(b) or b.startswith(mesa) for b in ("stock-", "perf-"))
     return any(j and os.path.realpath(j) == ours for j in icds) and not unpatched
@@ -700,7 +697,7 @@ def heap_mode(env):
     if patched_driver(env):
         say("XESS_HEAP=1: this game runs on the package's patched driver, which binds XeSS' kernels in vkd3d-proton's "
             "classic descriptor heap only, so %s stays off (the layer on a Mesa without the XMX patches serves both: "
-            "perf mode, stock mode, xmx-stock.sh)" % HEAP_EXT)
+            "stock mode, xmx-stock.sh)" % HEAP_EXT)
         return False
     return True
 
@@ -755,10 +752,7 @@ def anv_queues(s):
     games, and Forza Horizon 6 in Proton Experimental and GE-Proton).
     What four queues cost: the game's contexts share the render engine. Forza Horizon 6 (FSR_FG=inject) at 4x: the
     same frame rate at a latency 7 ms higher (87 against 80 ms). Death Stranding 2 with super resolution alone: 3%
-    fewer frames. And on the stock and patched drivers, which keep the kernel's time slice of 1 ms (the perf driver
-    gives vkd3d-proton's queues 5 ms: anv_xe_timeslice_us, patch 0027 of patches/mesa-26.3-perf), at 4x half the
-    frames arrive at gamescope within 3 ms of the one before, against a third with 5 ms (Resident Evil 4), and
-    Wuthering Waves' 1% lows are 9-15% lower.
+    fewer frames.
     A value of the launch options stays as it is, an empty one turns this off for a game: ANV_QUEUE_OVERRIDE=
     %command%, with frame generation together with VKD3D_CONFIG=no_staggered_submit where vkd3d-proton does not set
     that itself."""
@@ -797,15 +791,9 @@ def pacing(s, route, game="", found=None):
     a frame no sooner than its work is due at the GPU (Cyberpunk 2077 at 3x, paced: frame start to screen 57.5 in
     place of 64.5 ms, at 0.4-0.8 % of the frame rate; neutral where a frame's work reaches an idle GPU).
     With the pacing on:
-    route "own", a game's own XeSS-FG: the kernel's own time slice for the game's queues, anv_xe_timeslice_us=0 for
-    the perf driver. Its 5 ms slice keeps an image's work on the GPU together, which is what spaced the images
-    before; with the layer spacing them it only makes a compositor that draws the image itself (gamescope with HDR
-    on) wait for the game's slices: Death Stranding 2 in HDR at 3x on an Arc B390, from an image's hand-over to the
-    refresh that shows it 2.7 ms (p90 4.5) with 1 ms slices and 8.0 ms (p90 12.0) with 5 ms, at the same frame rate.
-    And the low global priority for the game's queues (XMX_LAYER_QUEUE_PRIORITY=low), so that gamescope's own pass
-    goes first: with the stock gamescope and HDR, Death Stranding 2's p99 refresh interval 15.1 in place of 16.6 ms,
-    at the same frame rate. Only next to that 1 ms slice: not where the launch options keep another
-    anv_xe_timeslice_us (with the 5 ms slice the low priority cost about 1%).
+    route "own", a game's own XeSS-FG: the low global priority for the game's queues (XMX_LAYER_QUEUE_PRIORITY=low),
+    so that the pass of a compositor that draws the image itself (gamescope with HDR on) goes first: with the stock
+    gamescope and HDR, Death Stranding 2's p99 refresh interval 15.1 in place of 16.6 ms, at the same frame rate.
     route "oflow", OFLOW_FG: a frame latency of the Presents per rendered frame + 2 for the swap chain XeSS-FG
     creates (IGDEXT_XEFG_LATENCY_FRAMES, which the shim reads; by itself it sets that number only for a game's own
     XeSS-FG), unless XESS_LATENCY_FRAMES or IGDEXT_XEFG_LATENCY_FRAMES is set. OFLOW_FG's frame cap puts XeSS-FG's
@@ -813,11 +801,10 @@ def pacing(s, route, game="", found=None):
     has been shown: with vkd3d-proton's 3 the game then waits for the image the layer holds (Resident Evil 4 at 2x
     paced: 9 % less frame rate with 3, 1 % with 4). The Presents per rendered frame are the frame generation DLL's
     multiplier: FFX_XEFG_MULT, else XESS_FG, else 2.
-    routes "fsr" and "inject", the FSR routes: neither. The 5 ms slice is worth latency there with the pacing as
-    without (Forza Horizon 6 at 3x paced: 83.2 ms with it, 91.2 ms with 1 ms), and a larger frame latency only adds
-    latency, as the frame generation DLL's wait holds the frames there (CONTROL Resonant 4x paced: 41.7 ms with 6 in
-    place of 23 ms with 3, at the same cost of the pacing).
-    All of it only where the package's layer is on (perf and stock mode, xmx-stock.sh): the patched driver alone
+    routes "fsr" and "inject", the FSR routes: neither. A larger frame latency only adds latency there, as the frame
+    generation DLL's wait holds the frames (CONTROL Resonant 4x paced: 41.7 ms with 6 in place of 23 ms with 3, at the
+    same cost of the pacing).
+    All of it only where the package's layer is on (stock mode, xmx-stock.sh): the patched driver alone
     (patched mode) has no pacing, and there IGDEXT_XELL_GPU and the frame latency above stay as the shim has them.
     The hook's log says what this run set, and for which route."""
     env = s.env if s else os.environ
@@ -835,11 +822,8 @@ def pacing(s, route, game="", found=None):
     if xefg:
         default("IGDEXT_XELL_GPU", "1")
     if env.get("XMX_LAYER_PACE", SETTINGS.get("XMX_LAYER_PACE", "0")) not in ("", "0", "log"):
-        if route == "own" and "anv_xe_timeslice_us" not in env:
-            SETTINGS["anv_xe_timeslice_us"] = "0"
-            chosen.append("anv_xe_timeslice_us=0")
-        if route == "own" and env.get("anv_xe_timeslice_us", "0").strip() == "0":
-            default("XMX_LAYER_QUEUE_PRIORITY", "low")   # only next to the 1 ms slice
+        if route == "own":
+            default("XMX_LAYER_QUEUE_PRIORITY", "low")
         if route == "oflow" and not any(env.get(k) for k in LATENCY):
             presents = min(max(atoi(env.get("FFX_XEFG_MULT") or env.get("XESS_FG") or "2"), 2), 8)
             SETTINGS[LATENCY[1]] = str(presents + 2)

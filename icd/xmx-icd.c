@@ -1,9 +1,11 @@
 /* xmx-icd.c - lib/libvulkan_intel.so of the package: a Vulkan ICD that loads one of the package's drivers
- * (lib/mesa-<version>/libvulkan_intel.so, patched, unpatched in mesa-stock-<version>, or with the performance series
- * in mesa-perf-<version>) and hands the loader its three entry points.
+ * (lib/mesa-<version>/libvulkan_intel.so, patched, or unpatched in mesa-stock-<version>) and hands the loader its
+ * three entry points.
  * Which one: MESA=<version or prefix> in the process' environment (a game's launch options: MESA=26.1 %command%),
  * else the version named in lib/active (tools/switch-driver.sh), else any. A driver that does not load is skipped.
  * A prefix picks the exact version if there is one, else a final release before a release candidate, else the newest.
+ * perf mode was retired: MESA=perf-<version> (or a prefix of "perf-") picks the newest unpatched driver, and a
+ * mesa-perf-<version> folder that an older release left in lib/ is never loaded.
  * Build: gcc -O2 -shared -fPIC -fvisibility=hidden -o libvulkan_intel.so xmx-icd.c -ldl -lpthread */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -45,7 +47,7 @@ static int pick(const char *libdir, const char *want, const char *skip, char *ou
       return 0;
    while ((e = readdir(d))) {
       const char *v = e->d_name + 5;
-      if (strncmp(e->d_name, "mesa-", 5) || (skip && !strcmp(v, skip)))
+      if (strncmp(e->d_name, "mesa-", 5) || !strncmp(v, "perf-", 5) || (skip && !strcmp(v, skip)))
          continue;
       if (want && strncmp(v, want, strlen(want)))
          continue;
@@ -88,6 +90,10 @@ static void load(void)
    snprintf(libdir, sizeof(libdir), "%s", self);
    *strrchr(libdir, '/') = 0;
 
+   if (want && *want && !strncmp(want, "perf-", strlen(want) < 5 ? strlen(want) : 5)) {
+      fprintf(stderr, "xess-xmx: MESA=%s: perf mode was retired, the unpatched driver (stock) is used instead\n", want);
+      want = "stock";
+   }
    if (want && *want) {
       if (pick(libdir, want, NULL, v, sizeof(v))) {
          h = open_version(libdir, v);

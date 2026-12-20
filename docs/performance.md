@@ -14,8 +14,7 @@ Tested on an Arc B390 (Xe3).
 |---|---|---|
 | SteamOS Mesa 26.1.2, without this project | SteamOS's own Mesa 26.1.2 | DP4a |
 | Mesa 26.3.2, without this project | Mesa 26.3.2 as released: built from Mesa's release tarball without any patch of this project, with the per-game defaults (`driconf`) of its own version, as a distribution ships it | DP4a |
-| Stock 26.3.2 + layer, XMX | The package's unpatched Mesa 26.3.2 with its Vulkan layer `VK_LAYER_XESS_xmx` (stock mode, the session default on Xe2) | XMX |
-| Perf 26.3.2, XMX | The package's Mesa 26.3.2 with the performance series, with the layer (perf mode; for now for Xe3 only, where it is the session default) | XMX |
+| Stock 26.3.2 + layer, XMX | The package's unpatched Mesa 26.3.2 with its Vulkan layer `VK_LAYER_XESS_xmx` (stock mode, the session default on Xe3 and Xe2) | XMX |
 
 - **Without this project**: no Vulkan layer, no shim, none of the Proton hook's settings, vkd3d-proton with its own default extensions, and the game's own XeSS libraries. XeSS then runs its generic DP4a path (8-bit integer dot-product instructions), and its frame generation runs at 2x at most. Only a game with XeSS of its own can be measured this way.
 
@@ -37,7 +36,7 @@ Tested on an Arc B390 (Xe3).
 
 ## 2. Results by Game
 
-Each table has the four configurations of section 1 as rows. A cell without a result shows —, with the reason as its tooltip.
+Each table has the three configurations of section 1 as rows. A cell without a result shows —, with the reason as its tooltip.
 
 ### Cyberpunk 2077
 
@@ -48,7 +47,6 @@ Built-in benchmark. Average fps, the benchmark's minimum in brackets.
 | SteamOS Mesa 26.1.2, without this project | 49.39 (41.98) | —\*<sup>1</sup> | —\*<sup>2</sup> |
 | Mesa 26.3.2, without this project | 67.03 (56.60) | —\*<sup>1</sup> | —\*<sup>2</sup> |
 | Stock 26.3.2 + layer, XMX | 71.71 (60.26) | 110.36 (91.92) | 170.55 (153.78) |
-| Perf 26.3.2, XMX | 71.66 (60.42) | 111.54 (93.40) | 174.81 (156.27) |
 
 \*<sup>1</sup> The game's own XeSS-FG library (libxess_fg.dll 1.1.0.19) is too old: XeSS frame generation cannot be enabled without this project.<br>
 \*<sup>2</sup> Without this project XeSS frame generation runs at most at 2x.
@@ -64,7 +62,6 @@ Built-in benchmark. From the game's result screen: the frame rate, the GPU frame
 | SteamOS Mesa 26.1.2, without this project | 44 (GPU 46.9), 67.9 ms | —\*<sup>1</sup> | —\*<sup>1</sup> |
 | Mesa 26.3.2, without this project | 47 (GPU 51.0), 62.8 ms | —\*<sup>1</sup> | —\*<sup>1</sup> |
 | Stock 26.3.2 + layer, XMX | 50 (GPU 55.3), 58.1 ms | 85 (GPU 54.1), 69.0 ms | 137 (GPU 47.5), 87.3 ms |
-| Perf 26.3.2, XMX | 50 (GPU 54.6), 58.8 ms | 84 (GPU 53.8), 69.4 ms | 138 (GPU 47.5), 86.0 ms |
 
 \*<sup>1</sup> The game has no XeSS frame generation of its own.
 
@@ -77,9 +74,6 @@ All figures of the result screen (frame rates in fps, latency in ms):
 | Stock 26.3.2 + layer, XMX | SR | 50 | 55.3 | 55.7 | 106 | 68.6 | 58.1 |
 | Stock 26.3.2 + layer, XMX | FG 2x | 85 | 54.1 | 53.2 | 42 | 84.5 | 69.0 |
 | Stock 26.3.2 + layer, XMX | MFG 4x | 137 | 47.5 | 51.5 | 6 | 25.1 | 87.3 |
-| Perf 26.3.2, XMX | SR | 50 | 54.6 | 55.8 | 113 | 70.9 | 58.8 |
-| Perf 26.3.2, XMX | FG 2x | 84 | 53.8 | 53.0 | 43 | 83.8 | 69.4 |
-| Perf 26.3.2, XMX | MFG 4x | 138 | 47.5 | 52.0 | 2 | 20.8 | 86.0 |
 
 ### Death Stranding 2
 
@@ -90,7 +84,6 @@ At one spot. Fps, with the 1% low in brackets.
 | SteamOS Mesa 26.1.2, without this project | 27.4 (1% low 24.1) | 43.5 (1% low 26.4) | —\*<sup>1</sup> |
 | Mesa 26.3.2, without this project | 29.3 (1% low 25.8) | 47.9 (1% low 32.8) | —\*<sup>1</sup> |
 | Stock 26.3.2 + layer, XMX | 26.4 (1% low 19.3) | 51.5 (1% low 21.8) | 95.3 (1% low 27.9) |
-| Perf 26.3.2, XMX | 26.5 (1% low 19.6) | 52.0 (1% low 22.5) | 94.8 (1% low 27.2) |
 
 \*<sup>1</sup> Without this project XeSS frame generation runs at most at 2x.
 
@@ -106,12 +99,11 @@ At one spot. Fps, with the 1% low in brackets.
 | SteamOS Mesa 26.1.2, without this project | 43.5 (1% low 38.1) | 59.9\*<sup>1</sup> (1% low 28.0) | —\*<sup>2</sup> |
 | Mesa 26.3.2, without this project | 43.3 (1% low 38.6) | 60.0\*<sup>1</sup> (1% low 26.1) | —\*<sup>2</sup> |
 | Stock 26.3.2 + layer, XMX | 43.7 (1% low 33.7) | 75.4 (1% low 34.9) | 128.4 (1% low 40.4) |
-| Perf 26.3.2, XMX | 41.4 (1% low 32.5) | 78.3 (1% low 36.0) | 144.5 (1% low 54.6) |
 
 \*<sup>1</sup> On the Arc B390 the game limits the frame rate without frame generation to 60 fps at most (on some GPUs the limit differs, for example 120); without this project the game's own frame generation stays at that limit.<br>
 \*<sup>2</sup> Without this project XeSS frame generation runs at most at 2x.
 
-- Changes in the game's lighting and weather make its frame rate vary widely, so this table cannot tell stock and perf apart.
+- Changes in the game's lighting and weather make its frame rate vary widely.
 
 ### Black Myth: Wukong Benchmark Tool
 
@@ -122,7 +114,6 @@ Average fps, and in brackets the tool's maximum, minimum and 95% figures.
 | SteamOS Mesa 26.1.2, without this project | 30 (35 / 20 / 26) | —\*<sup>1</sup> | —\*<sup>1</sup> |
 | Mesa 26.3.2, without this project | 36 (43 / 22 / 30) | —\*<sup>1</sup> | —\*<sup>1</sup> |
 | Stock 26.3.2 + layer, XMX | 37 (44 / 20 / 31) | —\*<sup>2</sup> | —\*<sup>2</sup> |
-| Perf 26.3.2, XMX | 37 (43 / 22 / 31) | —\*<sup>2</sup> | —\*<sup>2</sup> |
 
 \*<sup>1</sup> The game has no XeSS frame generation of its own.<br>
 \*<sup>2</sup> Optical-flow frame generation (OFLOW_FG) does not reach this game's process yet: the game is started through a launcher executable.
@@ -136,7 +127,6 @@ At one spot. Fps, with the 1% low in brackets; with frame generation also the re
 | SteamOS Mesa 26.1.2, without this project | —\*<sup>1</sup> | —\*<sup>1</sup> | —\*<sup>1</sup> |
 | Mesa 26.3.2, without this project | —\*<sup>1</sup> | —\*<sup>1</sup> | —\*<sup>1</sup> |
 | Stock 26.3.2 + layer, XMX | 40.5 (1% low 39.4) | 68.4 (1% low 28.1), real 34.08, 27.9 ms | 114.9 (1% low 38.4), real 28.72, 22.9 ms |
-| Perf 26.3.2, XMX | 40.6 (1% low 39.4) | 65.9 (1% low 26.2), real 32.99, 22.6 ms | 114.3 (1% low 40.6), real 28.57, 23.7 ms |
 
 \*<sup>1</sup> The game has no XeSS of its own: without this project it cannot run XeSS.
 
@@ -149,7 +139,6 @@ At one spot. Fps, with the 1% low in brackets; with frame generation also the re
 | SteamOS Mesa 26.1.2, without this project | —\*<sup>1</sup> | —\*<sup>1</sup> | —\*<sup>1</sup> |
 | Mesa 26.3.2, without this project | —\*<sup>1</sup> | —\*<sup>1</sup> | —\*<sup>1</sup> |
 | Stock 26.3.2 + layer, XMX | 41.5 (1% low 30.6) | 75.0 (1% low 36.1), real 37.48, 30.0 ms | 123.6 (1% low 39.7), real 30.87, 48.4 ms |
-| Perf 26.3.2, XMX | 42.1 (1% low 31.9) | 75.6 (1% low 35.2), real 37.74, 29.4 ms | 126.1 (1% low 40.5), real 31.47, 47.3 ms |
 
 \*<sup>1</sup> Without this project the game does not offer its own XeSS under Proton.
 
@@ -162,7 +151,6 @@ At one spot. Fps, with the 1% low in brackets; with frame generation also the re
 | SteamOS Mesa 26.1.2, without this project | —\*<sup>1</sup> | —\*<sup>1</sup> | —\*<sup>1</sup> |
 | Mesa 26.3.2, without this project | —\*<sup>1</sup> | —\*<sup>1</sup> | —\*<sup>1</sup> |
 | Stock 26.3.2 + layer, XMX | 55.7 (1% low 47.2) | 83.3 (1% low 38.3), real 41.69, 16.3 ms | 132.0 (1% low 42.4), real 32.99, 25.3 ms |
-| Perf 26.3.2, XMX | 56.2 (1% low 45.3) | 84.9 (1% low 39.3), real 42.46, 16.7 ms | 131.5 (1% low 44.0), real 32.85, 26.4 ms |
 
 \*<sup>1</sup> The game has no XeSS of its own: without this project it cannot run XeSS.
 
@@ -176,7 +164,6 @@ This project's rows include everything it turns on by default ([launch-options.m
 - **Super resolution on XMX against DP4a on Mesa 26.3.2**: about 5% more frames: 7% in Cyberpunk 2077, 6% in Forza Horizon 6 and 3% in the Black Myth: Wukong benchmark tool. Death Stranding 2 is the exception: super resolution alone runs about 10% slower there with this project ([section 2](#death-stranding-2)).
 - **Frame generation**: without this project, XeSS frame generation runs at 2x at most, and only where the game's own XeSS frame generation works under Proton. With this project it runs at 2x to 6x; some games also need `XESS=latest`, such as Cyberpunk 2077, whose own XeSS-FG library is too old. A game with a suitable FSR can run XeSS frame generation through it ([frame-generation.md](frame-generation.md#how-different-fsr-versions-behave)), such as Forza Horizon 6 and CONTROL Resonant. Any D3D12 game can have frame generation from optical flow on the final image (`OFLOW_FG=1`), much like AMD Fluid Motion Frames or NVIDIA Smooth Motion.
 - **Frames shown are not frames rendered**: with frame generation fewer frames are rendered. In stock mode Resident Evil 4 rendered 55.7 frames a second without it, 41.69 at 2x and 32.99 at 4x.
-- **Stock and perf**: only this project's improvements to Mesa are perf's own. Its other improvements, such as the layer and the shim, raise the stock driver's frame rates as well, so the difference between the two drivers in these tables is much smaller than the gains in the [release notes of 20261213](https://github.com/HHHHanasak1/xess-xmx-linux/releases/tag/20261213).
 
 ---
 
