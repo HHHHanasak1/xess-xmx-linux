@@ -46,18 +46,18 @@ To revert everything, run `./uninstall.sh`. For per-game installation (`enable.s
 
 ## Performance
 
-Tested on an Arc B390. Each mode of each game ran twice: the first run warms up (shader compilation), the second one counts. **Without this project** is Mesa 26.3.2 as distributions ship it, unmodified (where they ship it); **stock** is this project's stock Mesa 26.3.2 driver (release 20261213). A distribution's own Mesa runs XeSS SR and FG (2x only) on DP4a; stock runs XeSS SR and MFG on the XMX path.
+Tested on an Arc B390. Each mode of each game ran twice: the first run warms up (shader compilation), the second one counts. **Without this project** is Mesa 26.3.2 as distributions ship it, unmodified (where they ship it); **stock** is this project's stock Mesa 26.3.2 driver (measured 2026-12-19 and 20). A distribution's own Mesa runs XeSS SR and FG (2x only) on DP4a; stock runs XeSS SR and MFG on the XMX path. Benchmarks give their own figures, the other games the images the display showed a second.
 
 | Game | SR, without this project | SR, stock | FG 2x, without this project | FG 2x, stock | MFG 4x, stock |
 |---|---|---|---|---|---|
-| Cyberpunk 2077, benchmark | 67.0 | 71.7 | —\*<sup>1</sup> | 110.4 | 170.6 |
-| Forza Horizon 6, benchmark | 47 | 50 | —\*<sup>2</sup> | 85 | 137 |
-| Death Stranding 2 | 29.3 | 26.4 | 47.9 | 51.5 | 95.3 |
-| Wuthering Waves | 43.3 | 43.7 | 60.0\*<sup>3</sup> | 75.4 | 128.4 |
+| Cyberpunk 2077, benchmark | 70.9 | 76.0 | —\*<sup>1</sup> | 120.8 | 189.4 |
+| Forza Horizon 6, benchmark | 49 | 52 | —\*<sup>2</sup> | 91 | 149 |
+| Death Stranding 2 | 30.4 | 32.9 | 50.6 | 59.2 | 99.7 |
+| Wuthering Waves | 46.6 | 46.8 | 60.4\*<sup>3</sup> | 81.6 | 137.2 |
 | Black Myth: Wukong benchmark tool | 36 | 37 | —\*<sup>2</sup> | —\*<sup>4</sup> | —\*<sup>4</sup> |
-| CONTROL Resonant | —\*<sup>5</sup> | 40.5 | —\*<sup>5</sup> | 68.4 | 114.9 |
-| Resident Evil Requiem | —\*<sup>6</sup> | 41.5 | —\*<sup>6</sup> | 75.0 | 123.6 |
-| Resident Evil 4 | —\*<sup>5</sup> | 55.7 | —\*<sup>5</sup> | 83.3 | 132.0 |
+| CONTROL Resonant | —\*<sup>5</sup> | 41.9 | —\*<sup>5</sup> | 72.2 | 123.5 |
+| Resident Evil Requiem | —\*<sup>6</sup> | 42.6 | —\*<sup>6</sup> | 80.1 | 136.1 |
+| Resident Evil 4 | —\*<sup>5</sup> | 58.8 | —\*<sup>5</sup> | 90.9 | 144.0 |
 
 \*<sup>1</sup> The game's own XeSS-FG library (libxess_fg.dll 1.1.0.19) is too old: XeSS frame generation cannot be enabled without this project.<br>
 \*<sup>2</sup> The game has no XeSS frame generation of its own.<br>
@@ -66,8 +66,9 @@ Tested on an Arc B390. Each mode of each game ran twice: the first run warms up 
 \*<sup>5</sup> The game has no XeSS of its own: without this project it cannot run XeSS.<br>
 \*<sup>6</sup> Without this project the game does not offer its own XeSS under Proton.
 
-* **Super resolution, XMX against DP4a on the same Mesa 26.3.2:** about 5% more frames: 7% in Cyberpunk 2077, 6% in Forza Horizon 6 and 3% in the Black Myth: Wukong benchmark tool. Death Stranding 2 is the exception: super resolution alone runs about 10% slower there with this project (26.4 against 29.3 fps); it is neither the driver build nor vkd3d-proton's descriptor heap mode, and the rest is being investigated.
+* **Super resolution, XMX against DP4a on the same Mesa 26.3.2:** 3–8% more frames: 8% in Death Stranding 2, 7% in Cyberpunk 2077, 6% in Forza Horizon 6 and 3% in the Black Myth: Wukong benchmark tool; about the same in Wuthering Waves.
 * **Frame generation:** without this project, XeSS frame generation runs at 2x at most, and only where the game's own XeSS frame generation works under Proton. With this project it runs at 2x to 6x; some games also need `XESS=latest`, such as Cyberpunk 2077, whose own XeSS-FG library is too old. A game with a suitable FSR can run XeSS frame generation through it ([frame-generation.md](docs/frame-generation.md#how-different-fsr-versions-behave)), such as Forza Horizon 6 and CONTROL Resonant. Any D3D12 game can have frame generation from optical flow on the final image (`OFLOW_FG=1`), much like AMD Fluid Motion Frames or NVIDIA Smooth Motion.
+* **Even frame pacing:** the images of frame generation reach the display at even intervals (on by default): at 4x up to 44% more of them are shown, and their 1% low is 1.4 to 2.3 times as high ([docs/performance.md](docs/performance.md#pacing-on-and-off)).
 
 All figures, SteamOS 3.11's own Mesa 26.1.2 without this project and the latency are in [docs/performance.md](docs/performance.md).
 
