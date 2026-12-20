@@ -8,9 +8,10 @@
 #      gets the package's ANV as its Vulkan ICD (the session's driver, below) and the kernel path; no per-game launch
 #      options needed any more
 #   3. the shim igdext64.dll goes into every Proton that bundles its own igdext (Proton Experimental copies that file
-#      into the prefix at each launch) and into the igd_faux driver store folder of every existing prefix, which is
-#      made here where no Proton made one (Proton 11.0 makes none); ControlLib.dll (XESS_FG) goes into every prefix,
-#      and the launch-option hook (user_settings.py, which runs tools/proton-hook.py) into every Proton
+#      into the prefix at each launch), into the igd_faux driver store folder of every existing prefix, which is
+#      made here where no Proton made one (Proton 11.0 makes none), and into its system32, where GE-Proton points XeSS;
+#      ControlLib.dll (XESS_FG) goes into every prefix, and the launch-option hook (user_settings.py, which runs
+#      tools/proton-hook.py) into every Proton
 #   4. a user path unit re-installs them whenever a Proton update replaces its bundled copy or a new prefix appears
 #   5. a user unit checks before each graphical session that the driver still loads (tools/session-check.sh)
 # Re-run after Steam installs a new Proton or after a game created a new prefix. uninstall.sh reverts everything.
@@ -317,7 +318,8 @@ shim_pass() { # every Proton that bundles the library, and every prefix.
       [ -z "$poll" ] || [ ! -f "$d/user_settings.py" ] && install_hook "${d%/}"
     done
   done
-  # prefixes in every library: the shim into the driver store folder igd_faux.inf_1, ControlLib.dll into system32.
+  # prefixes in every library: the shim into the driver store folder igd_faux.inf_1 and into system32, ControlLib.dll
+  # into system32.
   # Any case: a prefix can hold both "driverstore" and "DriverStore" (proton-cachyos makes the latter, with its own
   # igdext64.dll, next to the former of Proton's template; two folders where the file system does not fold case).
   # Wine looks a path up one folder at a time and takes a name as it is written wherever that exists, so every driver
@@ -327,7 +329,10 @@ shim_pass() { # every Proton that bundles the library, and every prefix.
   # appears, without the file) and copies its own igdext64.dll over ours. Proton 11.0 has no Intel driver store and
   # makes none: the folder is made here, in the driverstore/filerepository that every prefix has from Proton's
   # template (Wine's own drivers are there), with the mark that tells uninstall.sh to remove it again; XeSS finds the
-  # shim there through INTC_ALT_DRIVER_EXTENSIONS_PATH. A prefix without that folder yet is still being made
+  # shim there through INTC_ALT_DRIVER_EXTENSIONS_PATH. A prefix without that folder yet is still being made.
+  # GE-Proton sets INTC_ALT_DRIVER_EXTENSIONS_PATH=C:\Windows\System32 for every game, so XeSS 2.0 and newer loads
+  # the shim from system32 there, not from the driver store: system32 gets it as well (an igdext64.dll that is not
+  # the package's is kept as .stock, as everywhere else)
   shopt -s nocaseglob nullglob
   while IFS= read -r lib; do
     for s in "$lib"/steamapps/compatdata/*/pfx/drive_c/windows/system32; do
@@ -342,7 +347,7 @@ shim_pass() { # every Proton that bundles the library, and every prefix.
         dirs+=("${faux[@]}")
       done
       [ ${#dirs[@]} != 0 ] || continue
-      for d in "${dirs[@]}"; do
+      for d in "${dirs[@]}" "$s"; do
         if [ ! -f "$d/igdext64.dll" ]; then put_shim "$d/igdext64.dll"
         elif [ -z "$poll" ] || changed "$d/igdext64.dll"; then install_shim "$d/igdext64.dll"; fi
       done

@@ -107,7 +107,8 @@ export PATH="$S/bin:$PATH"
 # ---- Steam: the main library and a second one. Protons: one with its own igdext64.dll, one without (and with the
 # user's own user_settings.py), one in compatibilitytools.d. Prefixes: 111 with a stock igdext64.dll, 222 (second
 # library) with "DriverStore" and somebody else's ControlLib.dll, 333 as Proton 11.0 leaves one (the driver store of
-# Proton's template, with Wine's own drivers, and no igd_faux.inf_1 folder), 444 still being made (no driver store yet)
+# Proton's template, with Wine's own drivers, and no igd_faux.inf_1 folder), 444 still being made (no driver store yet),
+# 999 as GE-Proton leaves one, with somebody else's igdext64.dll in system32 (GE-Proton points XeSS at system32)
 IGD=files/lib/wine/igdext/x86_64-windows
 FAUX=drive_c/windows/system32/driverstore/filerepository/igd_faux.inf_1
 WINEINF=drive_c/windows/system32/driverstore/filerepository/winebus.inf_1
@@ -127,6 +128,9 @@ echo "stock igdext in prefix 111" > "$ST/steamapps/compatdata/111/pfx/$FAUX/igde
 echo failed > "$ST/steamapps/compatdata/111/pfx/drive_c/igdext_kernels/compile_failed.txt"
 echo "-1 0123456789abcdef heap" > "$ST/steamapps/compatdata/111/pfx/drive_c/igdext_kernels/compile_failed_heap.txt"
 echo "somebody else's ControlLib" > "$L2/steamapps/compatdata/222/pfx/drive_c/windows/system32/ControlLib.dll"
+mkdir -p "$ST/steamapps/compatdata/999/pfx/$FAUX"
+echo "stock igdext of GE-Proton in prefix 999" > "$ST/steamapps/compatdata/999/pfx/$FAUX/igdext64.dll"
+echo "somebody else's igdext in system32" > "$ST/steamapps/compatdata/999/pfx/drive_c/windows/system32/igdext64.dll"
 printf '"AppState"\n{\n\t"appid"\t"222"\n\t"installdir"\t"Game Two"\n}\n' > "$L2/steamapps/appmanifest_222.acf"
 for g in "Game Two" "Game [3] x*y"; do
   echo "the game's frame generation" > "$L2/steamapps/common/$g/bin/amd_fidelityfx_framegeneration_dx12.dll"
@@ -152,6 +156,7 @@ rm -rf "$S/ref/Steam/steamapps/compatdata/111/pfx/drive_c/igdext_kernels"
 P10="$ST/steamapps/common/Proton 10.0"; GE="$ST/compatibilitytools.d/GE-Proton10-20"
 P111="$ST/steamapps/compatdata/111/pfx"; P222="$L2/steamapps/compatdata/222/pfx"; P333="$ST/steamapps/compatdata/333/pfx"
 P444="$ST/steamapps/compatdata/444/pfx"; P555="$L2/steamapps/compatdata/555/pfx"; P777="$ST/steamapps/compatdata/777/pfx"
+P999="$ST/steamapps/compatdata/999/pfx"; S32=drive_c/windows/system32
 ENVF="$HOME/.config/environment.d/50-xess-xmx.conf"; UNITS="$HOME/.config/systemd/user"; O="$S/out"; mkdir "$O"
 tree_state() { ( cd "$S" && find home/.local home/.config lib2 \( -type f -o -type l \) -exec sha256sum {} + 2>/dev/null | sort -k2 ); }
 
@@ -186,6 +191,16 @@ ok "prefix 333: ControlLib.dll in" cmp "$PKG/ControlLib.dll" "$P333/drive_c/wind
 ok "prefix 333: Wine's drivers stay" is "$P333/$WINEINF/winebus.inf" "Wine's winebus.inf"
 ok "prefix 444 (still being made): no driver store made" test ! -e "$P444/drive_c/windows/system32/driverstore"
 ok "prefix 444: no ControlLib.dll yet" test ! -e "$P444/drive_c/windows/system32/ControlLib.dll"
+# GE-Proton's INTC_ALT_DRIVER_EXTENSIONS_PATH=C:\Windows\System32: the shim also in the system32 of every prefix that
+# has its driver store
+for p in "$P111" "$P222" "$P333"; do
+  id=${p%/pfx}; id=${id##*/}
+  ok "prefix $id: shim in system32" cmp "$PKG/igdext64.dll" "$p/$S32/igdext64.dll"
+done
+ok "prefix 444: no shim in system32 yet" test ! -e "$P444/$S32/igdext64.dll"
+ok "prefix 999 (GE-Proton): shim in the driver store" cmp "$PKG/igdext64.dll" "$P999/$FAUX/igdext64.dll"
+ok "prefix 999: shim in system32" cmp "$PKG/igdext64.dll" "$P999/$S32/igdext64.dll"
+ok "prefix 999: the igdext64.dll that was in system32 kept" is "$P999/$S32/igdext64.dll.stock" "somebody else's igdext in system32"
 if [ "$CASES" = 1 ]; then
   # Wine takes "driverstore" as it is written when it looks up the lower-case path, and never looks into "DriverStore"
   ok "prefix 777 (both spellings): shim in DriverStore" cmp "$PKG/igdext64.dll" "$P777/$UP/igdext64.dll"
@@ -222,6 +237,7 @@ ok "install.sh again" run "$O/install2" bash "$PKG/install.sh"
 ok "again: no file updated" has "$O/install2" "== shim: 0 file(s) updated"
 tree_state > "$O/state2"
 ok "again: every file as it was" cmp "$O/state1" "$O/state2"
+ok "again: prefix 999: system32's own igdext64.dll still kept" is "$P999/$S32/igdext64.dll.stock" "somebody else's igdext in system32"
 
 # ---- 3. the default among the patched drivers (lib/active), by prefix
 ok "switch-driver.sh 26.1" run "$O/switch" bash "$PKG/tools/switch-driver.sh" 26.1
@@ -395,9 +411,11 @@ ok "watcher: the new original kept" is "$P10/$IGD/igdext64.dll.stock" "stock igd
 ok "watcher: prefix 444 (Proton 11.0): folder made, shim in" cmp "$PKG/igdext64.dll" "$P444/$FAUX/igdext64.dll"
 ok "watcher: prefix 444: the folder marked as the package's" test -f "$P444/$FAUX/$MARK"
 ok "watcher: prefix 444: ControlLib.dll in" cmp "$PKG/ControlLib.dll" "$P444/drive_c/windows/system32/ControlLib.dll"
+ok "watcher: prefix 444: shim in system32" cmp "$PKG/igdext64.dll" "$P444/$S32/igdext64.dll"
 ok "watcher: prefix 555 (Proton's folder): shim in" cmp "$PKG/igdext64.dll" "$P555/$FAUX/igdext64.dll"
 ok "watcher: prefix 555: Proton's folder not marked" test ! -e "$P555/$FAUX/$MARK"
 ok "watcher: prefix 555: ControlLib.dll in" cmp "$PKG/ControlLib.dll" "$P555/drive_c/windows/system32/ControlLib.dll"
+ok "watcher: prefix 555: shim in system32" cmp "$PKG/igdext64.dll" "$P555/$S32/igdext64.dll"
 ok "watcher: the environment file is not written" cmp "$O/env1" "$ENVF"
 # the watcher waiting: a prefix whose driver store appears after the first pass gets the folder from the poll
 P666="$ST/steamapps/compatdata/666/pfx"
@@ -409,6 +427,7 @@ ok "install.sh as the watcher, waiting" wait $!
 ok "watcher, waiting: folder made in the new prefix, shim in" cmp "$PKG/igdext64.dll" "$P666/$FAUX/igdext64.dll"
 ok "watcher, waiting: the folder marked as the package's" test -f "$P666/$FAUX/$MARK"
 ok "watcher, waiting: ControlLib.dll in" cmp "$PKG/ControlLib.dll" "$P666/drive_c/windows/system32/ControlLib.dll"
+ok "watcher, waiting: shim in system32 of the new prefix" cmp "$PKG/igdext64.dll" "$P666/$S32/igdext64.dll"
 
 # ---- 7. per game: enable.sh, xmx-launch.sh, disable.sh, on a prefix of another launcher
 OTHER="$S/other/pfx"; CONF="$S/other/launch.conf"; mkdir -p "$OTHER/drive_c/windows/system32"
@@ -510,6 +529,8 @@ done
 ok "uninstall: Proton's folders stay (prefixes 111, 222, 555)" test -d "$P111/$FAUX" -a -d "$P222/drive_c/windows/system32/DriverStore/FileRepository/igd_faux.inf_1" -a -d "$P555/$FAUX"
 [ "$CASES" = 1 ] && ok "uninstall: prefix 777's folder in driverstore gone, proton-cachyos' file back" \
   test ! -e "$P777/$FAUX" -a "$(cat "$P777/$UP/igdext64.dll")" = "proton-cachyos' igdext in prefix 777"
+ok "uninstall: prefix 999: system32's own igdext64.dll back" is "$P999/$S32/igdext64.dll" "somebody else's igdext in system32"
+ok "uninstall: no shim left in system32 (prefixes 111, 444, 555)" test ! -e "$P111/$S32/igdext64.dll" -a ! -e "$P444/$S32/igdext64.dll" -a ! -e "$P555/$S32/igdext64.dll"
 ok "uninstall: main library untouched by the package" diff -r "$ST" "$S/ref/Steam"
 ok "uninstall: second library untouched by the package" diff -r "$L2" "$S/ref/lib2"
 ok "uninstall.sh again" run "$O/uninstall2" bash "$PKG/uninstall.sh"
