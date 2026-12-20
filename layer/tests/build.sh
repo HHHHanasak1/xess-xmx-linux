@@ -43,6 +43,10 @@ glslangValidator -V --target-env vulkan1.1 -S comp "$T/../src/fill.comp" -o "$O/
 # thread in their order and go out apart, with the structures they came with, and pass through again afterwards
 "${CC[@]}" "${INC[@]}" -o "$O/test_pace" "$T/test_pace.c" "$T/../src/pace.c" -lpthread
 "$O/test_pace" "$O"
+# the rule that turns the pacing on and off (src/pace.c included), fed with made-up ready times: frame generation's
+# images, images that pacing evens out (the hold against flapping), frame generation turned off, A/B stretches
+"${CC[@]}" "${INC[@]}" -o "$O/test_pace_rule" "$T/test_pace_rule.c" -lpthread
+"$O/test_pace_rule"
 "${CC[@]}" -o "$O/test_cmk" "$T/test_cmk.c" "$T/../src/cmk.c"
 # the offline kernel set (zebins with the cmk_pack.py image of each), if present
 CMK_SET="${CMK_SET:-$HOME/decouple-exp/out/nlpi}"

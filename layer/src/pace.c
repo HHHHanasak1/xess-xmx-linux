@@ -19,6 +19,12 @@
  *    max(ready, previous present + K * that mean), whatever its place in a rendered frame: frame generation's
  *    images come out at their own mean rate. Holds are bounded (four mean times + 2 ms, 60 ms). Otherwise each
  *    image is presented as soon as it is dequeued (no wait for the GPU).
+ *    The rule comes on after 8 such checks in a row (one per image) and goes off after 24 without. Where pacing
+ *    itself evens out when the images become ready (the game waits for the images the layer holds), that turned it
+ *    off and on again every second or two (Forza Horizon 6 with FSR_FG=inject: 24 times in 60 s; Wuthering Waves
+ *    under SteamOS's frame limit: 8 times in 60 s, with longer holds). So once it has come on again within 5 s of
+ *    going off, it goes off only after that long without images in a row: 1 s, then 4, 16 and 60 s, until the
+ *    presents pass through again (5 s off).
  * The rule needs no image count and no steady pattern inside a frame. A game's own XeSS-FG at 4x has none: it
  * presents the rendered frame only a fourth of a frame after the GPU finished the first generated image, which is
  * right before the next frame's first Present, and with a Vulkan queue for each D3D12 queue
@@ -134,6 +140,10 @@ struct xpace {
    bool ab_off;                 /* ... and whether pacing is held off in it */
    unsigned ab_n;               /* ... and the images that became ready in it */
    int bad;                     /* checks in a row that found no images in a row */
+   uint64_t bad_from;           /* ... since when (the ready time of the first of them; 0: the last check found some) */
+   uint64_t off_at;             /* when the rule went off by itself (0: it is on, or came on again since) */
+   uint64_t off_hold;           /* ns: how long it must find none in a row before it goes off (0: the 24 checks) */
+   unsigned flaps;              /* times it came on again within 5 s of going off, since the presents were deferred */
    int extra_images;            /* XMX_LAYER_PACE_IMAGES: swap chain images added (default 2) */
    /* log */
    FILE *log;
@@ -296,12 +306,29 @@ classify_rule(struct xpace *p)
    p->inrow = tiny;
    p->good = ok ? p->good + 1 : 0;
    p->bad = ok ? 0 : p->bad + 1;
+   const uint64_t now = r[NHIST - 1];
+   p->bad_from = ok ? 0 : p->bad_from ? p->bad_from : now;
    const bool was = p->active;
-   /* on after 8 checks, off after 24 */
-   p->active = p->mode == 1 && !p->ab_off && (p->active ? p->bad < 24 : p->good >= 8);
+   /* on after 8 checks; off after 24, and after off_hold without images in a row */
+   p->active = p->mode == 1 && !p->ab_off &&
+               (p->active ? p->bad < 24 || now - p->bad_from < p->off_hold : p->good >= 8);
+   if (was && !p->active && !p->ab_off)
+      p->off_at = now;   /* the rule's own off; an A/B stretch that holds pacing off is not one */
+   char why[112] = "";
+   if (!was && p->active && p->off_at && now - p->off_at < 5000 * MS) {
+      /* back within 5 s: the hold grows (1, 4, 16, 60 s) */
+      p->flaps++;
+      p->off_hold = p->off_hold ? p->off_hold * 4 : 1000 * MS;
+      if (p->off_hold > 60000 * MS)
+         p->off_hold = 60000 * MS;
+      snprintf(why, sizeof(why), "; on again %.2f s after it went off (%u): off from now on after %.0f s without",
+               (now - p->off_at) / 1e9, p->flaps, p->off_hold / 1e9);
+   }
+   if (!was && p->active)
+      p->off_at = 0;
    if (was != p->active)
-      plog(p, "pacing %s: %.2f ms between images on average, %d of the last %d right behind another",
-           p->active ? "ON" : "off", avg, tiny, NHIST - 1);
+      plog(p, "pacing %s: %.2f ms between images on average, %d of the last %d right behind another%s",
+           p->active ? "ON" : "off", avg, tiny, NHIST - 1, why);
 }
 
 /* ---- the watcher: the ready time of every image ---- */
@@ -509,6 +536,8 @@ arm(struct xpace *p, uint64_t call)
          yes = true;
          p->nhist = p->hpos = 0;
          p->good = p->bad = 0;
+         p->bad_from = p->off_at = p->off_hold = 0;   /* the rule's hold starts over */
+         p->flaps = 0;
          p->active = false;
          p->idle_since = 0;
          __atomic_store_n(&p->armed, true, __ATOMIC_RELEASE);
