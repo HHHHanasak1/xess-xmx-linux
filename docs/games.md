@@ -32,6 +32,7 @@ If the game still runs XeSS on DP4a or sees no Intel GPU, see [troubleshooting.m
 | Resident Evil 4 (2023) | XeSS-FG from optical flow | `OFLOW_FG=1` | Arc B390 |
 | Viewfinder | XeSS-FG from optical flow | `OFLOW_FG=1`, `-force-d3d12` after `%command%` | Arc B390 |
 | Satisfactory | XeSS SR | None | Arc A310 (Xe-HPG), by a user ([#28](https://github.com/HHHHanasak1/xess-xmx-linux/issues/28)) |
+| Final Fantasy VII Rebirth | XeSS SR, XeSS-FG (through OptiScaler) | `XESS_HEAP=1`: without it one scene turns white, in vkd3d-proton's classic descriptor mode | Arc B580 (Xe2), by a user ([#117](https://github.com/HHHHanasak1/xess-xmx-linux/issues/117)) |
 
 Wuthering Waves and Cyberpunk 2077 were tested on Mesa 26.1.2 and 26.3.0-rc1, Forza Horizon 6 with `FSR_FG=inject` on Mesa 26.3.0-rc2, Satisfactory on Mesa 26.3.0-rc1; the `XESS=auto` lines of Cyberpunk 2077, Forza Horizon 6, and CONTROL Resonant were run on the unpatched Mesa 26.3.0 with the layer, and they set these games up as `XESS=latest`, `FSR=xess FSR_FG=inject`, and `FSR=xess` did before. The measurements in [performance.md](performance.md) ran with release 20261213 on the package's Mesa 26.3.2 driver in stock mode, and, without this project, on SteamOS's Mesa 26.1.2 and Mesa 26.3.2 as released. Details for the FSR and optical-flow games are in [frame-generation.md](frame-generation.md); [#19](https://github.com/HHHHanasak1/xess-xmx-linux/issues/19) has a user's comparison in Final Fantasy VII Rebirth.
 
