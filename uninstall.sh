@@ -35,9 +35,11 @@ for s in "$STEAM/compatibilitytools.d" $XMX_SYSTOOLS; do
 done
 while IFS= read -r lib; do
   for f in "$lib"/steamapps/common/Proton*/files/lib/wine/igdext/x86_64-windows/igdext64.dll; do restore_shim "$f"; done
-  # the driver store in any case (install.sh: a prefix can hold both driverstore and DriverStore)
+  # the driver store in any case (install.sh: a prefix can hold both driverstore and DriverStore), and system32
+  # (install.sh: GE-Proton points XeSS there)
   shopt -s nocaseglob
-  for f in "$lib"/steamapps/compatdata/*/pfx/drive_c/windows/system32/[d]riverstore/[f]ilerepository/[i]gd_faux.inf_1/igdext64.dll; do
+  for f in "$lib"/steamapps/compatdata/*/pfx/drive_c/windows/system32/[d]riverstore/[f]ilerepository/[i]gd_faux.inf_1/igdext64.dll \
+           "$lib"/steamapps/compatdata/*/pfx/drive_c/windows/system32/igdext64.dll; do
     restore_shim "$f"
   done
   # the folders install.sh made where no Proton had made one (Proton 11.0): gone again, unless something else is in them
