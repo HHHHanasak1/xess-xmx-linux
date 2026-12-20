@@ -7,6 +7,8 @@
  *     timing, and a present mode: each arrives as it was given;
  *     a present with a structure the layer does not know passes through, in its place in the order;
  *  3. even intervals again: after 5 s the presents are back on the caller's thread, the order kept across the change.
+ * No release all along (the layer's last log line): every acquire finds an image, and present ids without present
+ * waits say nothing about a frame latency.
  * It prints what it found and returns 1 on a failure. The spacing of part 2 is checked with a wide margin (a loaded
  * machine wakes threads late); the order, the threads and the structures are checked exactly. */
 #define _GNU_SOURCE
@@ -413,6 +415,20 @@ main(int argc, char **argv)
    CHECK(gaps[ng / 10] > 4.0 && gaps[ng / 2] > 5.5 && gaps[ng / 2] < 8.5 && gaps[ng * 9 / 10] < 12.0,
          "frame generation's presents go out apart");
    CHECK(n_sem == 0, "%d semaphores left", n_sem);
+   /* no release, none that would have been: "device gone; in all: release <acquire> acquire, <present wait> present
+    * wait (...)" */
+   FILE *lf = fopen(logf, "r");
+   char line[1024];
+   unsigned rel_acq = 99, rel_pw = 99;
+   while (lf && fgets(line, sizeof(line), lf)) {
+      const char *x = strstr(line, "device gone; in all: release ");
+      if (x)
+         sscanf(x, "device gone; in all: release %u acquire, %u present wait", &rel_acq, &rel_pw);
+   }
+   if (lf)
+      fclose(lf);
+   printf("test_pace: releases: %u by an acquire, %u by a present wait\n", rel_acq, rel_pw);
+   CHECK(!rel_acq && !rel_pw, "releases where the game never waited: %u, %u", rel_acq, rel_pw);
    printf("test_pace: %s (the layer's log: %s)\n", fails ? "FAILED" : "ok", logf);
    return fails != 0;
 }

@@ -13,7 +13,7 @@
 #   6. VKD3D_CONFIG left alone in stock, perf and patched mode, and with a value of the launch options
 #   7. ANV_QUEUE_OVERRIDE=gc=4 in stock, perf and patched mode, and with a value of the launch options
 #   8. the layer's pacing by the route the game runs on: on by default with a game's own XeSS-FG, FSR's frame
-#      generation on XeSS-FG and OFLOW_FG, where the layer is on (none of it in patched mode);
+#      generation on XeSS-FG, FSR_FG=inject and OFLOW_FG, where the layer is on (none of it in patched mode);
 #      with it anv_xe_timeslice_us=0 and the low queue priority
 #      with a game's own XeSS-FG, IGDEXT_XEFG_LATENCY_FRAMES with OFLOW_FG, neither on the FSR routes; also where
 #      XESS=auto picks the route, and next to values of the launch options
@@ -588,7 +588,7 @@ def main():
 
     # ---- 8. The layer's pacing by the route the game runs on (XMX_LAYER_PACE=1, the layer spaces frame generation's
     # images): on by default with a game's own XeSS-FG (the game ships libxess_fg.dll), FSR's frame generation on
-    # XeSS-FG and OFLOW_FG, not with FSR_FG=inject nor in a game without XeSS-FG, and only where the layer is on (not in
+    # XeSS-FG, FSR_FG=inject and OFLOW_FG, not in a game without XeSS-FG, and only where the layer is on (not in
     # patched mode: neither the pacing nor IGDEXT_XELL_GPU nor the frame latency). With the pacing on, what the route
     # needs for it: with a game's own XeSS-FG the kernel's own time slice for the perf driver's queues and the low
     # queue priority, with OFLOW_FG a frame latency of the Presents per rendered frame + 2 for XeSS-FG's swap chain,
@@ -668,10 +668,12 @@ def main():
             ("FSR=xess, no XMX_LAYER_PACE: the pacing by default, nothing else", "fsr-fg", perf, "FSR=xess", False, None,
              "p"),
             ("XESS=auto on FSR 3.1+, no XMX_LAYER_PACE", "fsr-fg", perf, "XESS=auto XESS_FG=3", False, None, "p"),
-            ("FSR_FG=inject, no XMX_LAYER_PACE: no pacing by default", "xess-sr+fsr-up", perf, "FSR_FG=inject", False,
-             None, ""),
+            ("FSR_FG=inject, no XMX_LAYER_PACE: the pacing by default, nothing else", "xess-sr+fsr-up", perf,
+             "FSR_FG=inject", False, None, "p"),
+            ("FSR_FG=inject with XMX_LAYER_PACE=0: no pacing", "xess-sr+fsr-up", perf, "XMX_LAYER_PACE=0 FSR_FG=inject",
+             False, None, ""),
             ("XESS=auto on an FSR upscaler with XESS_FG=3 (FSR_FG=inject), no XMX_LAYER_PACE", "xess-sr+fsr-up", perf,
-             "XESS=auto XESS_FG=3", False, None, ""),
+             "XESS=auto XESS_FG=3", False, None, "p"),
             ("XESS=auto OFLOW_FG=1 where neither fits, no XMX_LAYER_PACE", "neither", perf, "XESS=auto OFLOW_FG=1",
              False, "4", "p"),
             ("a game's own XeSS-FG, not installed", "old-xess+fsr", {}, "", False, None, ""),

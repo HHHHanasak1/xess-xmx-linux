@@ -61,8 +61,8 @@
 # does not submit the game's command lists one at a time where XeSS frame generation's own D3D12 queue would share a
 # Vulkan queue with the game's (anv_queues). VKD3D_CONFIG is left alone (anv_queues says why). Where the package's
 # layer is on (not in patched mode), by the route the game runs on (pacing): XMX_LAYER_PACE=1 with a game's own
-# XeSS-FG, FSR's frame generation on XeSS-FG and OFLOW_FG (not with FSR_FG=inject), IGDEXT_XELL_GPU=1 with a game's
-# own XeSS-FG; and with the pacing on, with a game's own XeSS-FG
+# XeSS-FG, FSR's frame generation on XeSS-FG, FSR_FG=inject and OFLOW_FG, IGDEXT_XELL_GPU=1 with a game's own XeSS-FG;
+# and with the pacing on, with a game's own XeSS-FG
 # anv_xe_timeslice_us=0, the kernel's own time slice for the perf driver's queues, and next to that slice (not next to
 # another one of the launch options) XMX_LAYER_QUEUE_PRIORITY=low;
 # with OFLOW_FG a frame latency of the Presents per rendered frame + 2 for XeSS-FG's swap chain
@@ -788,10 +788,11 @@ def pacing(s, route, game="", found=None):
     one is shown) by the route the game runs on, with what that route needs for it; a value of the launch options
     stays as it is (XMX_LAYER_PACE=0 turns the pacing off, and with it what comes with it).
     On by default where it was measured to help: a game's own XeSS-FG (route "own" in a game that ships
-    libxess_fg.dll), FSR's frame generation on XeSS-FG (route "fsr") and OFLOW_FG (route "oflow"). Arc B390, 144 Hz
-    VRR: shown images +28 to +47 % where some were never shown, 1% low x1.7-2.1, at 1.7-3.2 % of the frame rate.
-    Off by default with FSR_FG=inject (route "inject"), where the rule that turns it on and off flapped (Forza
-    Horizon 6), and where the game ships no XeSS-FG.
+    libxess_fg.dll), FSR's frame generation on XeSS-FG (route "fsr"), FSR_FG=inject (route "inject") and OFLOW_FG
+    (route "oflow"). Arc B390, 144 Hz VRR: shown images +28 to +47 % where some were never shown, 1% low x1.7-2.1, at
+    1.7-3.2 % of the frame rate; Forza Horizon 6 with FSR_FG=inject at 3x: 119 in place of 85 images shown a second,
+    at 2 % of its benchmark's frame rate (8-10 % before the layer released the image its acquire waits for).
+    Off by default where the game ships no XeSS-FG.
     A game's own XeSS-FG also gets IGDEXT_XELL_GPU=1, with or without the pacing: the low latency's wait then starts
     a frame no sooner than its work is due at the GPU (Cyberpunk 2077 at 3x, paced: frame start to screen 57.5 in
     place of 64.5 ms, at 0.4-0.8 % of the frame rate; neutral where a frame's work reaches an idle GPU).
@@ -829,7 +830,7 @@ def pacing(s, route, game="", found=None):
         if k not in env and k not in SETTINGS:
             SETTINGS[k] = v
             chosen.append("%s=%s" % (k, v))
-    if xefg or route in ("fsr", "oflow"):
+    if xefg or route in ("fsr", "inject", "oflow"):
         default("XMX_LAYER_PACE", "1")
     if xefg:
         default("IGDEXT_XELL_GPU", "1")

@@ -44,9 +44,15 @@ glslangValidator -V --target-env vulkan1.1 -S comp "$T/../src/fill.comp" -o "$O/
 "${CC[@]}" "${INC[@]}" -o "$O/test_pace" "$T/test_pace.c" "$T/../src/pace.c" -lpthread
 "$O/test_pace" "$O"
 # the rule that turns the pacing on and off (src/pace.c included), fed with made-up ready times: frame generation's
-# images, images that pacing evens out (the hold against flapping), frame generation turned off, A/B stretches
+# images, images that pacing evens out (the hold against flapping), frame generation turned off, A/B stretches; the
+# release's bookkeeping by hand (frame latency, acquire) and the GPU figures from made-up fdinfo files
 "${CC[@]}" "${INC[@]}" -o "$O/test_pace_rule" "$T/test_pace_rule.c" -lpthread
 "$O/test_pace_rule"
+# the release (src/pace.c included) against a model of vkd3d-proton's swap chain and of a display, in real time (40 s):
+# a Present at its frame latency and an acquire never wait for an image the layer holds made, no release where the
+# game does not wait, the A/B stretches, a swap chain made anew and one destroyed while images are held
+"${CC[@]}" "${INC[@]}" -o "$O/test_pace_release" "$T/test_pace_release.c" -lpthread
+"$O/test_pace_release" "$O"
 "${CC[@]}" -o "$O/test_cmk" "$T/test_cmk.c" "$T/../src/cmk.c"
 # the offline kernel set (zebins with the cmk_pack.py image of each), if present
 CMK_SET="${CMK_SET:-$HOME/decouple-exp/out/nlpi}"

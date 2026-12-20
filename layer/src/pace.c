@@ -48,9 +48,58 @@
  * XMX_LAYER_PACE_K (default 0.97), XMX_LAYER_PACE_LOG=<file>, XMX_LAYER_PACE_TRACE=1: one line per present
  * (P: deferred, T: passed through, C and R with =log: called and ready).
  * XMX_LAYER_PACE_AB=<seconds>: pacing is allowed and held off in turn, that long each, and the log says how many
- * images a second became ready in each stretch ("ab: ..."): what pacing costs in frame rate, read off one launch. */
+ * images a second became ready in each stretch ("ab: ..."): what pacing costs in frame rate, read off one launch.
+ *
+ * Holds cost frame rate where the game waits for an image the layer holds after the GPU made it, in two places (Arc
+ * B390, SteamOS, December 2026). A release ends such a wait: the presenter presents images it holds made at once, in
+ * order (with any present queued before one), and paces the rest from there.
+ *  - the acquire: vkd3d-proton's queue thread found no free image while the layer held some (Forza Horizon 6 with
+ *    FSR_FG=inject: acquire blocked 731 ms a second, 3% fewer images). A step of the acquire that finds none while the
+ *    layer holds a made image of that swap chain releases the oldest of them; while it holds one, the first step does
+ *    not wait, so that comes at once. Forza Horizon 6 at 3x, 3 runs each: 2% of the images lost to the holds
+ *    (benchmark 118-119 against 121), and refreshes with a new image 119 a second (1% low 48-51) against 85 (32).
+ *    XMX_LAYER_PACE_RELEASE_ALL=1 releases every made image there: 90-102 (45-48), the ones right behind another
+ *    replaced under gamescope (see the present wait);
+ *  - the present wait: in FIFO with VK_KHR_present_wait, vkd3d-proton lets Present return only once fewer than its
+ *    frame latency L of its presents are unfinished, and a present is finished when the present wait for its id
+ *    returns (its wait thread waits for one present after the other). A held present is shown later, and the game's
+ *    Present waits for it (Resident Evil 4 with OFLOW_FG and vkd3d-proton's frame latency of 3, under SteamOS's
+ *    frame limit: 9.2-9.6% fewer images; CONTROL under the limit: 2.8%). The layer sees the id of every present and
+ *    the return of every present wait (vkWaitForPresentKHR, vkWaitForPresent2KHR), so at each present call it counts
+ *    the unfinished presents U, that one included. U reaches L only while the game waits in that Present, which
+ *    makes no further present until the oldest unfinished one is finished: if the layer holds that one with its
+ *    image made (or once it is made), it releases. That the wait thread waits for the oldest unfinished present is no
+ *    reason by itself: it always does. L is not known here: vkd3d-proton reads it from the Win32 environment, where
+ *    the shim may have set it, when the D3D12 swap chain is made. The layer takes the most U seen at a present call,
+ *    and at least VKD3D_SWAPCHAIN_LATENCY_FRAMES of its own environment or 3 (the shim only raises it, to a frame's
+ *    presents + 2). Until a game has reached its L, a release can come at a lower U; the next present call shows it
+ *    (it comes while the released present is unfinished: "not needed" in the log) and the estimate rises with it.
+ *    Where L is below that floor (IGDEXT_XEFG_LATENCY_FRAMES=1 or 2), the present wait never releases.
+ *    A release there presents the image the game waits for right after the one before (CONTROL at 4x: half the
+ *    images, 1.8-2.6 ms after the one before in the median), and the swap chain under gamescope is MAILBOX: the one
+ *    before is replaced. CONTROL lost no images to the holds with it (1.3% without) but showed them less evenly than
+ *    without pacing (the refreshes with a new image, 1% low: 44-50 per second against 62-64; 80 without the release).
+ *    So it releases at the frame latency only with XMX_LAYER_PACE_RELEASE=2, and the log counts the releases there
+ *    would have been ("due"). Without either it does not take the present waits at all: the application calls the
+ *    driver's own (xpace_proc). Resident Evil 4 with OFLOW_FG, whose frame latency the hook raises to a frame's
+ *    presents + 2, lost 1% to the holds; with vkd3d-proton's 3 (XESS_LATENCY_FRAMES=off) 9.2%. XMX_LAYER_PACE_RELEASE=0: no release at all.
+ * The 2 s line also says what holding the images cost, read off rather than measured by turns, and for the log only:
+ * the releases (images, ms of holds cut); the time the game waited while the layer held a made image it needed (an
+ * acquire; a Present at its frame latency); the present waits on held presents; the application's queue commands'
+ * waits for the queue lock while the layer presents; and from the DRM fdinfo of the process (xe: drm-cycles and
+ * drm-total-cycles, i915: drm-engine in ns; the render and compute engines) the game's GPU busy share and the GPU time
+ * left idle while the layer held the game back: est. cost = that idle time / the time. fdinfo is read on a thread of
+ * the layer at the start and the end of such a wait (2 ms apart at least) and once a second, only with the log and
+ * XMX_LAYER_PACE_GPU=1: a read took 0.5 to 2.8 ms, up to 380 ms a second, and the GPU idles after a hold rather than
+ * in it (est. cost 0.36% where the holds cost 9.2% of the images). The "ab:" lines carry the same for each
+ * stretch.
+ * A stall (the log only): where no present has been called for 5 s, a line says once what the layer's threads wait
+ * for and how many of the application's threads wait in the layer (acquire, present wait, room in the queue, the
+ * queue to empty), so that a game that hangs shows whether it hangs in the layer. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -68,13 +117,15 @@
 #define MAXIMG 16
 #define NJOB 64
 #define NHIST 48
+#define NPID 32                 /* unfinished presents followed (vkd3d-proton's frame latency is 16 at most) */
 #define MS 1000000ull
 
 #define PACE_FNS(X) \
    X(QueueSubmit) X(QueueSubmit2) X(QueueSubmit2KHR) X(QueueBindSparse) X(QueueWaitIdle) X(DeviceWaitIdle) \
    X(QueuePresentKHR) X(AcquireNextImageKHR) X(AcquireNextImage2KHR) X(CreateSwapchainKHR) X(DestroySwapchainKHR) \
    X(GetSwapchainImagesKHR) X(SetHdrMetadataEXT) X(ReleaseSwapchainImagesKHR) X(ReleaseSwapchainImagesEXT) \
-   X(CreateSemaphore) X(DestroySemaphore) X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences)
+   X(CreateSemaphore) X(DestroySemaphore) X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) \
+   X(WaitForPresentKHR) X(WaitForPresent2KHR)
 
 struct pq {
    VkQueue h;
@@ -91,6 +142,19 @@ struct psw {
    VkResult sticky;             /* a deferred present failed: presents pass through until the swap chain is gone */
    int pending;                 /* queued presents not presented yet */
    int want;                    /* the presenter waits for m: a polling acquire steps aside (mutexes are not fair) */
+   /* the present ids and the application's present waits (the release at the frame latency; p->m) */
+   uint64_t pid[NPID];          /* the presents called and not finished, oldest first (a ring from pid0): their ids */
+   uint64_t pjob[NPID];         /* ... and their jobs on the layer's thread (index + 1; 0: passed through) */
+   unsigned pid0, npid;
+   uint64_t done;               /* the highest id a present wait has returned for: every present up to it is finished */
+   unsigned waits;              /* present waits returned (0: the application does not wait, the ids say nothing) */
+   unsigned lat;                /* the most unfinished presents seen at a present call: the frame latency, estimated */
+   uint64_t blk_id, blk_from;   /* the present a Present waits for (U reached the frame latency), since (0: none) */
+   uint64_t hb_from;            /* ... since when the layer holds it with its image made (0: it does not) */
+   uint64_t rel_id;             /* the present a release at the frame latency was for: the next call shows if needed */
+   uint64_t pw_id, pw_from;     /* a present wait for a present the layer holds, since (pw_from 0: no longer held) */
+   bool acq_wait;               /* an acquire waits while the layer holds a made image of this swap chain ... */
+   uint64_t acq_from;           /* ... since (0: no longer) */
 };
 
 struct pjob {
@@ -105,6 +169,54 @@ struct pjob {
    VkPresentModeKHR mode;
    uint64_t call, ready;        /* ns: vkQueuePresentKHR called, image ready (GPU done) */
    bool watched, nowait;        /* nowait: no fence (the watcher skips it) */
+};
+
+/* what holding the images cost the application (the log only): per 2 s line, per A/B stretch and in all */
+struct pcost {
+   unsigned rel_acq, rel_pw;    /* releases: an acquire found no image; a Present waited at its frame latency */
+   unsigned due_acq, due_pw;    /* ... the same with XMX_LAYER_PACE_RELEASE=0: releases there would have been */
+   unsigned rel_img, rel_extra; /* ... images they presented; releases at the frame latency that were not needed */
+   double cut;                  /* ms of holds the releases cut */
+   double acq, blk;             /* ms the game waited while the layer held a made image it needed: acquire, Present */
+   double pw;                   /* ms of present waits for presents the layer held */
+   double flw;                  /* ms a Present waited at its frame latency in all (the display's part included) */
+};
+
+/* the game's GPU time from DRM fdinfo (render and compute engines, every DRM client of the process) */
+#define GPU_FDS 16
+#define GPU_CLS 6
+struct gcls {
+   char name[12];
+   uint64_t busy, total;        /* busy cycles and the GPU's timestamp (xe), or busy ns (i915: total 0) */
+   unsigned cap;                /* engines of the class */
+};
+struct gsample {
+   uint64_t t, sig;             /* ns (CLOCK_MONOTONIC); the clients it was read from */
+   unsigned n;
+   struct gcls c[GPU_CLS];
+};
+struct gtot {                   /* running totals, ns */
+   uint64_t busy, span;         /* GPU busy over the time between samples */
+   uint64_t idle, held, unk;    /* the time the layer held the game back: GPU idle in it, all of it, without figures */
+   uint64_t reads, read_ns;
+};
+struct gpu {
+   bool on;                     /* the thread runs (set before it starts) */
+   pthread_mutex_t m;           /* everything below; taken after p->m, never before it */
+   pthread_cond_t cv;
+   pthread_t th;
+   bool quit, req;
+   unsigned hb_n;               /* waits holding the game back now (acquire, Present) ... */
+   uint64_t hb_since, hb_int;   /* ... since; their time before that (ns) */
+   struct gsample prev;
+   bool have;
+   uint64_t prev_int, last_read;
+   struct gtot tot;
+   /* the sampler thread's own */
+   int fd[GPU_FDS];
+   unsigned nfd;
+   uint64_t scanned;
+   bool rescan;
 };
 
 struct xpace {
@@ -145,6 +257,29 @@ struct xpace {
    uint64_t off_hold;           /* ns: how long it must find none in a row before it goes off (0: the 24 checks) */
    unsigned flaps;              /* times it came on again within 5 s of going off, since the presents were deferred */
    int extra_images;            /* XMX_LAYER_PACE_IMAGES: swap chain images added (default 2) */
+   /* the release (XMX_LAYER_PACE_RELEASE): the jobs below rel_to go out at once */
+   int release;                 /* 0 none, 1 at an acquire (default), 2 also at the frame latency */
+   bool release_one;            /* an acquire's release: the oldest image held made only (XMX_LAYER_PACE_RELEASE_ALL=1: all) */
+   unsigned lat_floor;          /* the frame latency at least: VKD3D_SWAPCHAIN_LATENCY_FRAMES of the environment or 3 */
+   unsigned lat_last;           /* ... and as learnt on the last swap chain destroyed (where a new one starts) */
+   uint64_t rel_to;
+   uint64_t rel_plan;           /* when the last job a release presented would have gone out (0: not known) */
+   bool holding;                /* the presenter waits for the head job's image or time */
+   bool presenting;             /* ... presents the head job */
+   pthread_cond_t rcv;          /* its wait for the time: a release and the end wake it */
+   /* a stall (the log): no present call for 5 s; what the threads wait for (all atomic) */
+   uint64_t last_call;          /* the last vkQueuePresentKHR call, deferred or passed through */
+   bool stall_said;             /* the stall line is written (until the next present call) */
+   uint64_t pres_t0;            /* the presenter in its present (the swap chain's lock, the queue's, the call) since */
+   int in_acq, in_pw, in_room, in_flush;   /* application threads in an acquire, a present wait, the wait for room in
+                                              the queue, the wait for presents to go out (flush) */
+   struct pq *pres_q;           /* (atomic) the queue whose lock the presenter holds to present */
+   uint64_t lw_ns, lw_max;      /* (atomic) the application's queue commands waiting for that lock: ns, longest */
+   unsigned lw_n;
+   struct psw *last_sw;         /* the swap chain of the last present with an id (the log's frame latency) */
+   struct pcost lc, sc, tc;     /* per 2 s line, per A/B stretch, in all */
+   struct gpu gpu;
+   struct gtot g_log, g_ab;     /* the GPU totals at the last 2 s line, at the start of the stretch */
    /* log */
    FILE *log;
    bool trace;
@@ -152,6 +287,8 @@ struct xpace {
    unsigned l_pres, l_active, l_held, l_cut;
    double l_hold, l_hold_max, l_late_max, l_call_max, l_lockw_max, l_acq, l_acq_max, l_lat, l_sub_max;
 };
+
+#define COST(p, f, v) ((p)->lc.f += (v), (p)->sc.f += (v), (p)->tc.f += (v))
 
 static struct xpace *paces[4];
 static pthread_mutex_t paces_m = PTHREAD_MUTEX_INITIALIZER;
@@ -238,14 +375,527 @@ psw_of(struct xpace *p, VkSwapchainKHR h)
 #define QLOCK(q) do { if (q) pthread_mutex_lock(&(q)->m); } while (0)
 #define QUNLOCK(q) do { if (q) pthread_mutex_unlock(&(q)->m); } while (0)
 
+/* QLOCK on the application's thread: the time it waits there while the presenter presents is counted (the log) */
+static void
+qlock_app(struct xpace *p, struct pq *q)
+{
+   if (!q || !pthread_mutex_trylock(&q->m))
+      return;
+   const bool pres = __atomic_load_n(&p->pres_q, __ATOMIC_RELAXED) == q;
+   const uint64_t t0 = pres ? now_ns() : 0;
+   pthread_mutex_lock(&q->m);
+   if (!pres)
+      return;
+   const uint64_t w = now_ns() - t0;
+   __atomic_add_fetch(&p->lw_ns, w, __ATOMIC_RELAXED);
+   __atomic_add_fetch(&p->lw_n, 1, __ATOMIC_RELAXED);
+   uint64_t m = __atomic_load_n(&p->lw_max, __ATOMIC_RELAXED);
+   while (w > m && !__atomic_compare_exchange_n(&p->lw_max, &m, w, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      ;
+}
+
 /* waits until no present of s (all swap chains: NULL) is queued */
 static void
 flush(struct xpace *p, struct psw *s)
 {
    pthread_mutex_lock(&p->m);
+   __atomic_add_fetch(&p->in_flush, 1, __ATOMIC_RELAXED);
    while (!p->quit && (s ? s->pending > 0 : p->head < p->tail))
       pthread_cond_wait(&p->cv, &p->m);
+   __atomic_sub_fetch(&p->in_flush, 1, __ATOMIC_RELAXED);
    pthread_mutex_unlock(&p->m);
+}
+
+/* ---- the game's GPU time, from DRM fdinfo (the log only) ----
+ * The sampler thread reads the fdinfo of every DRM client of the process (one file of each, found through
+ * /proc/self/fd) when the layer starts and stops holding the game back (hb_mark), 2 ms apart at least, and once a
+ * second. Between two samples, the busy share of the render and compute engines: xe drm-cycles-<class> over
+ * drm-total-cycles-<class>, i915 drm-engine-<class> ns over the time; for each kind summed over the clients, divided by
+ * its engines (drm-engine-capacity-<class>), the kinds added up, 1 at most. The time in between in which the layer held
+ * the game back counts as idle by the rest. A file that cannot be read or has no such figures counts as none. */
+static const char *gpu_root = "/proc/self";   /* the tests' files instead */
+
+static struct gcls *
+gcls_of(struct gcls *c, unsigned *n, const char *name, size_t len)
+{
+   for (unsigned i = 0; i < *n; i++)
+      if (strlen(c[i].name) == len && !memcmp(c[i].name, name, len))
+         return &c[i];
+   if (*n == GPU_CLS || len >= sizeof(c[0].name))
+      return NULL;
+   struct gcls *k = &c[(*n)++];
+   memset(k, 0, sizeof(*k));
+   memcpy(k->name, name, len);
+   return k;
+}
+
+/* one fdinfo: whether it is a DRM client's; its id; the figures of its render and compute engines */
+static bool
+gpu_parse(const char *buf, uint64_t *id, struct gcls *c, unsigned *n)
+{
+   static const char *const kinds[] = { "rcs", "ccs", "render", "compute" };
+   static const char *const keys[] = { "drm-cycles-", "drm-total-cycles-", "drm-engine-capacity-", "drm-engine-" };
+   bool drm = false;
+   *id = 0;
+   *n = 0;
+   for (const char *l = buf; *l;) {
+      const char *e = strchr(l, '\n');
+      const size_t len = e ? (size_t)(e - l) : strlen(l);
+      const char *colon = memchr(l, ':', len);
+      if (colon) {
+         const size_t klen = (size_t)(colon - l);
+         const uint64_t v = strtoull(colon + 1, NULL, 10);
+         if (klen == 10 && !memcmp(l, "drm-driver", 10))
+            drm = true;
+         else if (klen == 13 && !memcmp(l, "drm-client-id", 13))
+            *id = v;
+         for (unsigned k = 0; k < 4; k++) {
+            const size_t kl = strlen(keys[k]);
+            if (klen <= kl || memcmp(l, keys[k], kl))
+               continue;
+            bool want = false;
+            for (unsigned w = 0; w < 4; w++)
+               want |= strlen(kinds[w]) == klen - kl && !memcmp(l + kl, kinds[w], klen - kl);
+            struct gcls *x = want ? gcls_of(c, n, l + kl, klen - kl) : NULL;
+            if (x && k == 0)
+               x->busy = v;
+            else if (x && k == 1)
+               x->total = v;
+            else if (x && k == 2)
+               x->cap = (unsigned)v;
+            else if (x)
+               x->busy = v;   /* drm-engine-<class>: <ns> ns */
+            break;
+         }
+      }
+      l = e ? e + 1 : l + len;
+   }
+   return drm;
+}
+
+static bool
+gpu_read(const char *path, char *buf, size_t n)
+{
+   const int f = open(path, O_RDONLY | O_CLOEXEC);
+   if (f < 0)
+      return false;
+   size_t k = 0;
+   ssize_t r;
+   while (k + 1 < n && (r = read(f, buf + k, n - 1 - k)) > 0)
+      k += (size_t)r;
+   close(f);
+   buf[k] = 0;
+   return k > 0;
+}
+
+/* the DRM clients of the process: one file of each (the sampler thread's own list) */
+static void
+gpu_scan(struct gpu *g)
+{
+   char path[600], link[64], buf[8192];
+   uint64_t keys[GPU_FDS];
+   g->nfd = 0;
+   snprintf(path, sizeof(path), "%s/fd", gpu_root);
+   DIR *d = opendir(path);
+   if (!d)
+      return;
+   const struct dirent *e;
+   for (unsigned seen = 0; g->nfd < GPU_FDS && seen < 100000 && (e = readdir(d)); seen++) {
+      if (e->d_name[0] < '0' || e->d_name[0] > '9')
+         continue;
+      const ssize_t k = readlinkat(dirfd(d), e->d_name, link, sizeof(link) - 1);
+      if (k <= 9)
+         continue;
+      link[k] = 0;
+      if (memcmp(link, "/dev/dri/", 9))
+         continue;
+      snprintf(path, sizeof(path), "%s/fdinfo/%s", gpu_root, e->d_name);
+      uint64_t id;
+      unsigned n;
+      struct gcls c[GPU_CLS];
+      if (!gpu_read(path, buf, sizeof(buf)) || !gpu_parse(buf, &id, c, &n) || !n)
+         continue;
+      /* a client's id is its own within a device: the node's number goes with it */
+      const char *m = link + k;
+      while (m > link && m[-1] >= '0' && m[-1] <= '9')
+         m--;
+      const uint64_t key = id << 16 | (strtoull(m, NULL, 10) & 0xffff);
+      bool dup = false;
+      for (unsigned i = 0; i < g->nfd; i++)
+         dup |= keys[i] == key;
+      if (dup)
+         continue;
+      keys[g->nfd] = key;
+      g->fd[g->nfd++] = (int)strtol(e->d_name, NULL, 10);
+   }
+   closedir(d);
+}
+
+static bool
+gpu_sample(const struct gpu *g, struct gsample *s)
+{
+   char path[600], buf[8192];
+   memset(s, 0, sizeof(*s));
+   for (unsigned i = 0; i < g->nfd; i++) {
+      snprintf(path, sizeof(path), "%s/fdinfo/%d", gpu_root, g->fd[i]);
+      uint64_t id;
+      unsigned n;
+      struct gcls c[GPU_CLS];
+      if (!gpu_read(path, buf, sizeof(buf)) || !gpu_parse(buf, &id, c, &n) || !n)
+         return false;   /* closed, or another file under that number now: found again */
+      s->sig = s->sig * 1000003 + id + 1;
+      for (unsigned k = 0; k < n; k++) {
+         struct gcls *x = gcls_of(s->c, &s->n, c[k].name, strlen(c[k].name));
+         if (!x)
+            continue;
+         x->busy += c[k].busy;
+         x->total = c[k].total > x->total ? c[k].total : x->total;
+         x->cap = c[k].cap > x->cap ? c[k].cap : x->cap;
+      }
+   }
+   return s->n > 0;
+}
+
+/* the busy share between two samples (-1: no figures) */
+static double
+gpu_busy(const struct gsample *a, const struct gsample *b)
+{
+   if (a->sig != b->sig || b->t <= a->t)
+      return -1;
+   double busy = 0;
+   bool any = false;
+   for (unsigned i = 0; i < b->n; i++) {
+      const struct gcls *y = &b->c[i], *x = NULL;
+      for (unsigned k = 0; k < a->n; k++)
+         if (!strcmp(a->c[k].name, y->name))
+            x = &a->c[k];
+      if (!x || y->busy < x->busy || (y->total && y->total <= x->total))
+         continue;
+      const double f = (double)(y->busy - x->busy) / (y->total ? (double)(y->total - x->total) : (double)(b->t - a->t));
+      busy += f / (y->cap > 1 ? y->cap : 1);
+      any = true;
+   }
+   return !any ? -1 : busy > 1 ? 1 : busy;
+}
+
+/* g->m held: a sample (NULL: none could be read) into the totals */
+static void
+gpu_account(struct gpu *g, const struct gsample *s)
+{
+   if (!s) {
+      g->have = false;
+      g->rescan = true;
+      return;
+   }
+   const uint64_t I = g->hb_int + (g->hb_n && s->t > g->hb_since ? s->t - g->hb_since : 0);
+   if (g->have) {
+      const double b = gpu_busy(&g->prev, s);
+      const uint64_t dt = s->t - g->prev.t, dI = I > g->prev_int ? I - g->prev_int : 0;
+      g->tot.held += dI;
+      if (b >= 0) {
+         g->tot.busy += (uint64_t)(b * (double)dt);
+         g->tot.span += dt;
+         g->tot.idle += (uint64_t)((1 - b) * (double)dI);
+      } else {
+         g->tot.unk += dI;
+      }
+   }
+   g->prev = *s;
+   g->prev_int = I;
+   g->have = true;
+}
+
+static void *
+gpu_main(void *arg)
+{
+   struct gpu *g = arg;
+   pthread_mutex_lock(&g->m);
+   for (;;) {
+      /* a request, or a second since the last read; then 2 ms after the last read at least (the requests until then
+       * are one) */
+      struct timespec ts;
+      abs_ts(&ts, g->last_read + 1000 * MS);
+      while (!g->quit && !g->req && pthread_cond_timedwait(&g->cv, &g->m, &ts) != ETIMEDOUT)
+         ;
+      abs_ts(&ts, g->last_read + 2 * MS);
+      while (!g->quit && now_ns() < g->last_read + 2 * MS && pthread_cond_timedwait(&g->cv, &g->m, &ts) != ETIMEDOUT)
+         ;
+      if (g->quit)
+         break;
+      g->req = false;
+      pthread_mutex_unlock(&g->m);
+      const uint64_t t0 = now_ns();
+      /* the clients again every 10 s, and 2 s after a file could not be read */
+      if (t0 - g->scanned >= 10000 * MS || (g->rescan && t0 - g->scanned >= 2000 * MS)) {
+         gpu_scan(g);
+         g->scanned = t0;
+         g->rescan = false;
+      }
+      const uint64_t t1 = now_ns();
+      struct gsample s;
+      const bool ok = gpu_sample(g, &s);
+      const uint64_t t2 = now_ns();
+      s.t = t1 + (t2 - t1) / 2;
+      pthread_mutex_lock(&g->m);
+      g->last_read = t2;
+      g->tot.reads++;
+      g->tot.read_ns += t2 - t0;
+      gpu_account(g, ok ? &s : NULL);
+   }
+   pthread_mutex_unlock(&g->m);
+   return NULL;
+}
+
+/* the layer starts (enter) or stops holding the game back (an acquire or a Present waits for an image it holds made) */
+static void
+hb_mark(struct xpace *p, bool enter, uint64_t t)
+{
+   struct gpu *g = &p->gpu;
+   if (!g->on)
+      return;
+   pthread_mutex_lock(&g->m);
+   if (enter ? g->hb_n++ == 0 : g->hb_n && --g->hb_n == 0) {
+      if (enter)
+         g->hb_since = t;
+      else
+         g->hb_int += t > g->hb_since ? t - g->hb_since : 0;
+      g->req = true;
+      pthread_cond_signal(&g->cv);
+   }
+   pthread_mutex_unlock(&g->m);
+}
+
+static struct gtot
+gpu_tot(struct xpace *p)
+{
+   struct gtot t = { 0 };
+   if (p->gpu.on) {
+      pthread_mutex_lock(&p->gpu.m);
+      t = p->gpu.tot;
+      pthread_mutex_unlock(&p->gpu.m);
+   }
+   return t;
+}
+
+/* the GPU figures between two totals, s seconds apart */
+static void
+gpu_text(const struct xpace *p, const struct gtot *a, const struct gtot *b, double s, char *out, size_t n)
+{
+   if (!p->gpu.on || s <= 0) {
+      snprintf(out, n, "-");
+      return;
+   }
+   const double span = (double)(b->span - a->span), reads = (double)(b->reads - a->reads);
+   const double idle = (double)(b->idle - a->idle) / 1e6 / s, unk = (double)(b->unk - a->unk) / 1e6 / s;
+   char busy[16] = "-", more[48] = "";
+   if (span > 0)
+      snprintf(busy, sizeof(busy), "%.1f%%", 100.0 * (double)(b->busy - a->busy) / span);
+   if (unk > 0)
+      snprintf(more, sizeof(more), " (%.2f ms/s held back without figures)", unk);
+   const double read_us = reads > 0 ? (double)(b->read_ns - a->read_ns) / reads / 1e3 : 0.0;
+   snprintf(out, n, "busy %s, idle while held back %.2f ms/s: est. cost %.2f%%%s (fdinfo %.1f reads/s, %.0f us each)",
+            busy, idle, idle / 10.0, more, reads / s, read_us);
+}
+
+/* ---- the release: the game does not wait for an image the layer holds ---- */
+static uint64_t
+job_id(const struct pjob *j)
+{
+   return j->has_id2 ? j->id2 : j->has_id ? j->id : 0;
+}
+
+/* p->m held: the layer holds the job jid (index + 1) with its image made: queued, not being presented, not released,
+ * the rule on (or the presenter still in its wait) */
+static bool
+job_held(const struct xpace *p, uint64_t jid)
+{
+   if (!jid || p->mode != 1 || (!p->active && !p->holding))
+      return false;
+   const uint64_t k = jid - 1;
+   return k >= p->head && k < p->tail && k >= p->rel_to && !(k == p->head && p->presenting) &&
+          p->jobs[k % NJOB].watched;
+}
+
+/* p->m held: the images of s the layer holds made */
+static unsigned
+held_made(const struct xpace *p, const struct psw *s)
+{
+   unsigned n = 0;
+   for (uint64_t k = p->head; k < p->tail; k++)
+      n += p->jobs[k % NJOB].s == s && job_held(p, k + 1);
+   return n;
+}
+
+/* p->m held: the queued presents whose images are made go out at once, in order (with any present before one of them;
+ * those after the last made one stay and are paced from there); one: only up to the oldest made image of s. How many
+ * (0: none was held made) */
+static unsigned
+release_now(struct xpace *p, const struct psw *s, bool one)
+{
+   uint64_t from = p->head + (p->presenting ? 1 : 0), to = 0;
+   if (from < p->rel_to)
+      from = p->rel_to;
+   for (uint64_t k = from; k < p->tail && p->mode == 1; k++)
+      if (p->jobs[k % NJOB].watched && (!one || p->jobs[k % NJOB].s == s)) {
+         to = k + 1;
+         if (one)
+            break;
+      }
+   if (to <= from)
+      return 0;
+   const unsigned n = (unsigned)(to - from);
+   p->rel_to = to;
+   COST(p, rel_img, n);
+   pthread_cond_broadcast(&p->cv);
+   pthread_cond_signal(&p->rcv);
+   return n;
+}
+
+/* p->m held: the game waits for an image of s that the layer holds made (pw: a Present at its frame latency; else an
+ * acquire): release, or count the release there would have been (XMX_LAYER_PACE_RELEASE: at the frame latency only
+ * with 2). Once for each wait. */
+static void
+release_for(struct xpace *p, struct psw *s, bool pw)
+{
+   if (pw ? p->release < 2 : !p->release) {
+      if (pw)
+         COST(p, due_pw, 1);
+      else
+         COST(p, due_acq, 1);
+      return;
+   }
+   if (!release_now(p, s, !pw && p->release_one))
+      return;
+   if (pw) {
+      COST(p, rel_pw, 1);
+      s->rel_id = s->blk_id;
+   } else {
+      COST(p, rel_acq, 1);
+   }
+}
+
+/* p->m held: the time the layer holds the game back: a Present of s at its frame latency (the present it waits for is
+ * held made), an acquire of s (a made image of s held) */
+static void
+blk_hold(struct xpace *p, struct psw *s, uint64_t t, bool start)
+{
+   if (start == (s->hb_from != 0))
+      return;
+   if (start) {
+      s->hb_from = t;
+   } else {
+      COST(p, blk, (double)(t > s->hb_from ? t - s->hb_from : 0) / 1e6);
+      s->hb_from = 0;
+   }
+   hb_mark(p, start, t);
+}
+
+static void
+acq_hold(struct xpace *p, struct psw *s, uint64_t t, bool start)
+{
+   if (start == (s->acq_from != 0))
+      return;
+   if (start) {
+      s->acq_from = t;
+   } else {
+      COST(p, acq, (double)(t > s->acq_from ? t - s->acq_from : 0) / 1e6);
+      s->acq_from = 0;
+   }
+   hb_mark(p, start, t);
+}
+
+/* p->m held: the presents of s finished up to s->done leave the ring; a Present that waited for one returns */
+static void
+pid_done(struct xpace *p, struct psw *s, uint64_t t)
+{
+   while (s->npid && s->pid[s->pid0 % NPID] <= s->done)
+      s->pid0++, s->npid--;
+   if (s->blk_id && s->done >= s->blk_id) {
+      blk_hold(p, s, t, false);
+      COST(p, flw, (double)(t > s->blk_from ? t - s->blk_from : 0) / 1e6);
+      s->blk_id = 0;
+   }
+}
+
+/* p->m held: a present of s with the id `id` (0: none) is called; jid: its job (index + 1; 0: passed through). With
+ * this one, U presents are unfinished; at the frame latency the Present waits for the oldest (see the header). */
+static void
+track_call(struct xpace *p, struct psw *s, uint64_t id, uint64_t jid, uint64_t t)
+{
+   if (!s || !id)
+      return;   /* without an id the application waits for the GPU's copy, which a hold does not delay */
+   pid_done(p, s, t);
+   if (s->blk_id) {
+      /* a present while the last one was taken to wait for blk_id: it did not (its frame latency is higher) */
+      if (s->rel_id == s->blk_id)
+         COST(p, rel_extra, 1);
+      blk_hold(p, s, t, false);
+      s->blk_id = 0;
+   }
+   s->rel_id = 0;
+   if (s->npid == NPID) {
+      /* the application does not wait for these presents: the ids say nothing until it waits again */
+      s->pid0++, s->npid--;
+      s->waits = 0;
+   }
+   s->pid[(s->pid0 + s->npid) % NPID] = id;
+   s->pjob[(s->pid0 + s->npid) % NPID] = jid;
+   s->npid++;
+   p->last_sw = s;
+   if (!s->waits)
+      return;
+   if (s->npid > s->lat)
+      s->lat = s->npid;
+   if (s->npid < (s->lat > p->lat_floor ? s->lat : p->lat_floor))
+      return;
+   s->blk_id = s->pid[s->pid0 % NPID];
+   s->blk_from = t;
+   if (job_held(p, s->pjob[s->pid0 % NPID])) {
+      blk_hold(p, s, t, true);
+      release_for(p, s, true);
+   }
+}
+
+/* p->m held, the presenter: the head job j's image is made and would be held: does the game wait for it already? */
+static void
+want_now(struct xpace *p, struct pjob *j, uint64_t t)
+{
+   struct psw *s = j->s;
+   const uint64_t id = job_id(j);
+   if (id && s->blk_id == id && !s->hb_from) {
+      blk_hold(p, s, t, true);
+      release_for(p, s, true);
+   }
+   if (s->acq_wait && !s->acq_from) {
+      acq_hold(p, s, t, true);
+      release_for(p, s, false);
+   }
+}
+
+static void
+stretch_reset(struct xpace *p)
+{
+   p->sc = (struct pcost){ 0 };
+   p->g_ab = gpu_tot(p);
+}
+
+/* p->m held: what holding the images cost in the A/B stretch that ends (s seconds), for its line; the next starts */
+static void
+stretch_cost(struct xpace *p, double s, char *out, size_t n)
+{
+   const struct pcost *c = &p->sc;
+   const struct gtot g = gpu_tot(p);
+   const unsigned rel = p->release ? c->rel_acq + c->rel_pw : c->due_acq + c->due_pw;
+   char est[24] = "-";
+   if (p->gpu.on && s > 0)
+      snprintf(est, sizeof(est), "%.2f%%", (double)(g.idle - p->g_ab.idle) / 1e6 / s / 10.0);
+   char due[48] = "";
+   if (p->release == 1)
+      snprintf(due, sizeof(due), "; at the frame latency due %u", c->due_pw);
+   snprintf(out, n, "; release%s %u (%.2f/s), held back %.2f ms/s, est. cost %s%s", p->release ? "" : " off, due", rel,
+            s > 0 ? rel / s : 0.0, s > 0 ? (c->acq + c->blk) / s : 0.0, est, due);
+   p->sc = (struct pcost){ 0 };
+   p->g_ab = g;
 }
 
 /* ---- what the ready times show: images in a row ---- */
@@ -285,13 +935,18 @@ classify_rule(struct xpace *p)
       r[i] = p->hist[(p->hpos + i) % NHIST];
    if (p->ab_ns) {
       const uint64_t now = r[NHIST - 1];
-      if (!p->ab_from)
+      if (!p->ab_from) {
          p->ab_from = now;
+         stretch_reset(p);
+      }
       p->ab_n++;
       if (now - p->ab_from >= p->ab_ns) {
-         plog(p, "ab: pacing %s for %.1f s: %.2f images/s, %u images%s", p->ab_off ? "held off" : "allowed",
-              (now - p->ab_from) / 1e9, p->ab_n / ((now - p->ab_from) / 1e9), p->ab_n,
-              p->ab_off || p->active ? "" : " (it was not on at the end)");
+         const double rate = p->ab_n / ((now - p->ab_from) / 1e9);
+         char cost[160];
+         stretch_cost(p, (now - p->ab_from) / 1e9, cost, sizeof(cost));
+         plog(p, "ab: pacing %s for %.1f s: %.2f images/s, %u images%s%s", p->ab_off ? "held off" : "allowed",
+              (now - p->ab_from) / 1e9, rate, p->ab_n,
+              p->ab_off || p->active ? "" : " (it was not on at the end)", cost);
          p->ab_off = !p->ab_off;
          p->ab_from = now;
          p->ab_n = 0;
@@ -331,6 +986,52 @@ classify_rule(struct xpace *p)
            p->active ? "ON" : "off", avg, tiny, NHIST - 1, why);
 }
 
+/* ---- a stall: no present call for 5 s (the log) ---- */
+/* p->m held, the watcher, about once a second: a loading screen, or a game that hangs. Once until the next present
+ * call: what the layer's threads wait for, and how many of the application's threads wait in the layer. Flushed at
+ * once: a game that hangs is ended without its buffered lines. */
+static void
+stall_check(struct xpace *p, uint64_t t)
+{
+   const uint64_t last = __atomic_load_n(&p->last_call, __ATOMIC_RELAXED);
+   if (!p->log || !last || t < last + 5000 * MS || __atomic_load_n(&p->stall_said, __ATOMIC_RELAXED))
+      return;
+   __atomic_store_n(&p->stall_said, true, __ATOMIC_RELAXED);
+   const uint64_t pt = __atomic_load_n(&p->pres_t0, __ATOMIC_RELAXED);
+   char pres[64], sw[640] = "";
+   if (p->mode != 1)
+      snprintf(pres, sizeof(pres), "none (measuring only)");
+   else if (pt)
+      snprintf(pres, sizeof(pres), "presenting for %.1f s", (double)(t > pt ? t - pt : 0) / 1e9);
+   else
+      snprintf(pres, sizeof(pres), "%s", p->holding ? "in a hold" : p->head < p->tail ? "about to present" : "idle");
+   size_t n = 0;
+   for (int i = 0; i < MAXSW && n < sizeof(sw); i++) {
+      const struct psw *s = &p->sws[i];
+      if (!s->h)
+         continue;
+      unsigned busy = 0;
+      for (uint32_t k = 0; k < s->n; k++)
+         busy += s->busy[k];
+      char acq[32] = "no";
+      if (s->acq_wait)
+         snprintf(acq, sizeof(acq), "since %.1f s", s->acq_from ? (double)(t - s->acq_from) / 1e9 : 0.0);
+      const int w = snprintf(sw + n, sizeof(sw) - n, "; swap chain %#llx: %u images, %d queued, %u fences out, an "
+                             "acquire waiting for a held image %s, a Present at the frame latency waits for %llu, a "
+                             "present wait for a held present %llu", (unsigned long long)s->h, s->n, s->pending, busy,
+                             acq, (unsigned long long)s->blk_id, (unsigned long long)s->pw_id);
+      n += w > 0 ? (size_t)w : 0;
+   }
+   plog(p, "stall: no present call for %.1f s: queued %llu, made %llu, presented %llu, released up to %llu; rule %s; "
+        "presenter %s; the application's threads in the layer: %d acquire, %d present wait, %d waiting for room in "
+        "the queue, %d waiting for the presents to go out%s", (double)(t - last) / 1e9, (unsigned long long)p->tail,
+        (unsigned long long)p->watch, (unsigned long long)p->head, (unsigned long long)p->rel_to,
+        p->active ? "on" : "off", pres, __atomic_load_n(&p->in_acq, __ATOMIC_RELAXED),
+        __atomic_load_n(&p->in_pw, __ATOMIC_RELAXED), __atomic_load_n(&p->in_room, __ATOMIC_RELAXED),
+        __atomic_load_n(&p->in_flush, __ATOMIC_RELAXED), sw);
+   fflush(p->log);
+}
+
 /* ---- the watcher: the ready time of every image ---- */
 static void *
 watcher_main(void *arg)
@@ -338,8 +1039,12 @@ watcher_main(void *arg)
    struct xpace *p = arg;
    pthread_mutex_lock(&p->m);
    for (;;) {
-      while (!p->quit && p->watch == p->tail)
-         pthread_cond_wait(&p->cv, &p->m);
+      while (!p->quit && p->watch == p->tail) {
+         struct timespec ts;
+         abs_ts(&ts, now_ns() + 1000 * MS);
+         if (pthread_cond_timedwait(&p->cv, &p->m, &ts) == ETIMEDOUT)
+            stall_check(p, now_ns());
+      }
       if (p->quit)
          break;
       struct pjob *j = &p->jobs[p->watch % NJOB];
@@ -356,8 +1061,10 @@ watcher_main(void *arg)
       if (r == VK_SUCCESS)
          p->ResetFences(p->dev, 1, &f);
       pthread_mutex_lock(&p->m);
-      if (r != VK_SUCCESS)
+      if (r != VK_SUCCESS) {
          plog(p, "fence wait failed: %d", r);
+         stall_check(p, t);
+      }
       j->ready = t;
       j->watched = true;
       j->s->busy[j->idx] = r != VK_SUCCESS;   /* a fence that never signalled is not used again */
@@ -381,12 +1088,34 @@ log_period(struct xpace *p, uint64_t t)
    if (!p->log || t - p->logt < 2000 * MS)
       return;
    const double s = (t - p->logt) / 1e9;
+   /* what holding the images cost the application (header) */
+   const struct pcost *c = &p->lc;
+   const double lw = (double)__atomic_exchange_n(&p->lw_ns, 0, __ATOMIC_RELAXED) / 1e6;
+   const double lw_max = (double)__atomic_exchange_n(&p->lw_max, 0, __ATOMIC_RELAXED) / 1e6;
+   const unsigned lw_n = __atomic_exchange_n(&p->lw_n, 0, __ATOMIC_RELAXED);
+   const unsigned rel = p->release ? c->rel_acq + c->rel_pw : c->due_acq + c->due_pw;
+   const struct gtot g = gpu_tot(p);
+   const struct psw *ls = p->last_sw;
+   char lat[16] = "-", gt[192], due[48] = "";
+   if (ls && ls->h && ls->waits)
+      snprintf(lat, sizeof(lat), "%u", ls->lat > p->lat_floor ? ls->lat : p->lat_floor);
+   if (p->release == 1)
+      snprintf(due, sizeof(due), ", at the frame latency due %.1f/s", c->due_pw / s);
+   gpu_text(p, &p->g_log, &g, s, gt, sizeof(gt));
    plog(p, "%.1f presents/s (%u paced, %u held, %u holds cut): %.2f ms between images, %d of %d in a row | hold "
         "mean %.2f max %.2f ms | late max %.2f | present call max %.2f, lock wait max %.2f, submit max %.2f | acquire "
-        "blocked %.1f ms/s (max %.2f) | ready-present mean %.2f ms", p->l_pres / s, p->l_active, p->l_held, p->l_cut,
+        "blocked %.1f ms/s (max %.2f) | ready-present mean %.2f ms | release%s %.1f/s (%u acquire, %u present wait; %u "
+        "not needed), %.1f images/s, %.2f ms/s of holds cut%s | held back: acquire %.2f ms/s, present %.2f ms/s (frame "
+        "latency %s; Present waited %.1f ms/s); present waits on held images %.2f ms/s | app queue lock wait %.2f ms/s "
+        "(max %.2f, %u) | gpu %s", p->l_pres / s, p->l_active, p->l_held, p->l_cut,
         p->T, p->inrow, NHIST - 1, p->l_held ? p->l_hold / p->l_held : 0, p->l_hold_max, p->l_late_max, p->l_call_max,
-        p->l_lockw_max, p->l_sub_max, p->l_acq / s, p->l_acq_max, p->l_pres ? p->l_lat / p->l_pres : 0);
+        p->l_lockw_max, p->l_sub_max, p->l_acq / s, p->l_acq_max, p->l_pres ? p->l_lat / p->l_pres : 0,
+        p->release ? "" : " off, due", rel / s, p->release ? c->rel_acq : c->due_acq,
+        p->release ? c->rel_pw : c->due_pw, c->rel_extra, c->rel_img / s, c->cut / s, due, c->acq / s, c->blk / s,
+        lat, c->flw / s, c->pw / s, lw / s, lw_max, lw_n, gt);
    fflush(p->log);
+   p->lc = (struct pcost){ 0 };
+   p->g_log = g;
    p->logt = t;
    p->l_pres = p->l_active = p->l_held = p->l_cut = 0;
    p->l_hold = p->l_hold_max = p->l_late_max = p->l_call_max = p->l_lockw_max = p->l_acq = p->l_acq_max = 0;
@@ -394,6 +1123,27 @@ log_period(struct xpace *p, uint64_t t)
 }
 
 /* ---- the presenter ---- */
+/* p->m held: the head job j went out at `out`; what it held back ends with it */
+static void
+present_done(struct xpace *p, struct pjob *j, uint64_t out)
+{
+   struct psw *s = j->s;
+   const uint64_t id = job_id(j);
+   if (id && s->pw_id == id) {
+      /* a present wait for it: the part since its image was made */
+      const uint64_t from = j->watched && j->ready > s->pw_from ? j->ready : s->pw_from;
+      if (out > from)
+         COST(p, pw, (double)(out - from) / 1e6);
+      s->pw_id = 0;
+   }
+   if (id && s->blk_id && id >= s->blk_id)
+      blk_hold(p, s, out, false);   /* the present a Present waits for is out: the display's part from here */
+   __atomic_sub_fetch(&s->pending, 1, __ATOMIC_RELEASE);   /* acquire reads it without p->m */
+   p->head++;
+   if (s->acq_from && !held_made(p, s))
+      acq_hold(p, s, out, false);   /* an acquire waits on, but no longer for an image the layer holds made */
+}
+
 static VkResult
 present_job(struct xpace *p, struct pjob *j, double *call_ms, double *lockw_ms)
 {
@@ -421,14 +1171,18 @@ present_job(struct xpace *p, struct pjob *j, double *call_ms, double *lockw_ms)
                            .pWaitSemaphores = &j->s->sem[j->idx], .swapchainCount = 1, .pSwapchains = &j->s->h,
                            .pImageIndices = &j->idx, .pResults = &res };
    const uint64_t t0 = now_ns();
+   __atomic_store_n(&p->pres_t0, t0, __ATOMIC_RELAXED);
    __atomic_add_fetch(&j->s->want, 1, __ATOMIC_SEQ_CST);
    pthread_mutex_lock(&j->s->m);
    __atomic_sub_fetch(&j->s->want, 1, __ATOMIC_SEQ_CST);
    QLOCK(j->q);
+   __atomic_store_n(&p->pres_q, j->q, __ATOMIC_RELAXED);
    const uint64_t t1 = now_ns();
    VkResult r = p->QueuePresentKHR(j->qh, &pi);
+   __atomic_store_n(&p->pres_q, NULL, __ATOMIC_RELAXED);
    QUNLOCK(j->q);
    pthread_mutex_unlock(&j->s->m);
+   __atomic_store_n(&p->pres_t0, 0, __ATOMIC_RELAXED);
    *lockw_ms = (t1 - t0) / 1e6;
    *call_ms = (now_ns() - t1) / 1e6;
    return r == VK_SUCCESS ? res : r;
@@ -445,15 +1199,17 @@ presenter_main(void *arg)
       if (p->quit)
          break;
       struct pjob *j = &p->jobs[p->head % NJOB];
-      uint64_t target = 0, ready = 0;
+      uint64_t target = 0, ready = 0, plan = 0;
       bool paced = false, cut = false;
-      if (p->active) {
-         /* wait for the image to be ready (bounded), then space it from the last present */
+      if (p->active && p->head >= p->rel_to) {
+         /* wait for the image to be ready (bounded), then space it from the last present; a release ends either */
+         p->holding = true;
          struct timespec ts;
          abs_ts(&ts, j->call + 100 * MS);
-         while (!p->quit && !j->watched && pthread_cond_timedwait(&p->cv, &p->m, &ts) != ETIMEDOUT)
+         while (!p->quit && !j->watched && p->head >= p->rel_to &&
+                pthread_cond_timedwait(&p->cv, &p->m, &ts) != ETIMEDOUT)
             ;
-         if (j->watched && p->active) {
+         if (j->watched && p->active && p->head >= p->rel_to) {
             /* at the images' own mean rate */
             paced = true;
             ready = j->ready;
@@ -463,16 +1219,42 @@ presenter_main(void *arg)
             const double hold = (double)(target - ready) / 1e6;
             if (hold > 4.0 * per + 2.0 || hold > 60.0)
                target = ready, cut = true;
+            const uint64_t t = now_ns();
+            if (target > t)
+               want_now(p, j, t);   /* the game may wait for this image already */
+            abs_ts(&ts, target);
+            while (!p->quit && p->head >= p->rel_to && now_ns() < target &&
+                   pthread_cond_timedwait(&p->rcv, &p->m, &ts) != ETIMEDOUT)
+               ;
          }
+         p->holding = false;
       }
+      const bool rel = p->head < p->rel_to;
+      if (rel && target > ready) {
+         plan = target;   /* released in its wait for its time */
+      } else if (rel && p->active && j->watched) {
+         /* released before its turn: its time after the last job the release presented, from its ready time */
+         const uint64_t D = (uint64_t)(p->K * p->T * 1e6), base = p->rel_plan > p->last_out ? p->rel_plan : p->last_out;
+         plan = base + D > j->ready ? base + D : j->ready;
+         const double hold = (double)(plan - j->ready) / 1e6;
+         if (hold > 4.0 * p->T + 2.0 || hold > 60.0)
+            plan = j->ready;
+      }
+      p->presenting = true;
       pthread_mutex_unlock(&p->m);
-      if (target)
-         sleep_until(target);
       const uint64_t out = now_ns();
       double call_ms, lockw_ms;
       VkResult r = present_job(p, j, &call_ms, &lockw_ms);
       pthread_mutex_lock(&p->m);
+      p->presenting = false;
       p->last_out = out;
+      if (rel) {
+         if (plan > out)
+            COST(p, cut, (double)(plan - out) / 1e6);
+         p->rel_plan = plan > out ? plan : out;
+      } else {
+         p->rel_plan = 0;
+      }
       if (r != VK_SUCCESS && !j->s->sticky) {
          j->s->sticky = r;
          plog(p, "deferred present: %d (presents of this swap chain pass through from now on)", r);
@@ -480,7 +1262,7 @@ presenter_main(void *arg)
       p->l_pres++;
       if (paced) {
          p->l_active++;
-         const double hold = (double)(out - ready) / 1e6, late = target ? (double)(out - target) / 1e6 : 0;
+         const double hold = (double)(out - ready) / 1e6, late = out > target ? (double)(out - target) / 1e6 : 0;
          if (target > ready) {
             p->l_held++;
             p->l_hold += hold;
@@ -498,11 +1280,11 @@ presenter_main(void *arg)
       if (j->watched)
          p->l_lat += (double)(out > j->ready ? out - j->ready : 0) / 1e6;
       if (p->trace)
-         plog(p, "P %u call %.3f ready %.3f out %.3f%s", j->idx, (j->call - p->t0) / 1e6,
-              j->watched ? (j->ready - p->t0) / 1e6 : -1.0, (out - p->t0) / 1e6, paced ? " paced" : "");
+         plog(p, "P %u call %.3f ready %.3f out %.3f%s%s", j->idx, (j->call - p->t0) / 1e6,
+              j->watched ? (j->ready - p->t0) / 1e6 : -1.0, (out - p->t0) / 1e6, paced ? " paced" : "",
+              rel ? " released" : "");
       log_period(p, out);
-      __atomic_sub_fetch(&j->s->pending, 1, __ATOMIC_RELEASE);   /* acquire reads it without p->m */
-      p->head++;
+      present_done(p, j, out);
       pthread_cond_broadcast(&p->cv);
    }
    pthread_mutex_unlock(&p->m);
@@ -549,6 +1331,19 @@ arm(struct xpace *p, uint64_t call)
    return yes;
 }
 
+/* the present id of a present to one swap chain (0: none) */
+static uint64_t
+present_id_of(const VkPresentInfoKHR *pi)
+{
+   for (const VkBaseInStructure *e = pi->pNext; e && pi->swapchainCount == 1; e = e->pNext) {
+      if (e->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR && ((const VkPresentId2KHR *)(const void *)e)->pPresentIds)
+         return ((const VkPresentId2KHR *)(const void *)e)->pPresentIds[0];
+      if (e->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR && ((const VkPresentIdKHR *)(const void *)e)->pPresentIds)
+         return ((const VkPresentIdKHR *)(const void *)e)->pPresentIds[0];
+   }
+   return 0;
+}
+
 static VkResult
 present_through(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
 {
@@ -560,10 +1355,17 @@ present_through(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
       if (s)
          ss[n++] = s;
    }
+   const uint64_t id = n == 1 ? present_id_of(pi) : 0;
+   if (id) {
+      /* the frame latency is followed here too (it is learnt before the presents are deferred) */
+      pthread_mutex_lock(&p->m);
+      track_call(p, ss[0], id, 0, now_ns());
+      pthread_mutex_unlock(&p->m);
+   }
    struct pq *q = pq_of(p, queue);
    for (uint32_t i = 0; i < n; i++)
       pthread_mutex_lock(&ss[i]->m);
-   QLOCK(q);
+   qlock_app(p, q);
    VkResult r = p->QueuePresentKHR(queue, pi);
    QUNLOCK(q);
    for (uint32_t i = n; i-- > 0;)
@@ -575,6 +1377,9 @@ VkResult
 xpace_present(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
 {
    const uint64_t call = now_ns();
+   const uint64_t was = __atomic_exchange_n(&p->last_call, call, __ATOMIC_RELAXED);
+   if (__atomic_exchange_n(&p->stall_said, false, __ATOMIC_RELAXED))
+      plog(p, "stall over: a present call again after %.1f s", (double)(call - was) / 1e9);
    struct psw *s = pi->swapchainCount == 1 ? psw_of(p, pi->pSwapchains[0]) : NULL;
    struct pjob j = { .s = s, .call = call };
    bool unknown = !s || s->sticky || pi->waitSemaphoreCount > 16 || pi->pImageIndices[0] >= s->n;
@@ -637,8 +1442,10 @@ xpace_present(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
    pthread_mutex_lock(&p->m);
    /* the image's fence is free once the watcher saw its last use signalled (the image was presented and acquired
     * again since, so this is a formality); a full ring waits for the presenter */
+   __atomic_add_fetch(&p->in_room, 1, __ATOMIC_RELAXED);
    while (!p->quit && (s->busy[idx] || p->tail - (p->head < p->watch ? p->head : p->watch) >= NJOB))
       pthread_cond_wait(&p->cv, &p->m);
+   __atomic_sub_fetch(&p->in_room, 1, __ATOMIC_RELAXED);
    pthread_mutex_unlock(&p->m);
    VkPipelineStageFlags stages[16];
    for (uint32_t i = 0; i < pi->waitSemaphoreCount; i++)
@@ -650,7 +1457,7 @@ xpace_present(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
    VkResult r, rp = VK_SUCCESS;
    if (p->mode == 2)
       pthread_mutex_lock(&s->m);   /* the presenter's order: swap chain, then queue */
-   QLOCK(j.q);
+   qlock_app(p, j.q);
    r = p->QueueSubmit(queue, 1, &si, s->fence[idx]);
    const double sub_ms = (now_ns() - ts) / 1e6;
    if (r == VK_SUCCESS && p->mode == 2) {
@@ -684,6 +1491,7 @@ xpace_present(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
    p->tail++;
    if (p->mode == 2)
       p->head = p->tail;
+   track_call(p, s, job_id(&j), p->tail, now_ns());
    pthread_cond_broadcast(&p->cv);
    pthread_mutex_unlock(&p->m);
    if (p->mode == 1 && pi->pResults)
@@ -697,7 +1505,7 @@ xpace_present(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
    { \
       struct xpace *p = pace_of(queue); \
       struct pq *q = pq_of(p, queue); \
-      QLOCK(q); \
+      qlock_app(p, q); \
       VkResult r = p->name args; \
       QUNLOCK(q); \
       return r; \
@@ -714,7 +1522,7 @@ p_DeviceWaitIdle(VkDevice device)
    struct xpace *p = pace_of(device);
    const int n = __atomic_load_n(&p->nq, __ATOMIC_ACQUIRE);
    for (int i = 0; i < n; i++)
-      pthread_mutex_lock(&p->qs[i].m);
+      qlock_app(p, &p->qs[i]);
    VkResult r = p->DeviceWaitIdle(device);
    for (int i = n; i-- > 0;)
       pthread_mutex_unlock(&p->qs[i].m);
@@ -730,6 +1538,12 @@ acquire(struct xpace *p, struct psw *s, uint64_t timeout, VkResult (*call)(void 
    if (!s || (!__atomic_load_n(&p->armed, __ATOMIC_ACQUIRE) && !__atomic_load_n(&s->pending, __ATOMIC_ACQUIRE)))
       return call(ctx, timeout);
    const uint64_t t0 = now_ns(), end = timeout > UINT64_MAX - t0 ? UINT64_MAX : t0 + timeout;
+   __atomic_add_fetch(&p->in_acq, 1, __ATOMIC_RELAXED);
+   /* while the layer holds a made image of this swap chain the first step does not wait: no image, and the release
+    * comes at once */
+   pthread_mutex_lock(&p->m);
+   bool poll = p->release && held_made(p, s) > 0, waited = false;
+   pthread_mutex_unlock(&p->m);
    VkResult r;
    for (;;) {
       const uint64_t t = now_ns();
@@ -737,22 +1551,119 @@ acquire(struct xpace *p, struct psw *s, uint64_t timeout, VkResult (*call)(void 
       while (__atomic_load_n(&s->want, __ATOMIC_SEQ_CST))
          sleep_until(now_ns() + 20000);
       pthread_mutex_lock(&s->m);
-      r = call(ctx, left < MS / 2 ? left : MS / 2);
+      r = call(ctx, poll ? 0 : left < MS / 2 ? left : MS / 2);
       pthread_mutex_unlock(&s->m);
+      poll = false;
       if ((r != VK_TIMEOUT && r != VK_NOT_READY) || now_ns() >= end)
          break;
+      /* the application waits for an image: the layer presents what it holds made of this swap chain */
+      const uint64_t t1 = now_ns();
+      pthread_mutex_lock(&p->m);
+      s->acq_wait = waited = true;
+      if (!s->acq_from && held_made(p, s)) {
+         acq_hold(p, s, t1, true);
+         release_for(p, s, false);
+      }
+      pthread_mutex_unlock(&p->m);
    }
    if (timeout && r == VK_NOT_READY)
       r = VK_TIMEOUT;
-   const double ms = (now_ns() - t0) / 1e6;
-   if (ms > 0.1) {
+   const uint64_t t2 = now_ns();
+   const double ms = (t2 - t0) / 1e6;
+   if (ms > 0.1 || waited) {
       pthread_mutex_lock(&p->m);
-      p->l_acq += ms;
-      if (ms > p->l_acq_max)
-         p->l_acq_max = ms;
+      if (ms > 0.1) {
+         p->l_acq += ms;
+         if (ms > p->l_acq_max)
+            p->l_acq_max = ms;
+      }
+      if (waited) {
+         s->acq_wait = false;
+         acq_hold(p, s, t2, false);
+      }
       pthread_mutex_unlock(&p->m);
    }
+   __atomic_sub_fetch(&p->in_acq, 1, __ATOMIC_RELAXED);
    return r;
+}
+
+/* ---- the application's present waits: when a present is finished (the release at the frame latency) ---- */
+static void
+present_wait_begin(struct xpace *p, VkSwapchainKHR sw, uint64_t id, uint64_t t)
+{
+   pthread_mutex_lock(&p->m);
+   struct psw *s = psw_of(p, sw);
+   if (s && id && !s->pw_id && p->mode == 1)
+      for (unsigned i = 0; i < s->npid; i++)
+         if (s->pid[(s->pid0 + i) % NPID] == id) {
+            /* still on the layer's thread: the wait is for the layer's present first */
+            const uint64_t jid = s->pjob[(s->pid0 + i) % NPID];
+            if (jid && jid - 1 >= p->head && jid - 1 < p->tail) {
+               s->pw_id = id;
+               s->pw_from = t;
+            }
+            break;
+         }
+   pthread_mutex_unlock(&p->m);
+}
+
+static void
+present_wait_end(struct xpace *p, VkSwapchainKHR sw, uint64_t id, VkResult r, uint64_t t)
+{
+   pthread_mutex_lock(&p->m);
+   struct psw *s = psw_of(p, sw);
+   if (s && id) {
+      if (s->pw_id == id)
+         s->pw_id = 0;
+      if (r != VK_TIMEOUT && r != VK_NOT_READY) {
+         /* shown (or the swap chain is gone): finished, and every present before it */
+         s->done = id > s->done ? id : s->done;
+         s->waits += s->waits < UINT32_MAX;
+         pid_done(p, s, t);
+      }
+   }
+   pthread_mutex_unlock(&p->m);
+}
+
+static VkResult
+present_wait(struct xpace *p, VkSwapchainKHR sw, uint64_t id, VkResult (*call)(void *), void *ctx)
+{
+   present_wait_begin(p, sw, id, now_ns());
+   __atomic_add_fetch(&p->in_pw, 1, __ATOMIC_RELAXED);
+   const VkResult r = call(ctx);
+   __atomic_sub_fetch(&p->in_pw, 1, __ATOMIC_RELAXED);
+   present_wait_end(p, sw, id, r, now_ns());
+   return r;
+}
+
+struct pw1 { struct xpace *p; VkDevice d; VkSwapchainKHR sw; uint64_t id, timeout; };
+static VkResult
+pw1_call(void *c)
+{
+   struct pw1 *a = c;
+   return a->p->WaitForPresentKHR(a->d, a->sw, a->id, a->timeout);
+}
+static VKAPI_ATTR VkResult VKAPI_CALL
+p_WaitForPresentKHR(VkDevice device, VkSwapchainKHR sw, uint64_t id, uint64_t timeout)
+{
+   struct xpace *p = pace_of(device);
+   struct pw1 a = { p, device, sw, id, timeout };
+   return present_wait(p, sw, id, pw1_call, &a);
+}
+
+struct pw2 { struct xpace *p; VkDevice d; VkSwapchainKHR sw; const VkPresentWait2InfoKHR *info; };
+static VkResult
+pw2_call(void *c)
+{
+   struct pw2 *a = c;
+   return a->p->WaitForPresent2KHR(a->d, a->sw, a->info);
+}
+static VKAPI_ATTR VkResult VKAPI_CALL
+p_WaitForPresent2KHR(VkDevice device, VkSwapchainKHR sw, const VkPresentWait2InfoKHR *info)
+{
+   struct xpace *p = pace_of(device);
+   struct pw2 a = { p, device, sw, info };
+   return present_wait(p, sw, info ? info->presentId : 0, pw2_call, &a);
 }
 
 struct acq1 { struct xpace *p; VkDevice d; VkSwapchainKHR sw; VkSemaphore sem; VkFence f; uint32_t *idx; };
@@ -878,6 +1789,8 @@ p_CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *ci, const 
       return r;
    }
    pthread_mutex_lock(&p->m);
+   /* the frame latency learnt so far: the D3D12 swap chain is the same where vkd3d-proton makes this one anew */
+   s->lat = old && old->h && old->lat ? old->lat : p->lat_last;
    s->h = *out;   /* from now on psw_of finds it */
    pthread_mutex_unlock(&p->m);
    plog(p, "swap chain %#llx: %u images (min %u), %ux%u, present mode %d, old %#llx", (unsigned long long)*out, n,
@@ -905,6 +1818,13 @@ p_DestroySwapchainKHR(VkDevice device, VkSwapchainKHR sw, const VkAllocationCall
          break;
       pthread_cond_wait(&p->cv, &p->m);
    }
+   const uint64_t t = now_ns();
+   blk_hold(p, s, t, false);
+   acq_hold(p, s, t, false);
+   if (s->lat)
+      p->lat_last = s->lat;
+   if (p->last_sw == s)
+      p->last_sw = NULL;
    s->h = 0;
    pthread_mutex_unlock(&p->m);
    pthread_mutex_lock(&s->m);
@@ -952,6 +1872,14 @@ xpace_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa)
    const char *ab = getenv("XMX_LAYER_PACE_AB");
    if (ab && atof(ab) >= 1.0)
       p->ab_ns = (uint64_t)(atof(ab) * 1e9);
+   /* the release (header); the frame latency at least: vkd3d-proton's variable as this process got it, or its 3 */
+   const char *rl = getenv("XMX_LAYER_PACE_RELEASE");
+   p->release = rl && !strcmp(rl, "0") ? 0 : rl && !strcmp(rl, "2") ? 2 : 1;
+   const char *ra = getenv("XMX_LAYER_PACE_RELEASE_ALL");
+   p->release_one = !(ra && !strcmp(ra, "1"));
+   const char *fl = getenv("VKD3D_SWAPCHAIN_LATENCY_FRAMES");
+   const long flv = fl ? strtol(fl, NULL, 0) : 0;
+   p->lat_floor = flv >= 1 && flv <= 16 ? (unsigned)flv : 3;
    if (!p->QueueSubmit || !p->QueuePresentKHR || !p->AcquireNextImageKHR || !p->CreateSwapchainKHR ||
        !p->DestroySwapchainKHR || !p->GetSwapchainImagesKHR || !p->WaitForFences || !p->ResetFences) {
       plog(p, "no swap chain on this device: no pacing");
@@ -965,7 +1893,7 @@ xpace_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa)
    pthread_condattr_init(&ca);
    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
    pthread_cond_init(&p->cv, &ca);
-   pthread_condattr_destroy(&ca);
+   pthread_cond_init(&p->rcv, &ca);
    bool ok = pthread_create(&p->watcher, NULL, watcher_main, p) == 0;
    if (ok && p->mode == 1 && pthread_create(&p->presenter, NULL, presenter_main, p) != 0) {
       pthread_mutex_lock(&p->m);
@@ -976,6 +1904,7 @@ xpace_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa)
       ok = false;
    }
    if (!ok) {
+      pthread_condattr_destroy(&ca);
       plog(p, "no threads: no pacing");
       if (p->log)
          fclose(p->log);
@@ -986,6 +1915,32 @@ xpace_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa)
    pthread_setname_np(p->watcher, "xmx-pace-watch");
    if (p->mode == 1)
       pthread_setname_np(p->presenter, "xmx-pace");
+   /* the GPU figures: with the log and XMX_LAYER_PACE_GPU=1 only, from the DRM clients the process has now (and every
+    * 10 s again) */
+   const char *gv = getenv("XMX_LAYER_PACE_GPU");
+   struct gpu *g = &p->gpu;
+   if (p->log && gv && !strcmp(gv, "1")) {
+      gpu_scan(g);
+      g->scanned = now_ns();
+      if (g->nfd) {
+         pthread_mutex_init(&g->m, NULL);
+         pthread_cond_init(&g->cv, &ca);
+         g->on = true;   /* before the thread: hb_mark reads it without a lock */
+         if (pthread_create(&g->th, NULL, gpu_main, g) == 0) {
+            pthread_setname_np(g->th, "xmx-pace-gpu");
+         } else {
+            g->on = false;
+            pthread_cond_destroy(&g->cv);
+            pthread_mutex_destroy(&g->m);
+         }
+      }
+      plog(p, "gpu: %s", g->on    ? "the game's GPU busy share from the fdinfo of its DRM clients (render, compute)"
+                         : g->nfd ? "no thread: no GPU figures"
+                                  : "no DRM client with engine figures in /proc/self/fdinfo: no GPU figures");
+   } else if (p->log) {
+      plog(p, "gpu: no GPU figures (XMX_LAYER_PACE_GPU=1 reads them from the fdinfo of the DRM clients)");
+   }
+   pthread_condattr_destroy(&ca);
    pthread_mutex_lock(&paces_m);
    int slot = -1;
    for (int i = 0; i < 4 && slot < 0; i++)
@@ -998,7 +1953,15 @@ xpace_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa)
       xpace_destroy(p);
       return NULL;
    }
-   plog(p, "pacing %s (pid %d), K %.3f", p->mode == 1 ? "on" : "measuring only", (int)getpid(), p->K);
+   plog(p, "pacing %s (pid %d), K %.3f, release %s%s, frame latency at least %u",
+        p->mode == 1 ? "on" : "measuring only", (int)getpid(), p->K,
+        p->release == 2   ? "at an acquire and at the frame latency (XMX_LAYER_PACE_RELEASE=2)"
+        : p->release == 1 ? "at an acquire (at the frame latency: XMX_LAYER_PACE_RELEASE=2)"
+                          : "off (XMX_LAYER_PACE_RELEASE=0)",
+        !p->release      ? ""
+        : p->release_one ? ", an acquire's the oldest made image (all: XMX_LAYER_PACE_RELEASE_ALL=1)"
+                         : ", an acquire's every made image (XMX_LAYER_PACE_RELEASE_ALL=1)",
+        p->lat_floor);
    return p;
 }
 
@@ -1011,11 +1974,19 @@ xpace_destroy(struct xpace *p)
    pthread_mutex_lock(&p->m);
    p->quit = true;
    pthread_cond_broadcast(&p->cv);
+   pthread_cond_broadcast(&p->rcv);
    pthread_mutex_unlock(&p->m);
    if (p->threads) {
       pthread_join(p->watcher, NULL);
       if (p->mode == 1)
          pthread_join(p->presenter, NULL);
+   }
+   if (p->gpu.on) {
+      pthread_mutex_lock(&p->gpu.m);
+      p->gpu.quit = true;
+      pthread_cond_signal(&p->gpu.cv);
+      pthread_mutex_unlock(&p->gpu.m);
+      pthread_join(p->gpu.th, NULL);
    }
    pthread_mutex_lock(&paces_m);
    for (int i = 0; i < 4; i++)
@@ -1029,9 +2000,21 @@ xpace_destroy(struct xpace *p)
          psw_free(p, &p->sws[i]);
    for (int i = 0; i < p->nq; i++)
       pthread_mutex_destroy(&p->qs[i].m);
-   plog(p, "device gone");
+   const struct pcost *c = &p->tc;
+   char due[48] = "";
+   if (p->release == 1)
+      snprintf(due, sizeof(due), "; at the frame latency due %u", c->due_pw);
+   plog(p, "device gone; in all: release%s %u acquire, %u present wait (%u not needed), %u images, %.0f ms of holds "
+        "cut; held back: acquire %.0f ms, present %.0f ms%s", p->release ? "" : " off, due",
+        p->release ? c->rel_acq : c->due_acq, p->release ? c->rel_pw : c->due_pw, c->rel_extra, c->rel_img, c->cut,
+        c->acq, c->blk, due);
    if (p->log)
       fclose(p->log);
+   if (p->gpu.on) {
+      pthread_cond_destroy(&p->gpu.cv);
+      pthread_mutex_destroy(&p->gpu.m);
+   }
+   pthread_cond_destroy(&p->rcv);
    pthread_cond_destroy(&p->cv);
    pthread_mutex_destroy(&p->m);
    free(p);
@@ -1049,6 +2032,11 @@ xpace_proc(VkDevice device, const char *name)
    P(QueueSubmit); P(QueueSubmit2); P(QueueSubmit2KHR); P(QueueBindSparse); P(QueueWaitIdle); P(DeviceWaitIdle);
    P(AcquireNextImageKHR); P(AcquireNextImage2KHR); P(SetHdrMetadataEXT); P(CreateSwapchainKHR);
    P(DestroySwapchainKHR);
+   /* the present waits only where something reads them (the release at the frame latency, the log's counts): otherwise
+    * the application calls the driver's own */
+   if (p->release == 2 || p->log) {
+      P(WaitForPresentKHR); P(WaitForPresent2KHR);
+   }
 #undef P
    if (!strcmp(name, "vkReleaseSwapchainImagesKHR") || !strcmp(name, "vkReleaseSwapchainImagesEXT"))
       return p->ReleaseSwapchainImagesKHR || p->ReleaseSwapchainImagesEXT ? (PFN_vkVoidFunction)p_ReleaseSwapchainImagesKHR
