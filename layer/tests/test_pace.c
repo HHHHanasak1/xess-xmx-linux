@@ -6,7 +6,8 @@
  *     every present there carries a present fence, and by turns a present id, or a present id 2 with a present
  *     timing, and a present mode: each arrives as it was given;
  *     a present with a structure the layer does not know passes through, in its place in the order;
- *  3. even intervals again: after 5 s the presents are back on the caller's thread, the order kept across the change.
+ *  3. even intervals again: after 5 s the presents are back on the caller's thread, the order kept across the change
+ *     (later by the rule's hold where part 2 turned the pacing off and on again: a busy machine wakes threads late).
  * No release all along (the layer's last log line): every acquire finds an image, and present ids without present
  * waits say nothing about a frame latency.
  * It prints what it found and returns 1 on a failure. The spacing of part 2 is checked with a wide margin (a loaded
@@ -394,10 +395,24 @@ main(int argc, char **argv)
    CHECK(!bad_order, "the presents' order");
    CHECK(!bad_struct, "the presents' structures");
    /* deferred soon after frame generation began (48 calls and 8 checks), and for 5 s (1000 presents) at most and
-    * 4 s at least after it ended */
+    * 4 s at least after it ended; where the rule went off and on again in part 2, the hold it then has (the log's
+    * "off from now on after <s> s without") comes on top */
+   double hold = 0;
+   FILE *hf = fopen(logf, "r");
+   if (hf) {
+      char line[512];
+      while (fgets(line, sizeof(line), hf)) {
+         const char *h = strstr(line, "off from now on after ");
+         if (h)
+            hold = atof(h + strlen("off from now on after "));
+      }
+      fclose(hf);
+   }
+   const int held = (int)(hold * 1000 / 5);   /* part 3's presents in that hold */
+   printf("test_pace: the rule's hold at the end of frame generation %.0f s (%d presents)\n", hold, held);
    CHECK(first_deferred >= 300 && first_deferred <= 300 + 80, "deferred from present %d", first_deferred);
-   CHECK(last_deferred >= 300 + frames * 4 + 700 && last_deferred <= 300 + frames * 4 + 1150,
-         "deferred until present %d", last_deferred);
+   CHECK(last_deferred >= 300 + frames * 4 + 700 && last_deferred <= 300 + frames * 4 + 1150 + held,
+         "deferred until present %d (hold %.0f s)", last_deferred, hold);
    /* the last 100 frames of part 2: on the layer's thread, and apart */
    double gaps[400];
    int ng = 0, on_layer = 0;
