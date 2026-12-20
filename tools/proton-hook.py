@@ -59,10 +59,14 @@
 # Without any option, while the package's driver or layer is on: the extensions VKD3D_DISABLE_EXTENSIONS must hold
 # (vkd3d_extensions), and ANV_QUEUE_OVERRIDE=gc=4, a Vulkan queue for each D3D12 direct queue, so that vkd3d-proton
 # does not submit the game's command lists one at a time where XeSS frame generation's own D3D12 queue would share a
-# Vulkan queue with the game's (anv_queues). VKD3D_CONFIG is left alone (anv_queues says why). With XMX_LAYER_PACE=1
-# in the launch options also, by the route the game runs on (pacing): with a game's own XeSS-FG anv_xe_timeslice_us=0,
-# the kernel's own time slice for the perf driver's queues; with OFLOW_FG a frame latency of the Presents per rendered
-# frame + 2 for XeSS-FG's swap chain (IGDEXT_XEFG_LATENCY_FRAMES)
+# Vulkan queue with the game's (anv_queues). VKD3D_CONFIG is left alone (anv_queues says why). Where the package's
+# layer is on (not in patched mode), by the route the game runs on (pacing): XMX_LAYER_PACE=1 with a game's own
+# XeSS-FG, FSR's frame generation on XeSS-FG and OFLOW_FG (not with FSR_FG=inject), IGDEXT_XELL_GPU=1 with a game's
+# own XeSS-FG; and with the pacing on, with a game's own XeSS-FG
+# anv_xe_timeslice_us=0, the kernel's own time slice for the perf driver's queues, and next to that slice (not next to
+# another one of the launch options) XMX_LAYER_QUEUE_PRIORITY=low;
+# with OFLOW_FG a frame latency of the Presents per rendered frame + 2 for XeSS-FG's swap chain
+# (IGDEXT_XEFG_LATENCY_FRAMES)
 # XESS=latest: while the game runs, each libxess.dll / libxess_fg.dll / libxell.dll in the game folder that is older
 # than the SDK's is renamed to <name>.xmx-orig and replaced by a link to the SDK's file; each libxess_dx11.dll by a link
 # to the package's (dx11bridge/, XeSS for D3D11 on D3D12), with the SDK's libxess.dll added next to it if the game has
@@ -771,14 +775,36 @@ def atoi(v):
     return int(m.group(1)) if m else 0
 
 
-def pacing(s, route):
-    """XMX_LAYER_PACE=1 in the launch options (the layer hands frame generation's images to the display at even
-    intervals) comes with what the route the game runs on needs for it; a value of the launch options stays as it is.
+def ships_xefg(game, found=None):
+    """whether the game folder has the game's own XeSS frame generation (a libxess_fg.dll of its own, as auto_route()
+    counts it); found: game_libs() of the run, else the folder is walked here"""
+    if found is None:
+        found = game_libs(game, ("libxess_fg.dll",)) if game and os.path.isdir(game) else []
+    return bool(shipped(found, ("libxess_fg.dll",)))
+
+
+def pacing(s, route, game="", found=None):
+    """XMX_LAYER_PACE=1 (the layer hands frame generation's images to the display at even intervals, so that every
+    one is shown) by the route the game runs on, with what that route needs for it; a value of the launch options
+    stays as it is (XMX_LAYER_PACE=0 turns the pacing off, and with it what comes with it).
+    On by default where it was measured to help: a game's own XeSS-FG (route "own" in a game that ships
+    libxess_fg.dll), FSR's frame generation on XeSS-FG (route "fsr") and OFLOW_FG (route "oflow"). Arc B390, 144 Hz
+    VRR: shown images +28 to +47 % where some were never shown, 1% low x1.7-2.1, at 1.7-3.2 % of the frame rate.
+    Off by default with FSR_FG=inject (route "inject"), where the rule that turns it on and off flapped (Forza
+    Horizon 6), and where the game ships no XeSS-FG.
+    A game's own XeSS-FG also gets IGDEXT_XELL_GPU=1, with or without the pacing: the low latency's wait then starts
+    a frame no sooner than its work is due at the GPU (Cyberpunk 2077 at 3x, paced: frame start to screen 57.5 in
+    place of 64.5 ms, at 0.4-0.8 % of the frame rate; neutral where a frame's work reaches an idle GPU).
+    With the pacing on:
     route "own", a game's own XeSS-FG: the kernel's own time slice for the game's queues, anv_xe_timeslice_us=0 for
     the perf driver. Its 5 ms slice keeps an image's work on the GPU together, which is what spaced the images
     before; with the layer spacing them it only makes a compositor that draws the image itself (gamescope with HDR
     on) wait for the game's slices: Death Stranding 2 in HDR at 3x on an Arc B390, from an image's hand-over to the
     refresh that shows it 2.7 ms (p90 4.5) with 1 ms slices and 8.0 ms (p90 12.0) with 5 ms, at the same frame rate.
+    And the low global priority for the game's queues (XMX_LAYER_QUEUE_PRIORITY=low), so that gamescope's own pass
+    goes first: with the stock gamescope and HDR, Death Stranding 2's p99 refresh interval 15.1 in place of 16.6 ms,
+    at the same frame rate. Only next to that 1 ms slice: not where the launch options keep another
+    anv_xe_timeslice_us (with the 5 ms slice the low priority cost about 1%).
     route "oflow", OFLOW_FG: a frame latency of the Presents per rendered frame + 2 for the swap chain XeSS-FG
     creates (IGDEXT_XEFG_LATENCY_FRAMES, which the shim reads; by itself it sets that number only for a game's own
     XeSS-FG), unless XESS_LATENCY_FRAMES or IGDEXT_XEFG_LATENCY_FRAMES is set. OFLOW_FG's frame cap puts XeSS-FG's
@@ -786,28 +812,50 @@ def pacing(s, route):
     has been shown: with vkd3d-proton's 3 the game then waits for the image the layer holds (Resident Evil 4 at 2x
     paced: 9 % less frame rate with 3, 1 % with 4). The Presents per rendered frame are the frame generation DLL's
     multiplier: FFX_XEFG_MULT, else XESS_FG, else 2.
-    route "fsr", the FSR routes: neither. The 5 ms slice is worth latency there with the pacing as without (Forza
-    Horizon 6 at 3x paced: 83.2 ms with it, 91.2 ms with 1 ms), and a larger frame latency only adds latency, as
-    the frame generation DLL's wait holds the frames there (CONTROL Resonant 4x paced: 41.7 ms with 6 in place of
-    23 ms with 3, at the same cost of the pacing).
-    Only where the package's layer is on (perf and stock mode, xmx-stock.sh): the patched driver alone (patched
-    mode) has no pacing, and there the frame latency above stays as the shim has it."""
+    routes "fsr" and "inject", the FSR routes: neither. The 5 ms slice is worth latency there with the pacing as
+    without (Forza Horizon 6 at 3x paced: 83.2 ms with it, 91.2 ms with 1 ms), and a larger frame latency only adds
+    latency, as the frame generation DLL's wait holds the frames there (CONTROL Resonant 4x paced: 41.7 ms with 6 in
+    place of 23 ms with 3, at the same cost of the pacing).
+    All of it only where the package's layer is on (perf and stock mode, xmx-stock.sh): the patched driver alone
+    (patched mode) has no pacing, and there IGDEXT_XELL_GPU and the frame latency above stay as the shim has them.
+    The hook's log says what this run set, and for which route."""
     env = s.env if s else os.environ
     if "VK_LAYER_XESS_xmx" not in env.get("VK_LOADER_LAYERS_ENABLE", ""):
         return   # no layer: patched mode, not installed, or session-check.sh switched to the stock drivers
-    if env.get("XMX_LAYER_PACE", "0") in ("", "0", "log"):
-        return
-    if route == "own" and "anv_xe_timeslice_us" not in env:
-        SETTINGS["anv_xe_timeslice_us"] = "0"
-    if route == "oflow" and not any(env.get(k) for k in LATENCY):
-        presents = min(max(atoi(env.get("FFX_XEFG_MULT") or env.get("XESS_FG") or "2"), 2), 8)
-        SETTINGS[LATENCY[1]] = str(presents + 2)
+    xefg = route == "own" and ships_xefg(game, found)
+    chosen = []
+
+    def default(k, v):
+        if k not in env and k not in SETTINGS:
+            SETTINGS[k] = v
+            chosen.append("%s=%s" % (k, v))
+    if xefg or route in ("fsr", "oflow"):
+        default("XMX_LAYER_PACE", "1")
+    if xefg:
+        default("IGDEXT_XELL_GPU", "1")
+    if env.get("XMX_LAYER_PACE", SETTINGS.get("XMX_LAYER_PACE", "0")) not in ("", "0", "log"):
+        if route == "own" and "anv_xe_timeslice_us" not in env:
+            SETTINGS["anv_xe_timeslice_us"] = "0"
+            chosen.append("anv_xe_timeslice_us=0")
+        if route == "own" and env.get("anv_xe_timeslice_us", "0").strip() == "0":
+            default("XMX_LAYER_QUEUE_PRIORITY", "low")   # only next to the 1 ms slice
+        if route == "oflow" and not any(env.get(k) for k in LATENCY):
+            presents = min(max(atoi(env.get("FFX_XEFG_MULT") or env.get("XESS_FG") or "2"), 2), 8)
+            SETTINGS[LATENCY[1]] = str(presents + 2)
+            chosen.append("%s=%d" % (LATENCY[1], presents + 2))
+    if chosen:
+        say("pacing by the route (%s): %s" % (
+            {"own": "a game's own XeSS-FG" if xefg else "the game's own frame generation", "fsr": "FSR on XeSS",
+             "oflow": "OFLOW_FG", "inject": "FSR_FG=inject"}.get(route, route),
+            " ".join(chosen) + ("; XMX_LAYER_PACE=%s from the launch options" % env["XMX_LAYER_PACE"]
+                                if "XMX_LAYER_PACE" in env else "")))
 
 
-def game_folder():
+def game_folder(quiet=False):
     """the game's folder: Steam's STEAM_COMPAT_INSTALL_PATH, else (a non-Steam shortcut) the folder of the executable
     Proton starts, unless that is too wide to walk and swap in: /, the home folder or one above it, Wine's windows
-    folder. "" when there is none"""
+    folder. "" when there is none. quiet: no line about a non-Steam game's folder (a run without XESS / FSR)"""
+    tell = (lambda msg: None) if quiet else say
     game = os.environ.get("STEAM_COMPAT_INSTALL_PATH", "")
     if game:
         return game
@@ -819,9 +867,9 @@ def game_folder():
     pfx = os.environ.get("STEAM_COMPAT_DATA_PATH", "")
     win = os.path.realpath(os.path.join(pfx, "pfx", "drive_c", "windows")) if pfx else ""
     if top == os.sep or os.path.commonpath([top, home]) == top or (win and os.path.commonpath([top, win]) == win):
-        say("XESS / FSR: no Steam game folder, and %s (the executable's) is too wide to use as one" % top)
+        tell("XESS / FSR: no Steam game folder, and %s (the executable's) is too wide to use as one" % top)
         return ""
-    say("XESS / FSR: no Steam game folder (a non-Steam game?): %s, the executable's folder, is used" % top)
+    tell("XESS / FSR: no Steam game folder (a non-Steam game?): %s, the executable's folder, is used" % top)
     return top
 
 
@@ -1012,10 +1060,12 @@ def main():
     if oflow and (fg or sr):
         say("OFLOW_FG=1 with FSR / FSR_FG: OFLOW_FG is left out (the game's own inputs are better than optical flow)")
         oflow = False
+    helper = os.path.basename(sys.argv[2] if len(sys.argv) > 2 else "").lower() == "iscriptevaluator.exe"
     if want not in ("latest", "auto") and fg != "xess" and not sr and not oflow:
-        pacing(s, "own")   # no route of the package: the game's own frame generation, if it has one
+        # no route of the package: the game's own frame generation, if it has one (its XeSS-FG: the folder says)
+        pacing(s, "own", "" if helper else game_folder(quiet=True))
         return
-    if os.path.basename(sys.argv[2] if len(sys.argv) > 2 else "").lower() == "iscriptevaluator.exe":
+    if helper:
         # Steam's install-script helper, which Proton runs before a game. It has the game's folder and the options
         # of the whole session (environment.d), not the game's launch options: the game's own run follows, and
         # setting the folder up for these few seconds would only copy the libraries twice
@@ -1091,7 +1141,7 @@ def main():
     if fsr(game, swaps, fg == "xess", sr, inject, found) and os.environ.get("FSR_VENDOR", "") == "amd":
         # debug, for a game that offers FSR only on AMD GPUs; XeSS still gets Intel's vendor id from the package's DLLs
         add_env("DXVK_CONFIG", "dxgi.customVendorId = 1002", "customVendorId")
-    pacing(s, "oflow" if oflow else "fsr" if fg == "xess" or sr else "own")
+    pacing(s, "oflow" if oflow else "inject" if inject else "fsr" if fg == "xess" or sr else "own", game, found)
     if swaps.paths:
         # XeSS finds the shim in the prefix's driver store only through this variable under Valve's Proton 11;
         # GE-Proton sets it itself
