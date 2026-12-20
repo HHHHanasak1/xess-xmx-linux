@@ -6,7 +6,7 @@ One set of measurements, 2026-12-19 and 20. Eight games were measured without th
 
 ## 1. What Was Measured
 
-Tested on an Arc B390 (Xe3) with a 144 Hz VRR panel, under SteamOS.
+Tested on an Arc B390 (Xe3) with a 144 Hz VRR panel.
 
 **Configurations** (the rows of every table):
 
@@ -21,7 +21,7 @@ Tested on an Arc B390 (Xe3) with a 144 Hz VRR panel, under SteamOS.
 **Method**:
 - Every configuration ran twice in a row. The first run warms the shader caches up, and the second counts: every figure below is from the second run.
 - Cyberpunk 2077, Forza Horizon 6 and the Black Myth: Wukong benchmark tool ran their built-in benchmarks, and their figures are the benchmarks' own.
-- The other games were measured standing at a fixed spot for 2 minutes. Their figures are what the display showed: the images a second and the 1% low of the intervals between them, from the display's refreshes (with VRR, above 30 images a second, it refreshes once for each new image; an image that a newer one replaced before a refresh is not counted). **real**: the rendered frames a second. Latency is given where a run records it without debug logs ([section 4](#4-latency)).
+- The other games were measured standing at a fixed spot. Their figures are what the display showed: the images a second and the 1% low of the intervals between them, from the display's refreshes (with VRR, above 30 images a second, it refreshes once for each new image; an image that a newer one replaced before a refresh is not counted). **real**: the rendered frames a second. Latency is given where a run records it without debug logs ([section 4](#4-latency)).
 
 **Settings and routes**:
 - **Cyberpunk 2077**: with this project, `XESS=latest` runs the game with Intel's XeSS SDK 3.0.2 libraries in place of its own (`libxess.dll` 2.0.1.41, `libxess_fg.dll` 1.1.0.19).
@@ -100,7 +100,7 @@ At one spot. Images shown a second, with their 1% low in brackets.
 \*<sup>1</sup> On the Arc B390 the game limits the frame rate without frame generation to 60 fps at most (on some GPUs the limit differs, for example 120); without this project the game's own frame generation stays at that limit.<br>
 \*<sup>2</sup> Without this project XeSS frame generation runs at most at 2x.
 
-- Measured by day: the game's light changes with its time of day and moves the frame rate by 8–10%.
+- Changes in the game's lighting and weather make its frame rate vary widely.
 
 ### Black Myth: Wukong Benchmark Tool
 
@@ -147,10 +147,9 @@ At one spot. Images shown a second, with their 1% low in brackets; with frame ge
 |---|---|---|---|
 | SteamOS Mesa 26.1.2, without this project | —\*<sup>1</sup> | —\*<sup>1</sup> | —\*<sup>1</sup> |
 | Mesa 26.3.2, without this project | —\*<sup>1</sup> | —\*<sup>1</sup> | —\*<sup>1</sup> |
-| Stock 26.3.2 + layer, XMX | 58.8 (1% low 47.0) | 90.9 (1% low 74.7), real 45.43, 15.4 ms | 144.0\*<sup>2</sup> (1% low 143.9), real 35.99, 27.6 ms |
+| Stock 26.3.2 + layer, XMX | 58.8 (1% low 47.0) | 90.9 (1% low 74.7), real 45.43, 15.4 ms | 144.0 (1% low 143.9), real 35.99, 27.6 ms |
 
-\*<sup>1</sup> The game has no XeSS of its own: without this project it cannot run XeSS.<br>
-\*<sup>2</sup> The display's refresh rate (144 Hz): every refresh showed a new image.
+\*<sup>1</sup> The game has no XeSS of its own: without this project it cannot run XeSS.
 
 ---
 
@@ -178,8 +177,7 @@ The layer's pacing (`XMX_LAYER_PACE`, on by default with frame generation, [fram
 | Resident Evil 4 | 90.9 (74.7) | 90.2 (53.7) | 144.0 (143.9) | 143.6 (138.0) |
 
 - The benchmarks' own figures hardly change: Cyberpunk 2077 120.12 and 189.51 fps with the pacing, 120.96 and 190.74 without; Forza Horizon 6 90 and 149 FPS, 91 and 150.
-- Without the pacing a frame's images are handed over together: at 4x a newer one replaces some of them before the display shows them, and the 1% low comes from the long gap after each frame's images.
-- Wuthering Waves' figures move with its light by 8–10% ([section 2](#wuthering-waves)).
+- Wuthering Waves' frame rate varies widely with its lighting, so its 2x figures cannot tell the pacing on and off apart.
 
 ---
 
