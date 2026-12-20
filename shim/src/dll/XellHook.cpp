@@ -14,7 +14,10 @@
 //   IGDEXT_XELL_CAP=off     no low latency;  IGDEXT_XELL_CAP=auto:<ms>  start each frame <ms> earlier (later if negative)
 //   IGDEXT_XELL_CAP=<us>    instead: at least this interval per displayed frame (XeLL's frame cap, in both of its modes),
 //                           up to 1000000; any other value turns both off
-//   IGDEXT_XELL_CHECK=0     the low latency's wait is not checked
+//   IGDEXT_XELL_CHECK=0     the low latency's wait is not checked. By default it is checked by its direct reading
+//                           wherever the GPU's side is watched (IGDEXT_XELL_GPU), by taking it away now and then
+//                           elsewhere (common/lowlat_check.h); ab: by taking it away everywhere, with the direct
+//                           reading in the log next to it ("low latency: direct (ab) ..."), to compare the two
 //   IGDEXT_XELL_LATE=0      at 4x and above, the time a frame's Present call stands is not taken off the start of
 //                           the next frames (AutoPace.h, lateMs)
 //   IGDEXT_XELL_GPU=1       with the low latency: a frame also starts no sooner than its work is due at the GPU
@@ -59,6 +62,7 @@ typedef uint32_t (*PFN_XellFg)(void*, uint32_t, uint32_t);
 
 static PFN_XellSet g_origSet; static PFN_XellSleep g_origSleep; static PFN_XellFg g_origFg;
 static uint32_t g_capUs = 0;
+static volatile uint32_t g_xellIntervalUs = 0;   // the interval XeLL was last given (minimumIntervalUs as passed on; 0: no frame cap)
 static bool g_capBad = false;
 // the low latency's wait (AutoPace.h): its state, the margin of IGDEXT_XELL_CAP=auto:<ms>, and the check of the wait
 // (IGDEXT_XELL_CHECK=0: g_pace.chk.on = false)
@@ -186,6 +190,7 @@ static uint32_t Hook_SetSleepMode(void* ctx, const XellSleepParams* p)
     g_effInterval = q.minimumIntervalUs;
     if (q.minimumIntervalUs < g_capUs)
     { XLog("   -> IGDEXT_XELL_CAP: %u us instead of %u us", g_capUs, q.minimumIntervalUs); q.minimumIntervalUs = g_capUs; }
+    g_xellIntervalUs = q.minimumIntervalUs;
     return g_origSet(ctx, &q);
 }
 
@@ -270,7 +275,9 @@ static void AbFrame(uint64_t nowNs)
 
 // IGDEXT_XELL_CAP=auto, the low latency's wait: after XeLL's own sleep the game is held until its next frame should
 // start. When that is, AutoPace.h works out (and says how); here are the clock, XeLL's reports and the wait itself.
-static void AutoPaceWait(void* ctx, uint32_t frame)
+// xellMs: how long XeLL's own sleep took for this frame (the check's direct reading leaves out a frame that XeLL's
+// interval held back)
+static void AutoPaceWait(void* ctx, uint32_t frame, double xellMs)
 {
     static XellFrameReport r[64];
     LARGE_INTEGER now, qf; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&qf);
@@ -280,6 +287,7 @@ static void AutoPaceWait(void* ctx, uint32_t frame)
     memset(r, 0, sizeof(r));
     if (g_reports(ctx, r) != 0) return;
     g_pace.genFrames = (int) g_xefgGenFrames;
+    g_pace.xellHeldMs = xellMs; g_pace.xellInterval = g_xellIntervalUs != 0;
     if (g_hzDisplay)
     {
         // the display mode's rate, asked again every 600 frames (a game or the user can change the mode)
@@ -356,16 +364,27 @@ extern "C" void IgdextXellExternalPacing(void* ctx, int on)
     else if (added < 0) XLog("xell context %p: no free slot, AutoPaceWait stays on for it", ctx);
 }
 
+// XeLL's own xellSleep, and how long it took (ms)
+static uint32_t XellSleepTimed(void* ctx, uint32_t frame, double* ms)
+{
+    LARGE_INTEGER a, b, f; QueryPerformanceCounter(&a);
+    const uint32_t rr = g_origSleep(ctx, frame);
+    QueryPerformanceCounter(&b); QueryPerformanceFrequency(&f);
+    *ms = (b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart;
+    return rr;
+}
+
 static uint32_t Hook_Sleep(void* ctx, uint32_t frame)
 {
     LONG n = InterlockedIncrement(&g_sleepCalls);
     const bool pace = g_capAuto && !g_extPaced.Has(ctx);
-    if (!g_log) { const uint32_t rr = g_origSleep(ctx, frame); if (pace) AutoPaceWait(ctx, frame); return rr; }
+    double xellMs = 0;
+    if (!g_log) { const uint32_t rr = XellSleepTimed(ctx, frame, &xellMs); if (pace) AutoPaceWait(ctx, frame, xellMs); return rr; }
     if (n == 1 && g_setLog) XLog("xellSetLoggingCallback(debug) -> %u", g_setLog(ctx, 0, XellLogCb));
     if (n < 5 || (n % 600) == 0) XLog("xellSleep call #%ld frame=%u", (long) n, frame);
     LARGE_INTEGER qa, qb, qf; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&qa);
-    uint32_t rr = g_origSleep(ctx, frame);
-    if (pace) AutoPaceWait(ctx, frame);
+    uint32_t rr = XellSleepTimed(ctx, frame, &xellMs);
+    if (pace) AutoPaceWait(ctx, frame, xellMs);
     QueryPerformanceCounter(&qb);
     static double sum = 0, mx = 0; static int cnt = 0; static LARGE_INTEGER t0;
     double d = (qb.QuadPart - qa.QuadPart) * 1000.0 / qf.QuadPart;
@@ -493,7 +512,14 @@ void StartXellHook()
     // StartXefgHook)
     if (GetEnvironmentVariableA("IGDEXT_XEFG_ASYNC", b, sizeof(b)) > 0 && atoi(b)) g_xefgAsync = true;
     if (!g_fixCap && !g_log && !g_capUs && !g_capAuto) return;
-    if (GetEnvironmentVariableA("IGDEXT_XELL_CHECK", b, sizeof(b)) > 0 && !atoi(b)) g_pace.chk.on = false;
+    // IGDEXT_XELL_CHECK: 0 (or anything that is no number) not checked, ab the check that takes the wait away with the
+    // direct reading in the log next to it; by default the direct reading where the GPU's side gives one
+    const DWORD checkLen = GetEnvironmentVariableA("IGDEXT_XELL_CHECK", b, sizeof(b));
+    if (checkLen > 0 && checkLen < sizeof(b))
+    {
+        if (!_stricmp(b, "ab")) g_pace.chk.direct = 2;
+        else if (!atoi(b)) g_pace.chk.on = false;
+    }
     if (GetEnvironmentVariableA("IGDEXT_XELL_LATE", b, sizeof(b)) > 0 && !atoi(b)) g_pace.late = false;
     if (g_capAuto && GetEnvironmentVariableA("IGDEXT_XELL_GPU", b, sizeof(b)) > 0)
         g_gpuSide = !_stricmp(b, "log") ? 2 : atoi(b) == 1 ? 1 : 0;
@@ -524,6 +550,12 @@ void StartXellHook()
          g_capAuto && g_polls ? "as of the last Present (no wait)" : "by the swap chain", g_capAuto && !g_pace.chk.on ? "; the wait is not checked" : "");
     if (g_gpuSide)
         XLog("low latency: the GPU's side %s (IGDEXT_XELL_GPU)", g_gpuSide == 1 ? "sets the frames' start too" : "is measured only");
+    if (g_capAuto && g_pace.chk.on)
+        XLog("low latency: the wait is checked %s (IGDEXT_XELL_CHECK%s)",
+             !g_gpuSide || g_xefgAsync ? "by taking it away now and then (no direct reading without IGDEXT_XELL_GPU, or with IGDEXT_XEFG_ASYNC)"
+             : g_pace.chk.direct == 2 ? "by taking it away now and then, with its direct reading in the log next to it"
+                                      : "by its direct reading of the GPU's side (taking it away now and then where there is none)",
+             g_pace.chk.direct == 2 ? "=ab" : "");
 #ifdef IGDEXT_DEBUG
     if (g_abSec) XLog("IGDEXT_XELL_AB: %s on and off in turn, %.0f s each", g_abWhat == 1 ? "the GPU's side" : g_abWhat == 2 ? "the time inside Present" : "the margin", g_abSec);
     if (g_pace.lateKeepMs != AutoPace::kLateKeepMs || g_pace.lateShare != 0.2)

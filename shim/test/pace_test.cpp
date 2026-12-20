@@ -41,6 +41,24 @@
 //      "the GPU has finished the frame"; a game whose work reaches an idle GPU, and the measuring mode, wait exactly
 //      as without; a scene in which the queue goes gets no later start; and where the later start costs frame time
 //      that the stamps do not show (Game::hidden), the check takes the rule away and leaves the wait as it was.
+//      These run with IGDEXT_XELL_CHECK=ab (the check that takes the wait away, as it was), which changes no wait.
+//   8. The check's direct reading (the default where the GPU's side is watched): the rule for one frame on pieces made
+//      by hand (lowlat::Attribute, FromHold); the verdicts on readings made by hand (a settling start, one odd frame,
+//      frames left out, the display, a cut that grows back, sampled frames, readings that stop); and the simulated
+//      game: (1) a wait too long before the frame's first work is cut, (2) a wait that is right is kept with its
+//      wait as gain, (3) a cutscene held by XeLL's interval or the game's own limit changes nothing, (4) CPU-bound
+//      frames are left out, (5) where the display paces the frames there is no verdict, (6) the cost between the
+//      submissions of sampled frames is seen and cut, (7) scenes that change bring no verdict, one that makes the
+//      wait too long a cut; =ab waits as the check alone, and the direct reading hands over to that check and back.
+//   9. What the deck runs of the direct reading showed (2026-12-18), with their figures: frame times that vary by 1.9 ms
+//      from frame to frame give few windows "the frame time is changing", a step still gives one; a cost of 0.6 % with
+//      CONTROL Resonant's spread is not cut in 30 minutes, one of 1.5 % or 2 % is; where no reading comes, a wait that
+//      the check that takes it away reads as 1 % is not cut at kAbCost (it was at 1 %), one of 3 % is; a game whose
+//      xellSleep comes while the Present before is under way (Death Stranding 2 at 4x) gets the direct reading within
+//      seconds (the stamps as GpuSide.cpp gave them before: not in 250 s); readings that come in B1 take over at once;
+//      a frame limit that begins, with the wait following it, brings no doubt and no cut (the wait is moving), nor one
+//      that holds on an FSR route, where a few frames of each window stand in front of their Present (displayStood).
+//   With -DPACE_TEST_BEFORE (1. only) the simulated game makes GPU stamps that OldPace takes none of.
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -55,6 +73,8 @@
 #pragma pack(push, 8)
 struct XellFrameReport { uint32_t id; uint64_t simS, simE, rsS, rsE, prS, prE, r1, r2, r3, r4, r5; };
 #pragma pack(pop)
+// AutoPace.h's: the simulated game makes them, OldPace takes none
+struct GpuStamps { enum { kSubs = 24 }; uint64_t first, presS, fg, presE, doneR, doneD; uint32_t nsub, nall; uint64_t subT[kSubs], subDone[kSubs]; };
 #else
 #include "../src/dll/AutoPace.h"
 #endif
@@ -124,6 +144,18 @@ struct Game
     // hidden: the GPU can begin with a submission only this long after it was made, and no stamp says so (work of
     // another queue that the frame's work waits for)
     double hidden = 0;
+    // (only for the tests of the check's direct reading) frame caps, 0 = none: xellCap, XeLL's interval: its sleep
+    // holds a frame until its release of the frame before + xellCap (the pacer's wait comes after it); ownCap, the game's
+    // own limit: the game thread calls xellSleep no sooner than ownCap after its call before; display (gpu > 0): a
+    // Present returns no sooner than display after the one before (FIFO, a frame limiter)
+    double xellCap = 0, ownCap = 0, display = 0;
+    double callLast = 0, xellLast = 0;   // the game thread's last call of xellSleep, and when XeLL released it
+    // (only for the test of a Present under way) callInPresent > 0: the game thread calls xellSleep no sooner than this
+    // long after the render thread called the Present of the frame before (Death Stranding 2 at 4x: about 6 ms into a
+    // Present that stands 14 ms and more). stampsAsBefore: the GPU's side hands over its Presents as GpuSide.cpp did
+    // until 2026-12-18, none at all while the newest one is under way
+    double callInPresent = 0;
+    bool stampsAsBefore = false;
     enum { N = 256, kFirst = 96 };
     double gFirst[N] = {}, gFg[N] = {}, gOwn[N] = {}, gDone[N] = {};
     double gSubT[N][4] = {}, gSubDone[N][4] = {};   // a frame's submissions: the game's three and XeSS-FG's
@@ -145,16 +177,18 @@ struct Game
             gFirst[f % N] = gFg[f % N] = gOwn[f % N] = gDone[f % N] = t + cpu + stage;
         }
     }
-    // the newest Presents that have returned by `now`, with the stamps that exist by then, oldest first (GpuSide.cpp's
-    // GpuSideStamps)
+    // the newest Presents that have been called by `now`, with the stamps that exist by then, oldest first (GpuSide.cpp's
+    // GpuSideStamps): the newest can be under way (no presE)
     int GpuStampsAt(double now, GpuStamps* out, int max) const
     {
         if (gpu <= 0) return 0;
         int n = 0;
         for (uint32_t f = next > kFirst + (uint32_t) max ? next - max : (uint32_t) kFirst; f < next && n < max; ++f)
         {
-            if (prE[f % N] > now) break;
-            out[n].first = Ns(gFirst[f % N]); out[n].presS = Ns(prS[f % N]); out[n].fg = Ns(gFg[f % N]); out[n].presE = Ns(prE[f % N]);
+            if (prS[f % N] > now) break;   // not called yet
+            const bool under = prE[f % N] > now;
+            if (under && stampsAsBefore) return 0;
+            out[n].first = Ns(gFirst[f % N]); out[n].presS = Ns(prS[f % N]); out[n].fg = Ns(gFg[f % N]); out[n].presE = under ? 0 : Ns(prE[f % N]);
             out[n].doneR = gOwn[f % N] <= now ? Ns(gOwn[f % N]) : 0; out[n].doneD = gDone[f % N] <= now ? Ns(gDone[f % N]) : 0;
             out[n].nsub = 0;
             if (f % 8 == 0)   // a sampled frame
@@ -167,6 +201,7 @@ struct Game
                 }
             out[n].nall = out[n].nsub;
             ++n;
+            if (under) break;
         }
         return n;
     }
@@ -184,8 +219,15 @@ struct Game
         return true;
     }
     // when the game thread calls xellSleep for the frame `next`: it is done with the frame before, and the engine
-    // lets it go on
-    double Call() const { return std::max(ready[(next - 1) % N], rsS[(next - 2) % N] + render); }
+    // lets it go on (and its own frame limit, if it has one)
+    double Call() const
+    {
+        double c = std::max(ready[(next - 1) % N], rsS[(next - 2) % N] + render);
+        if (callInPresent > 0) c = std::max(c, prS[(next - 1) % N] + callInPresent);
+        return ownCap > 0 ? std::max(c, callLast + ownCap) : c;
+    }
+    // when XeLL's sleep lets the frame `next` go on: at once, or at XeLL's interval after the frame before
+    double Release() const { return xellCap > 0 ? std::max(Call(), xellLast + xellCap) : Call(); }
     static uint64_t Ns(double ms) { return (uint64_t) (ms * 1e6 + 0.5); }
     // XeLL's reports at the time `now`: the 64 newest frames, with the stamps that exist by then
     void Reports(double now, XellFrameReport* r) const
@@ -201,10 +243,14 @@ struct Game
             if (work > 0 && prS[f % N] > 0 && prS[f % N] <= now) r[i].prS = Ns(prS[f % N]);
         }
     }
-    // the frame `next` starts its simulation `wait` ms after the call; returns how late it came for the render thread
+    // the frame `next` starts its simulation `wait` ms after XeLL released it (after the call, without XeLL's
+    // interval); returns how late it came for the render thread
     double Start(double wait)
     {
-        const double s = Call() + wait;
+        const double go = Release();
+        callLast = Call();
+        xellLast = go;
+        const double s = go + wait;
         const uint32_t f = next++;
         const double free = prE[(f - 1) % N];
         simS[f % N] = s;
@@ -219,6 +265,7 @@ struct Game
             const double call = rsS[f % N] + std::max(submit + 0.2, work + workSpread * rng.Normal());
             prS[f % N] = call;
             prE[f % N] = std::max(call + own, gDone[(f - 1) % N] + relAfter);
+            if (display > 0) prE[f % N] = std::max(prE[f % N], prE[(f - 1) % N] + display);
             gFg[f % N] = call + 0.3;
             // the GPU: one submission after the other, each from where it is free and has it; then XeSS-FG's
             const double own = std::max(1.0, gpu + gpuSpread * rng.Normal());
@@ -377,7 +424,7 @@ struct NewPace
     // as it was before 2026-12: the check's members as they are made, the lowest simulation -> render submit as it is
     void AsBefore(bool check, bool term)
     {
-        if (check) p.chk.cutCost = p.chk.cutMaxMs = p.chk.cutSumMs = p.chk.regimeFrame = 0;
+        if (check) { p.chk.cutCost = p.chk.cutMaxMs = p.chk.cutSumMs = p.chk.regimeFrame = 0; p.chk.abCost = lowlat::Check::kCost; }
         if (term) p.ownQueue = false;
     }
 };
@@ -429,7 +476,8 @@ template <class Pace> static Run Play(Game game, Pace& pace, int frames, const s
     for (int i = 0; i < frames; ++i)
     {
         for (const Change& c : changes) if (c.at == i) c.what(game);
-        const double now = game.Call();
+        // the pacer runs when XeLL's own sleep has let the frame go on (at once without XeLL's interval)
+        const double call = game.Call(), now = game.Release();
         const uint32_t id = game.next;
         g_logAt = now / 1000.0;
         game.Reports(now, r);
@@ -438,6 +486,7 @@ template <class Pace> static Run Play(Game game, Pace& pace, int frames, const s
         while (game.GpuNext(now, &gs, &ge, &gf, &ga, &gt)) pace.Gpu(gs, ge, gf, ga, gt);
         GpuStamps stamps[32];
         pace.GpuFrames(stamps, game.GpuStampsAt(now, stamps, 32));
+        pace_xell(pace, now - call, game.xellCap > 0);
         const double wait = pace.Step(Game::Ns(now), r, id, fgOn);
         const double late = game.Start(wait);
         Frame fr;
@@ -468,11 +517,13 @@ static double pace_cut(const OldPace& p) { return p.chk.shortMs; }
 static double pace_term(const OldPace& p) { return p.lastCpu; }
 static double pace_verdict(const OldPace& p) { return p.chk.lastAt; }
 static double pace_more(const OldPace&) { return 0; }
+static void pace_xell(OldPace&, double, bool) {}
 #ifndef PACE_TEST_BEFORE
 static double pace_cut(const NewPace& p) { return p.p.chk.shortMs; }
 static double pace_term(const NewPace& p) { return p.p.lastCpu; }
 static double pace_verdict(const NewPace& p) { return p.p.chk.lastAt; }
 static double pace_more(const NewPace& p) { return p.p.gpuMoreMs; }
+static void pace_xell(NewPace& p, double heldMs, bool interval) { p.p.xellHeldMs = heldMs; p.p.xellInterval = interval; }
 #endif
 
 // the games
@@ -982,7 +1033,6 @@ static void MarginStays()
     Ok(said == 1, "the margin is released once (its line came %d times)", said);
     Ok(without == 0, "... and every frame after that starts with it (%d of %d started without)", without, after);
 }
-#endif
 
 // ---------------------------------------------------------------------------------------------------------------
 // 5. the time inside Present
@@ -1129,10 +1179,13 @@ static void GpuSide()
 {
     printf("the GPU's side\n");
     const int n = 24000, from = 12000;
-    // the time inside Present is on in all of them (4x): the rule comes on top of it
+    // the time inside Present is on in all of them (4x): the rule comes on top of it. The check is the one that takes
+    // the wait away (IGDEXT_XELL_CHECK=ab, which writes the direct reading next to it and changes no wait; section 8
+    // has the direct reading, the default where the GPU's side is watched)
     NewPace off, on, logOnly;
     off.p.genFrames = on.p.genFrames = logOnly.p.genFrames = 3;
     on.p.gpu = 1; logOnly.p.gpu = 2;
+    on.p.chk.direct = logOnly.p.chk.direct = 2;
     Game g0 = GpuQueue(71), g1 = GpuQueue(71), g2 = GpuQueue(71);
     const Run a = Play(g0, off, n), b = Play(g1, on, n), c = Play(g2, logOnly, n);
     Show("frames start as before", a, from, n);
@@ -1161,6 +1214,7 @@ static void GpuSide()
     NewPace x, y;
     x.p.genFrames = y.p.genFrames = 3;
     y.p.gpu = 1;
+    y.p.chk.direct = 2;
     Game g3 = idle(72), g4 = idle(72);
     const Run d = Play(g3, x, 12000), e = Play(g4, y, 12000);
     Ok(e.hash == d.hash && y.p.gpuMoreMs == 0, "a game whose work reaches an idle GPU: the waits are%s those without it", e.hash == d.hash ? "" : " not");
@@ -1172,6 +1226,7 @@ static void GpuSide()
     NewPace on2, off2;
     on2.p.genFrames = off2.p.genFrames = 3;
     on2.p.gpu = 1;
+    on2.p.chk.direct = 2;
     Game g5 = GpuQueue(73), g6 = GpuQueue(73);
     const Run f = Play(g5, on2, n, { { 12000, heavy } }), h = Play(g6, off2, n, { { 12000, heavy } });
     Show("a scene whose render thread is the limit", f, 12600, n);
@@ -1193,6 +1248,7 @@ static void GpuSide()
     NewPace on3, off3;
     on3.p.genFrames = off3.p.genFrames = 3;
     on3.p.gpu = 1;
+    on3.p.chk.direct = 2;
     Game g7 = blind(74), g8 = blind(74);
     const Run k = Play(g7, on3, n), l = Play(g8, off3, n);
     Show("a later start that costs what the stamps do not show", k, from, n);
@@ -1210,6 +1266,794 @@ static void GpuSide()
     Ok(k.Mean(from, n, &Frame::gpuLat) < l.Mean(from, n, &Frame::gpuLat) + 1.5, "start -> GPU done is %.2f ms there with it and %.2f ms without",
        k.Mean(from, n, &Frame::gpuLat), l.Mean(from, n, &Frame::gpuLat));
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// 8. the check's direct reading (common/lowlat_check.h, "The direct reading"; AutoPace.h, DirectFrames)
+
+// a window line of the direct reading ("low latency: direct ..."), as the deck's logs have it
+struct WinLine
+{
+    double t = 0, wait = 0, cost = 0, before = 0, inside = -1, gain = 0;
+    double noise = 0, frame = 0, halves = 0, halvesNoise = 0, prev = 0, prevNoise = 0;   // the noise figures the verdict weighed
+    int frames = 0, counted = 0, noWait = 0, cap = 0, cpu = 0, paced = 0, noData = 0;
+    bool ab = false;
+    std::string what;
+};
+static double After(const char* s, const char* key)
+{
+    const char* p = strstr(s, key);
+    return p ? atof(p + strlen(key)) : -1e9;
+}
+static std::vector<WinLine> WinLines(const std::vector<std::string>& log)
+{
+    std::vector<WinLine> v;
+    for (const std::string& l : log)
+    {
+        const char* s = l.c_str();
+        const char* q = strstr(s, " ms; ");
+        if (!strstr(s, "low latency: direct") || !q) continue;
+        WinLine w;
+        w.t = atof(s);
+        w.ab = strstr(s, "direct (ab)") != nullptr;
+        w.wait = After(s, ": wait "); w.cost = After(s, "GPU idle for it "); w.before = After(s, "(before the work "); w.gain = After(s, "gain ");
+        const char* in = strstr(s, "inside it ");
+        w.inside = in && in[10] >= '0' && in[10] <= '9' ? atof(in + 10) : -1;
+        w.noise = After(s, "), noise ");
+        if (const char* fr = strstr(s, "; frame "))
+        {
+            w.frame = atof(fr + 8);
+            w.halves = After(fr, "halves "); w.halvesNoise = After(strstr(fr, "halves "), "(noise ");
+            const char* pv = strstr(fr, "the window before ");
+            if (pv) { w.prev = After(pv, "before "); w.prevNoise = After(pv, "(noise "); }
+        }
+        // "<n> frames: <n> counted, <n> no wait, <n> cap, <n> cpu, <n> paced, <n> no data"
+        w.frames = atoi(q + 5); w.counted = (int) After(q, " frames: "); w.noWait = (int) After(q, " counted, "); w.cap = (int) After(q, " no wait, ");
+        w.cpu = (int) After(q, " cap, "); w.paced = (int) After(q, " cpu, "); w.noData = (int) After(q, " paced, ");
+        if (const char* o = strstr(s, "-> ")) w.what = o + 3;
+        v.push_back(w);
+    }
+    return v;
+}
+// the window lines from `from` to `to` (s of the run's clock): their frames and left-out frames, summed
+static WinLine Sum(const std::vector<WinLine>& v, double from, double to)   // figures: the mean of the windows with counted frames
+{
+    WinLine s;
+    s.inside = 0;
+    int n = 0;
+    for (const WinLine& w : v)
+    {
+        if (w.t < from || w.t >= to) continue;
+        s.frames += w.frames; s.counted += w.counted; s.noWait += w.noWait; s.cap += w.cap; s.cpu += w.cpu; s.paced += w.paced; s.noData += w.noData;
+        if (w.counted) { s.wait += w.wait; s.cost += w.cost; s.gain += w.gain; s.before += w.before; s.inside += std::max(0.0, w.inside); ++n; }
+    }
+    if (n) { s.wait /= n; s.cost /= n; s.gain /= n; s.before /= n; s.inside /= n; }
+    return s;
+}
+static void ShowWin(const char* name, const WinLine& s)
+{
+    printf("    %-42s %5d frames: %5d counted (wait %.2f ms, cost %.2f ms, before the work %.2f, gain %.2f ms), left out %d no wait, %d cap, %d cpu, "
+           "%d paced, %d no data\n", name, s.frames, s.counted, s.wait, s.cost, s.before, s.gain, s.noWait, s.cap, s.cpu, s.paced, s.noData);
+}
+static double T0(const Run& r) { return r.f.empty() ? 0 : r.f[0].t; }
+static int CountFrom(const Run& r, const char* text, double from)   // the log lines with this text from the time `from` (s) on
+{
+    int n = 0;
+    for (const std::string& l : r.log) n += atof(l.c_str()) >= from && strstr(l.c_str(), text) != nullptr;
+    return n;
+}
+
+// 8a. The rule for one frame: lowlat::Idle, Attribute, FromHold, on pieces made by hand
+static void DirectRule()
+{
+    printf("the direct reading: the rule for one frame\n");
+    using lowlat::Direct; using lowlat::Piece;
+    // (1) the GPU got free at 0 and the frame's work came at 2 (20 ms, then XeSS-FG's 8 ms at 18): the wait of 5 ms put
+    // it off by all of it: the 2 ms the GPU waited are the wait's
+    const Piece late[2] = { { 2.0, 20.0 }, { 18.0, 8.0 } };
+    Direct d = lowlat::Attribute(5.0, 5.0, late, 2, 0, nullptr, 0);
+    Ok(d.why == Direct::Counted && std::abs(d.costMs - 2.0) < 1e-9 && d.midMs < 0 && std::abs(d.roomMs + 2.0) < 1e-9,
+       "a frame whose work came 2 ms after the GPU got free, put off by 5 ms: %d, cost %.3f ms, mid %.3f, room %.3f", d.why, d.costMs, d.midMs, d.roomMs);
+    // ... put off by 1.2 ms only (the render thread would have taken it no sooner): the GPU would still have waited
+    // 0.8 ms, more than kIdleMs: not the GPU's pace
+    d = lowlat::Attribute(5.0, 1.2, late, 2, 0, nullptr, 0);
+    Ok(d.why == Direct::Paced, "the same frame put off by 1.2 ms only: %d (paced expected)", d.why);
+    // (2) the work stood 1.5 ms in the queue: no cost, the wait was queue time
+    const Piece early[2] = { { -1.5, 20.0 }, { 14.0, 8.0 } };
+    d = lowlat::Attribute(6.0, 6.0, early, 2, 0, nullptr, 0);
+    Ok(d.why == Direct::Counted && d.costMs == 0 && std::abs(d.roomMs - 1.5) < 1e-9, "a frame whose work stood 1.5 ms in the queue: %d, cost %.3f, room %.3f",
+       d.why, d.costMs, d.roomMs);
+    // (6) a sampled frame of Wuthering Waves' kind: a light first piece in time, the second 7 ms after it, so the GPU
+    // waits 3 ms in the middle of the frame; seen as an unsampled frame (two pieces) nothing is missing
+    const Piece subs[4] = { { -1.0, 3.0 }, { 6.0, 13.0 }, { 12.0, 7.0 }, { 13.8, 8.0 } };   // done: 3, 19, 26, 34
+    const Piece two[2] = { { -1.0, 26.0 }, { 13.8, 8.0 } };
+    d = lowlat::Attribute(8.0, 8.0, subs, 4, 0, two, 2);
+    Ok(d.why == Direct::Counted && std::abs(d.costMs) < 1e-9 && std::abs(d.midMs - 3.0) < 1e-9 && std::abs(d.roomMs + 3.0) < 1e-9,
+       "a sampled frame whose second piece came 3 ms late: %d, before the work %.3f ms, in the middle %.3f ms, room %.3f", d.why, d.costMs, d.midMs, d.roomMs);
+    d = lowlat::Attribute(8.0, 8.0, two, 2, 0, nullptr, 0);
+    Ok(d.why == Direct::Counted && d.costMs == 0 && d.midMs < 0, "the same frame unsampled: cost %.3f ms (the middle is not seen)", d.costMs);
+    double room = 0;
+    Ok(std::abs(lowlat::Idle(subs, 4, 0, 0, &room) - 3.0) < 1e-9 && std::abs(lowlat::Idle(subs, 4, 0, 3.0, nullptr)) < 1e-9,
+       "the sampled frame's idle: %.3f ms as it was, %.3f ms 3 ms earlier", lowlat::Idle(subs, 4, 0, 0, nullptr), lowlat::Idle(subs, 4, 0, 3.0, nullptr));
+    // a frame the wait did not put off (it waited for the render thread): queue time, whatever the GPU did
+    d = lowlat::Attribute(8.0, 0.0, late, 2, 0, nullptr, 0);
+    Ok(d.why == Direct::Counted && d.costMs == 0, "a frame that waited for the render thread: cost %.3f ms", d.costMs);
+    // the FSR routes (no render thread seen): the hold, the first work's gap, held up in front of Present
+    d = lowlat::FromHold(4.0, 2.0, 0.0, 2.5);
+    Ok(d.why == Direct::Counted && std::abs(d.costMs - 2.0) < 1e-9, "FSR: a hold of 4 ms, the first work 2 ms after the GPU got free: %d, cost %.3f", d.why, d.costMs);
+    d = lowlat::FromHold(4.0, -3.0, 0.0, 2.5);
+    Ok(d.why == Direct::Counted && d.costMs == 0 && std::abs(d.roomMs - 3.0) < 1e-9, "FSR: the first work 3 ms before: %d, cost %.3f, room %.3f", d.why, d.costMs, d.roomMs);
+    d = lowlat::FromHold(4.0, 6.0, 0.0, 2.5);
+    Ok(d.why == Direct::Cpu, "FSR: the first work 6 ms after the GPU got free with a hold of 4, not held up in front of Present: %d (cpu)", d.why);
+    d = lowlat::FromHold(4.0, 6.0, 5.0, 2.5);
+    Ok(d.why == Direct::Paced, "FSR: ... held up 5 ms in front of Present: %d (paced)", d.why);
+    d = lowlat::FromHold(4.0, 2.0, 3.0, 2.5);
+    Ok(d.why == Direct::Paced, "FSR: the first work 2 ms after the GPU got free, but held up 3 ms in front of Present (a release not the GPU's): %d (paced)", d.why);
+    d = lowlat::FromHold(0.1, 6.0, 0.0, 2.5);
+    Ok(d.why == Direct::NoWait, "FSR: no hold: %d (no wait)", d.why);
+}
+
+// 8b. The check's verdicts from readings made by hand (40 frames a second)
+struct HandCheck
+{
+    lowlat::Check c;
+    std::vector<std::string> log;
+    double t = 100;
+    int offs = 0;   // frames the check did not allow the wait in
+    bool may = true;
+    // the frames' times: frameMs, give or take frameSd (normal, one frame from the next); a frame with the wait in it
+    // takes waitCostMs more (for the check that takes the wait away). The readings' cost: costMs as given, or, with
+    // idleShare > 0, a share of the frames idles (an exponential of idleMs on average) and the others do not
+    double frameMs = 25.0, frameSd = 0, waitCostMs = 0, idleShare = 0, idleMs = 0;
+    bool allLines = false;   // every window's line (the check writes every tenth after 200)
+    Rng rng{ 77 };
+    // frames with the reading d (wait d.waitMs) each; every `odd`-th one (> 0) with the cost oddMs instead. A frame
+    // without the wait has none and 10 ms more latency (for the check that takes the wait away)
+    void Frames(int n, lowlat::Direct d, int odd = 0, double oddMs = 0, bool readings = true)
+    {
+        g_log = &log;
+        for (int i = 0; i < n; ++i)
+        {
+            g_logAt = t;
+            lowlat::Direct e = d;
+            if (odd > 0 && i % odd == odd - 1) e.costMs = oddMs;
+            if (idleShare > 0) e.costMs = rng.Uniform() < idleShare ? rng.Exp(idleMs) : 0.0;
+            if (readings) c.Add(t, e);
+            if (allLines) c.saidWin = 0;
+            const double dt = std::max(1.0, frameMs + frameSd * rng.Normal()) + (may && d.waitMs > 0 ? waitCostMs : 0.0);
+            may = c.Frame(t, dt, may ? d.waitMs : 0.0, may ? 40.0 : 50.0, true, Log);
+            if (!may) ++offs;
+            t += dt / 1000;
+        }
+        g_log = nullptr;
+    }
+    // frames with the reading d until the window under way (or the next one, where none is) has had its verdict
+    void OneWindow(lowlat::Direct d)
+    {
+        if (c.win.from < 0) Frames(1, d);
+        const double from = c.win.from;
+        for (int i = 0; i < 1000 && c.win.from == from; ++i) Frames(1, d);
+    }
+    int Count(const char* text) const { int n = 0; for (const std::string& l : log) n += strstr(l.c_str(), text) != nullptr; return n; }
+};
+static lowlat::Direct Reading(int why, double waitMs, double costMs, double midMs = -1, double roomMs = 1.0)
+{
+    lowlat::Direct d; d.why = why; d.waitMs = waitMs; d.costMs = costMs; d.midMs = midMs; d.roomMs = roomMs; return d;
+}
+
+static void DirectVerdicts()
+{
+    printf("the direct reading: the check's verdicts\n");
+    using lowlat::Direct;
+    // (the reading begins at the first frame: kDirectFirstS = 10 s, 400 frames, without a verdict)
+    {
+        HandCheck h;   // a wait that costs nothing: kept, said once
+        h.Frames(800, Reading(Direct::Counted, 10.0, 0.0));
+        Ok(h.Count("is kept (direct)") == 1 && h.c.shortMs == 0 && h.c.state == lowlat::Check::Run && h.offs == 0 && h.Count("direct, 1.5 s") >= 10,
+           "a wait that costs nothing: kept %d times in the log, cut %.2f, %d frames without the wait, %d window lines", h.Count("is kept (direct)"), h.c.shortMs, h.offs,
+           h.Count("direct, 1.5 s"));
+    }
+    {
+        HandCheck h;   // 1 ms a frame: nothing while the pacer settles, then a doubt and a cut by kDirectCut x the cost (LatHold's settings)
+        h.Frames(380, Reading(Direct::Counted, 10.0, 1.0));
+        const int early = h.Count("may cost") + h.Count("costs frame time"), settling = h.Count("no verdict yet, the pacer settles");
+        h.Frames(180, Reading(Direct::Counted, 10.0, 1.0));
+        Ok(early == 0 && settling >= 5 && h.Count("may cost frame time (direct)") == 1 && h.Count("costs frame time (direct)") == 1 && std::abs(h.c.shortMs - 2.5) < 1e-9 &&
+           h.offs == 0,
+           "a wait that costs 1 ms a frame: %d verdicts in the first 9.5 s (%d windows settling), then %d doubts, %d cuts, cut %.2f ms (2.5 expected)", early, settling,
+           h.Count("may cost frame time (direct)"), h.Count("costs frame time (direct)"), h.c.shortMs);
+    }
+    {
+        HandCheck h;   // ... with AutoPace.h's settings: 2 ms, then 1 ms (3 ms in all), then off for kOffS
+        h.c.cutCost = AutoPace::kCutCost; h.c.cutMaxMs = AutoPace::kCutMaxMs; h.c.cutSumMs = AutoPace::kCutSumMs;
+        h.Frames(1000, Reading(Direct::Counted, 10.0, 1.0));
+        Ok(h.Count("shorter from here on") == 2 && h.Count("no wait for 15 s") == 1 && h.c.state == lowlat::Check::Off && h.offs > 0,
+           "a wait that costs whatever it is cut by: %d cuts, %d times off, state %d", h.Count("shorter from here on"), h.Count("no wait for 15 s"), h.c.state);
+    }
+    {
+        HandCheck h;   // one frame in 70 idles 20 ms (one a window at most): the frame that idled most is left out, no doubt
+        h.Frames(1200, Reading(Direct::Counted, 10.0, 0.0), 70, 20.0);
+        Ok(h.Count("may cost") == 0 && h.c.shortMs == 0, "one odd frame a window: %d doubts", h.Count("may cost"));
+        HandCheck k;   // two odd frames in one window: 20 ms in one of some 60 frames is 0.34 ms a frame, within its noise
+        k.Frames(500, Reading(Direct::Counted, 10.0, 0.0));
+        k.Frames(60, Reading(Direct::Counted, 10.0, 0.0), 30, 20.0);
+        k.Frames(600, Reading(Direct::Counted, 10.0, 0.0));
+        Ok(k.Count("may cost frame time (direct)") == 0 && k.Count("costs frame time") == 0 && k.c.shortMs == 0, "two odd frames in one window: %d doubts, %d cuts",
+           k.Count("may cost frame time (direct)"), k.Count("costs frame time"));
+        HandCheck m;   // every frame of one window idles 1 ms, then none: a doubt that the next window does not confirm
+        m.Frames(500, Reading(Direct::Counted, 10.0, 0.0));
+        m.OneWindow(Reading(Direct::Counted, 10.0, 0.0));
+        m.OneWindow(Reading(Direct::Counted, 10.0, 1.0));
+        m.Frames(600, Reading(Direct::Counted, 10.0, 0.0));
+        Ok(m.Count("may cost frame time (direct)") == 1 && m.Count("costs frame time") == 0 && m.c.shortMs == 0, "one window that costs 1 ms a frame: %d doubts, %d cuts",
+           m.Count("may cost frame time (direct)"), m.Count("costs frame time"));
+    }
+    {
+        HandCheck h;   // frames left out: no verdict, nothing changes; the line says why
+        h.Frames(400, Reading(Direct::Cap, 10.0, 0.0));
+        h.Frames(400, Reading(Direct::Cpu, 10.0, 0.0));
+        h.Frames(400, Reading(Direct::Paced, 10.0, 0.0));
+        h.Frames(400, Reading(Direct::NoWait, 0.0, 0.0));
+        const std::vector<WinLine> v = WinLines(h.log);
+        const WinLine s = Sum(v, 0, 1e9);   // (the first readings settle, and the last window is not closed yet)
+        Ok(h.Count("is kept") + h.Count("may") + h.Count("costs") + h.Count("no wait for") == 0 && h.c.shortMs == 0 && h.offs == 0 && s.cap >= 350 && s.cpu == 400 &&
+           s.paced == 400 && s.noWait >= 150 && s.counted == 0,
+           "frames left out: %d verdicts, %d cap, %d cpu, %d paced, %d no wait in the lines", h.Count("is kept") + h.Count("may") + h.Count("costs"), s.cap, s.cpu, s.paced,
+           s.noWait);
+    }
+    {
+        // the display paces: in two frames of three the GPU waited for the work and the Present stood, the third came a
+        // little late for the display and its GPU waited 2 ms: no verdict. With only one frame in four standing, the
+        // GPU's idle is the wait's: cut
+        HandCheck h, k;
+        for (int i = 0; i < 400; ++i)
+        {
+            Direct s = Reading(Direct::Paced, 10.0, 0.0);
+            s.stood = true;
+            h.Frames(2, s);
+            h.Frames(1, Reading(Direct::Counted, 10.0, 2.0));
+            k.Frames(1, s);
+            k.Frames(3, Reading(Direct::Counted, 10.0, 2.0));
+        }
+        Ok(h.Count("may cost") + h.Count("costs frame time") == 0 && h.Count("no verdict, the display paces the frames") >= 10 && h.c.shortMs == 0,
+           "the display paces: %d doubts and cuts, %d windows without a verdict", h.Count("may cost") + h.Count("costs frame time"),
+           h.Count("no verdict, the display paces the frames"));
+        Ok(k.Count("costs frame time (direct)") >= 1, "one frame in four stood: %d cuts", k.Count("costs frame time (direct)"));
+    }
+    {
+        HandCheck h;   // a cut grows back while the frames' work stands kLongerMs + kRoomMs in the queue at the least
+        h.c.shortMs = 2.0;
+        h.Frames(1800, Reading(Direct::Counted, 10.0, 0.0, -1, 3.0));
+        HandCheck k;   // ... and not with less room
+        k.c.shortMs = 2.0;
+        k.Frames(1800, Reading(Direct::Counted, 10.0, 0.0, -1, 2.0));
+        Ok(h.c.shortMs == 0 && h.Count("longer again") == 4 && k.c.shortMs == 2.0 && k.Count("longer again") == 0,
+           "room for a longer wait: the cut from 2 ms to %.2f in 45 s (%d steps); with 2 ms of room it stays %.2f", h.c.shortMs, h.Count("longer again"), k.c.shortMs);
+    }
+    {
+        HandCheck h;   // sampled frames: no verdict without kDirectMid of them; a cost between the submissions counts
+        h.c.directMid = true;
+        h.Frames(400, Reading(Direct::Counted, 10.0, 0.0));
+        const int none = h.Count("may cost") + h.Count("is kept");
+        h.Frames(600, Reading(Direct::Counted, 10.0, 0.0, 1.0));
+        Ok(none == 0 && h.Count("costs frame time (direct)") >= 1 && h.Count("it is 2.5 ms shorter from here on") == 1,
+           "a cost between the submissions of sampled frames: %d verdicts without sampled frames, %d cuts, the first by 2.5 ms: %d", none,
+           h.Count("costs frame time (direct)"), h.Count("it is 2.5 ms shorter from here on"));
+    }
+    {
+        HandCheck h;   // no reading for kDirectStaleS: the check that takes the wait away, until readings come again
+        h.Frames(400, Reading(Direct::Counted, 10.0, 0.0));
+        h.Frames(1800, Reading(Direct::Counted, 10.0, 0.0), 0, 0, false);
+        const int fell = h.Count("no direct reading of the wait for 10 s"), ab = h.Count("is kept: frame");
+        h.Frames(400, Reading(Direct::Counted, 10.0, 0.0));
+        Ok(fell == 1 && ab >= 1 && h.offs >= lowlat::Check::kFrames && h.Count("checked by its direct reading from here on") == 2,
+           "readings that stop: %d fallbacks, %d verdicts of the other check, %d frames without the wait, %d times back to the direct reading", fell, ab, h.offs,
+           h.Count("checked by its direct reading from here on"));
+    }
+}
+
+// 8c. The direct reading of the simulated game, frame by frame, as AutoPace.h feeds the check
+// 4x; IGDEXT_XELL_GPU=<gpu> (2: measured only); a margin (negative: every frame that much later); late = false:
+// IGDEXT_XELL_LATE=0 (a wait made too long by a margin is then too long by the margin alone: with the time inside
+// Present on, every cut lets the Presents stand again and that term takes it back)
+static NewPace Pacer(int gpu, double margin, bool late = true)
+{
+    NewPace p;
+    p.p.genFrames = 3; p.p.gpu = gpu; p.p.marginMs = margin; p.p.late = late;
+    return p;
+}
+static void XellCap40(Game& g) { g.xellCap = 40; g.display = 40; }   // XeSS-FG paces the images at the capped rate
+static void OwnCap40(Game& g) { g.ownCap = 40; g.display = 40; }
+static void NoCap(Game& g) { g.ownCap = 0; g.xellCap = 0; g.display = 0; }
+static Game OnePiece(uint64_t seed)   // the game's work in one submission
+{
+    Game g = GpuQueue(seed);
+    g.listShare[0] = 1; g.listShare[1] = g.listShare[2] = 0;
+    return g;
+}
+
+// (1) GPU-bound, a wait that is too long: the game's work comes in one piece, 10.7 ms before the GPU gets free (the
+// lower tenth); every frame starts 8 ms later than the wait says (a margin): the frames come late for the render
+// thread, XeSS-FG lets their Presents return later with the GPU, and the GPU waits about 1.4 ms before each frame
+static void DirectTooLong()
+{
+    NewPace none = Pacer(2, 1000), too = Pacer(2, -8, false), ab = Pacer(2, -8, false);
+    none.p.chk.on = false;
+    ab.p.chk.direct = 0;
+    const Run z = Play(OnePiece(81), none, 18000), r = Play(OnePiece(81), too, 18000), a = Play(OnePiece(81), ab, 18000);
+    const std::vector<WinLine> v = WinLines(r.log);
+    const int first = r.Find("costs frame time (direct)");
+    const WinLine b = Sum(v, 0, first >= 0 ? r.f[first].t : 1e9);
+    Show("(1) no wait", z, 12000, 18000);
+    Show("(1) too long, direct", r, 12000, 18000);
+    Show("(1) too long, the check that takes it away", a, 12000, 18000);
+    ShowWin("(1) windows before the first cut", b);
+    Lines(r, "(direct)", 4);
+    Ok(first > 0 && r.f[first].t - T0(r) < 40, "(1) the first cut comes %.0f s after the start", first > 0 ? r.f[first].t - T0(r) : -1.0);
+    Ok(b.counted > b.frames * 0.8 && b.cost > 1.0 && b.cost < 3.0 && b.inside < 0.1, "(1) before the cut: %d of %d frames counted, the GPU idles %.2f ms a frame for the wait (%.2f inside)",
+       b.counted, b.frames, b.cost, b.inside);
+    Ok(r.f.back().cut >= 1.5 && r.f.back().cut <= AutoPace::kCutSumMs + 1e-9 && r.Count("no wait for") == 0, "(1) cut %.2f ms at the end, %d times off", r.f.back().cut,
+       r.Count("no wait for"));
+    Ok(r.Mean(12000, 18000, &Frame::gpuInterval) < z.Mean(12000, 18000, &Frame::gpuInterval) * (1 + lowlat::Check::kCost),
+       "(1) the GPU finishes a frame every %.3f ms at the end, %.3f without a wait (within the check's limit)", r.Mean(12000, 18000, &Frame::gpuInterval),
+       z.Mean(12000, 18000, &Frame::gpuInterval));
+    printf("    the check that takes the wait away: first cut at %.0f s, cut %.2f ms at the end\n", a.Find("shorter from here on") >= 0 ? a.f[a.Find("shorter from here on")].t - T0(a) : -1.0,
+           a.f.back().cut);
+}
+
+// (2) GPU-bound, a wait that is right: the work stands in the queue, no idle: kept, the gain is the wait
+static void DirectRight()
+{
+    NewPace none = Pacer(0, 1000), rule = Pacer(1, 0), reps = Pacer(2, 0);
+    none.p.chk.on = false;
+    const Run z = Play(GpuQueue(82), none, 18000), r = Play(GpuQueue(82), rule, 18000), s = Play(GpuQueue(82), reps, 18000);
+    const WinLine wr = Sum(WinLines(r.log), 0, 1e9), ws = Sum(WinLines(s.log), 0, 1e9);
+    Show("(2) no wait", z, 12000, 18000);
+    Show("(2) the GPU's side's start, direct", r, 12000, 18000);
+    Show("(2) the reports' wait, direct", s, 12000, 18000);
+    ShowWin("(2) the GPU's side's start", wr);
+    ShowWin("(2) the reports' wait", ws);
+    for (const Run* x : { &r, &s })
+        Ok(x->Count("may cost") == 0 && x->Count("costs frame time") == 0 && x->Count("no wait for") == 0 && x->Count("is kept (direct)") == 1 && x->f.back().cut == 0,
+           "(2) %d doubts, %d cuts, %d times off, kept %d times in the log", x->Count("may cost"), x->Count("costs frame time"), x->Count("no wait for"),
+           x->Count("is kept (direct)"));
+    Ok(wr.counted > wr.frames * 0.95 && ws.counted > ws.frames * 0.95 && wr.gain > wr.wait * 0.97 && ws.gain > ws.wait * 0.97,
+       "(2) %d of %d and %d of %d frames counted; gain %.2f of a wait of %.2f ms, %.2f of %.2f", wr.counted, wr.frames, ws.counted, ws.frames, wr.gain, wr.wait, ws.gain,
+       ws.wait);
+    Ok(r.Mean(12000, 18000, &Frame::gpuInterval) < z.Mean(12000, 18000, &Frame::gpuInterval) * 1.003 &&
+       s.Mean(12000, 18000, &Frame::gpuInterval) < z.Mean(12000, 18000, &Frame::gpuInterval) * 1.003,
+       "(2) the GPU finishes a frame every %.3f / %.3f ms, %.3f without a wait", r.Mean(12000, 18000, &Frame::gpuInterval), s.Mean(12000, 18000, &Frame::gpuInterval),
+       z.Mean(12000, 18000, &Frame::gpuInterval));
+}
+
+// (3) a cutscene held at 25 fps (40 ms a frame for a GPU that needs 31), 75 s in the middle of play: by XeLL's
+// interval (the game's minimumIntervalUs), and by the game's own frame limit; XeSS-FG paces the images at that
+// rate, so the frames' Presents stand and the time inside Present gives them a wait (the reports' wait itself is
+// none there: the frames come late by the cap). The pacer as it is by default on this path (the GPU's side's start)
+static void DirectCutscene()
+{
+    for (int how = 0; how < 2; ++how)
+    {
+        const char* name = how ? "(3) the game's own limit" : "(3) XeLL's interval";
+        const std::vector<Change> cut = { { 6000, how ? OwnCap40 : XellCap40 }, { 7900, NoCap } };
+        NewPace d = Pacer(1, 0), o = Pacer(1, 0);
+        o.p.chk.direct = 0;
+        const Run r = Play(GpuQueue(83 + how), d, 14000, cut), a = Play(GpuQueue(83 + how), o, 14000, cut);
+        const std::vector<WinLine> v = WinLines(r.log);
+        const double s0 = r.f[6000].t + 3, s1 = r.f[7900].t;
+        const WinLine in3 = Sum(v, s0, s1), after = Sum(v, r.f[8600].t, 1e9);
+        printf("  %s, %.0f s:\n", name, s1 - r.f[6000].t);
+        ShowWin("in the cutscene", in3);
+        ShowWin("after it", after);
+        Show("  frames in the cutscene", r, 6100, 7900);
+        Show("  frames after the cutscene", r, 8600, 14000);
+        Show("  ... the check that takes the wait away", a, 8600, 14000);
+        // (from frame 3000 on: the start, where the pacer's own terms settle, is the business of the tests above)
+        const double t3 = r.f[3000].t;
+        Ok(CountFrom(r, "may cost", t3) + CountFrom(r, "costs frame time", t3) + CountFrom(r, "no wait for", t3) + CountFrom(r, "not lower", t3) == 0 &&
+           r.f.back().cut == r.f[5999].cut,
+           "%s: %d doubts, %d cuts, %d times off with the direct reading; cut %.2f ms before the cutscene and %.2f at the end", name, CountFrom(r, "may cost", t3),
+           CountFrom(r, "costs frame time", t3), CountFrom(r, "no wait for", t3), r.f[5999].cut, r.f.back().cut);
+        // the cutscene's frames: capped (XeLL's interval), or paced by the release their Present waited for (the game's
+        // own limit, where XeSS-FG's image pacing holds the Present: no window there gives a verdict)
+        int noVerdict = 0, wins = 0;
+        for (const WinLine& w : v)
+            if (w.t >= s0 && w.t < s1) { ++wins; noVerdict += w.what.find("no verdict") != std::string::npos; }
+        Ok(r.Mean(6100, 7900, &Frame::wait) > 1.0 && wins > 0 && noVerdict == wins && (how ? in3.paced : in3.cap) * 10 > in3.frames * 7,
+           "%s: a wait of %.2f ms in the cutscene; %d of %d windows without a verdict; %d of %d frames counted (%d cap, %d cpu, %d paced, %d no wait)", name,
+           r.Mean(6100, 7900, &Frame::wait), noVerdict, wins, in3.counted, in3.frames, in3.cap, in3.cpu, in3.paced, in3.noWait);
+        Ok(after.counted > after.frames * 0.9, "%s: after it %d of %d frames counted again", name, after.counted, after.frames);
+        printf("    the check that takes the wait away, in the cutscene and after it:\n");
+        int k = 0;
+        for (const std::string& l : a.log)
+            if (atof(l.c_str()) >= r.f[6000].t && (strstr(l.c_str(), "kept") || strstr(l.c_str(), "lower") || strstr(l.c_str(), "cost") || strstr(l.c_str(), "put off")) && k++ < 6)
+                printf("      %s\n", l.c_str());
+    }
+}
+
+// (4) CPU-bound: the game thread needs 36 ms a frame and the GPU 31: the wait is none, and a wait made on purpose
+// (every frame 8 ms later) comes on top of a frame that is late for the render thread anyway: left out (cpu)
+static void DirectCpu()
+{
+    auto cpu = [](uint64_t seed) { Game g = GpuQueue(seed); g.cpu = 36; g.jitter = 1.0; return g; };
+    NewPace d0 = Pacer(2, 0), d3 = Pacer(2, -8), o3 = Pacer(2, -8);
+    o3.p.chk.direct = 0;
+    const Run r0 = Play(cpu(86), d0, 12000), r3 = Play(cpu(86), d3, 12000), a3 = Play(cpu(86), o3, 12000);
+    const WinLine w0 = Sum(WinLines(r0.log), 0, 1e9), w3 = Sum(WinLines(r3.log), 0, 1e9);
+    Show("(4) CPU-bound", r0, 6000, 12000);
+    Show("(4) CPU-bound, 8 ms later", r3, 6000, 12000);
+    ShowWin("(4) CPU-bound", w0);
+    ShowWin("(4) CPU-bound, 8 ms later", w3);
+    Ok(r0.Count("costs frame time") + r0.Count("no wait for") + r3.Count("costs frame time") + r3.Count("no wait for") == 0 && r3.f.back().cut == 0,
+       "(4) CPU-bound: %d cuts and %d times off", r0.Count("costs frame time") + r3.Count("costs frame time"), r0.Count("no wait for") + r3.Count("no wait for"));
+    Ok(w3.counted * 10 < w3.frames && (w3.cpu + w3.noWait) * 10 > w3.frames * 8, "(4) 8 ms later: %d of %d frames counted, %d cpu, %d no wait", w3.counted,
+       w3.frames, w3.cpu, w3.noWait);
+    printf("    the check that takes the wait away, 8 ms later: %d cuts, %d times off, cut %.2f ms at the end, frame %.3f ms (%.3f with the direct reading)\n",
+           a3.Count("shorter from here on"), a3.Count("no wait for"), a3.f.back().cut, a3.Mean(6000, 12000, &Frame::interval), r3.Mean(6000, 12000, &Frame::interval));
+}
+
+// (5) the display paces the frames (FIFO, a frame limiter): a Present returns 36 ms after the one before at the
+// soonest, the GPU needs 31: XeSS-FG's later images wait for the display, and the GPU idles 5 ms a frame
+static void DirectDisplay()
+{
+    auto fifo = [](uint64_t seed) { Game g = GpuQueue(seed); g.display = 36; return g; };
+    NewPace d = Pacer(1, 0), e = Pacer(2, 0);
+    const Run r = Play(fifo(87), d, 12000), s = Play(fifo(87), e, 12000);
+    const WinLine wr = Sum(WinLines(r.log), 0, 1e9), ws = Sum(WinLines(s.log), 0, 1e9);
+    Show("(5) the display paces, GPU's side's start", r, 6000, 12000);
+    Show("(5) the display paces, the reports' wait", s, 6000, 12000);
+    ShowWin("(5) the GPU's side's start", wr);
+    ShowWin("(5) the reports' wait", ws);
+    Ok(r.Count("costs frame time") + r.Count("no wait for") + s.Count("costs frame time") + s.Count("no wait for") == 0 && r.f.back().cut == 0 && s.f.back().cut == 0,
+       "(5) the display: %d cuts, %d times off", r.Count("costs frame time") + s.Count("costs frame time"), r.Count("no wait for") + s.Count("no wait for"));
+    // the windows after the start: no verdict, the display paces (the frames in them that came a little late for
+    // the display show 2 - 3 ms of GPU idle each: the display's slack)
+    int all = 0, paced = 0;
+    for (const WinLine& w : WinLines(r.log))
+        if (w.t >= r.f[3000].t) { ++all; paced += w.what.find("the display paces") != std::string::npos; }
+    Ok(all > 0 && paced * 10 >= all * 8, "(5) %d of %d windows after the start say that the display paces the frames (the counted frames' idle %.2f ms a frame)",
+       paced, all, wr.cost);
+}
+
+// (6) Wuthering Waves' kind of frame: the light first piece (3 ms of the GPU's 23) comes before the GPU is free,
+// the second 7 ms after it (every frame 7 ms later than the wait says): the GPU waits about 1 ms a frame in the
+// middle of the frames, which only the sampled frames show
+static void DirectMiddle()
+{
+    NewPace d = Pacer(2, -7, false);
+    const Run r = Play(GpuQueue(88), d, 18000);
+    const std::vector<WinLine> v = WinLines(r.log);
+    const int first = r.Find("costs frame time (direct)");
+    const WinLine b = Sum(v, 0, first >= 0 ? r.f[first].t : 1e9);
+    Show("(6) the middle of the frame", r, 12000, 18000);
+    ShowWin("(6) windows before the first cut", b);
+    Lines(r, "(direct)", 4);
+    Ok(first > 0 && b.inside > 0.5 && b.inside > 5 * b.before, "(6) before the cut the GPU idles %.2f ms a frame in the middle of the frames and %.2f before them (cut at %d)",
+       b.inside, b.before, first);
+    Ok(r.f.back().cut >= 1.5 && r.Count("no wait for") == 0, "(6) cut %.2f ms at the end, %d times off", r.f.back().cut, r.Count("no wait for"));
+}
+
+// (7) the scene changes during a window: the GPU's work 23 -> 27 ms a frame at frame 6000, -> 19 at 12000, with the
+// GPU's side's start. And a wait that is right until the render thread hands the frame's second piece over 7 ms
+// later (frame 9000; every frame 5 ms later than the reports' wait says, the second piece 2 ms in the queue before
+// that): from there it leaves the GPU idle between the pieces, and only from there is it cut
+static void DirectScenes()
+{
+    const std::vector<Change> scenes = { { 6000, [](Game& g) { g.gpu = 27; } }, { 12000, [](Game& g) { g.gpu = 19; } } };
+    NewPace d = Pacer(1, 0);
+    const Run r = Play(GpuQueue(89), d, 18000, scenes);
+    Show("(7) heavier, then lighter", r, 0, 18000);
+    const double t3 = r.f[3000].t;
+    Ok(CountFrom(r, "may cost", t3) + CountFrom(r, "costs frame time", t3) + CountFrom(r, "no wait for", t3) == 0 && r.f.back().cut == r.f[3000].cut,
+       "(7) scenes that change: %d doubts, %d cuts, %d times off (after the start); cut %.2f ms then, %.2f at the end", CountFrom(r, "may cost", t3),
+       CountFrom(r, "costs frame time", t3), CountFrom(r, "no wait for", t3), r.f[3000].cut, r.f.back().cut);
+    const std::vector<Change> later = { { 9000, [](Game& g) { g.listAt[1] = 14; } } };
+    NewPace e = Pacer(2, -5, false);
+    const Run s = Play(GpuQueue(90), e, 18000, later);
+    const double s3 = s.f[3000].t, s9 = s.f[9000].t;
+    const int before = CountFrom(s, "costs frame time (direct)", s3) - CountFrom(s, "costs frame time (direct)", s9);
+    int first = -1;
+    for (size_t i = 0; i < s.log.size() && first < 0; ++i)
+        if (atof(s.log[i].c_str()) >= s9 && strstr(s.log[i].c_str(), "costs frame time (direct)")) first = s.At(s.log[i]);
+    Show("(7) the second piece later, before", s, 3000, 9000);
+    Show("(7) ... after", s, 12000, 18000);
+    Ok(before == 0 && first > 9000 && s.f[first].t - s9 < 15, "(7) %d cuts between frame 3000 and the change, the first after it %.1f s later (frame %d)", before,
+       first > 0 ? s.f[first].t - s9 : -1.0, first);
+}
+
+static void DirectGames()
+{
+    printf("the direct reading of a simulated game\n");
+    DirectTooLong();
+    DirectRight();
+    DirectCutscene();
+    DirectCpu();
+    DirectDisplay();
+    DirectMiddle();
+    DirectScenes();
+}
+
+// 8d. =ab: the check that takes the wait away, with the direct reading next to it, waits as with that check alone; and
+// where the stamps stop, the direct reading hands over to that check and takes over again when they come back
+struct StampsGone : NewPace
+{
+    int calls = 0, from = 0, to = 0;
+    void GpuFrames(const GpuStamps* f, int n) { ++calls; p.GpuFrames(f, calls >= from && calls < to ? 0 : n); }
+};
+static void DirectAb()
+{
+    printf("the direct reading: =ab, and a reading that stops\n");
+    NewPace ab = Pacer(1, 0), old = Pacer(1, 0);
+    ab.p.chk.direct = 2; old.p.chk.direct = 0;
+    const Run a = Play(GpuQueue(91), ab, 18000), o = Play(GpuQueue(91), old, 18000);
+    Lines(a, "next to this verdict", 2);
+    Ok(a.hash == o.hash, "=ab waits %s the check alone", a.hash == o.hash ? "as" : "otherwise than");
+    Ok(a.Count("direct (ab), 1.5 s") >= 50 && a.Count("direct (ab) next to this verdict") >= 1 && a.Count("is kept: frame") >= 1,
+       "=ab: %d window lines, %d next to a verdict of the other check (%d kept)", a.Count("direct (ab), 1.5 s"), a.Count("direct (ab) next to this verdict"),
+       a.Count("is kept: frame"));
+    StampsGone g;
+    g.p.genFrames = 3; g.p.gpu = 1; g.from = 6000; g.to = 12000;
+    const Run r = Play(GpuQueue(92), g, 18000);
+    const int fell = r.Find("no direct reading of the wait"), back = r.Find("checked by its direct reading from here on", 2);
+    Lines(r, "direct reading", 3);
+    Ok(fell > 6000 && r.f[fell].t - r.f[6000].t < lowlat::Check::kDirectStaleS + 1 && r.Count("is kept: frame") >= 1 && back >= 12000,
+       "stamps from frame 6000 to 12000 not there: the other check from frame %d (%d verdicts), the direct reading again from frame %d", fell, r.Count("is kept: frame"), back);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 9. What the deck runs of the direct reading showed (ph13, ph14, 2026-12-18), and what was changed for it
+
+// (1) Frames whose time varies as Wuthering Waves 4x's do on the deck (31.6 ms, 1.9 ms from one frame to the next: the
+// medians of 281 windows of steady play): the halves of a window differ by more than 2 x the limit in about a quarter
+// of the windows by chance alone, and "the frame time is changing" took that many verdicts away. With the standard
+// errors as well, a few; a frame time that does change still gives no verdict across the change
+static void DeckSteady()
+{
+    printf("the deck: frame times that vary, and one that changes\n");
+    using lowlat::Direct;
+    HandCheck h;
+    h.frameMs = 31.6; h.frameSd = 1.9;
+    h.Frames(3000, Reading(Direct::Counted, 18.0, 0.0));   // about 95 s
+    const double step = h.t;
+    h.frameMs = 36.0;
+    h.Frames(600, Reading(Direct::Counted, 18.0, 0.0));
+    int all = 0, changing = 0, band = 0, after = 0, acrossChanging = 0;
+    std::string across;   // the window the step is in and the one after it
+    for (const WinLine& w : WinLines(h.log))
+    {
+        if (w.what.find("settles") != std::string::npos) continue;
+        const bool ch = w.what.find("changing") != std::string::npos;
+        if (w.t < step)
+        {
+            const double limit = std::max(lowlat::Check::kCostMs, lowlat::Check::kCost * w.frame);
+            ++all; changing += ch;
+            band += std::abs(w.halves) > lowlat::Check::kSteady * limit || std::abs(w.prev) > lowlat::Check::kSteady * limit;
+        }
+        else if (after++ < 2) { across += (across.empty() ? "" : " / ") + w.what; acrossChanging += ch; }
+    }
+    printf("    %d windows of steady frames: %d 'the frame time is changing', %d over 2 x the limit alone; the windows of a step to 36 ms: %s\n",
+           all, changing, band, across.c_str());
+    Ok(all >= 50 && changing * 20 <= all && band * 5 >= all, "frames 31.6 ms +- 1.9: %d of %d windows 'changing' (%d beyond 2 x the limit alone)", changing, all, band);
+    Ok(acrossChanging >= 1, "a step from 31.6 to 36 ms: the window it is in and the next say '%s'", across.c_str());
+}
+
+// (2) CONTROL Resonant 4x on an FSR route: the hold made the GPU idle 0.20 ms a frame, 0.12 ms apart from window to window,
+// 0.6 % of a 33 ms frame; 7 of 65 windows of play went over the limit of 1 %. Here a share of the frames idles a while
+// and the others not, as LatHold's readings are (its settings: the members as made, abCost), for 30 minutes: no cut.
+// A real cost of 1.5 % or 2 % with the same spread is still cut
+static void DeckNoisyCost()
+{
+    printf("the deck: a cost a little under the limit, with its noise\n");
+    using lowlat::Direct;
+    struct { double share, idleMs, minutes; const char* name; } t[] = {
+        { 0.17, 1.6, 30, "0.6 %" }, { 0.30, 2.0, 5, "1.5 %" }, { 0.34, 2.3, 5, "2 %" } };
+    double firstCut[3] = { -1, -1, -1 };
+    for (int i = 0; i < 3; ++i)
+    {
+        HandCheck h;
+        h.c.abCost = lowlat::Check::kAbCost;
+        h.frameMs = 33.0; h.frameSd = 0.8;
+        h.idleShare = t[i].share; h.idleMs = t[i].idleMs;
+        h.allLines = true;
+        const double t0 = h.t;
+        h.Frames((int) (t[i].minutes * 60000 / 33.0), Reading(Direct::Counted, 15.7, 0.0));
+        double sum = 0, sq = 0, noise = 0; int n = 0, over = 0, pairs = 0, noisy = 0; bool was = false;
+        for (const WinLine& w : WinLines(h.log))
+        {
+            if (w.counted < lowlat::Check::kDirectMin || w.what.find("settles") != std::string::npos) { was = false; continue; }
+            const double limit = std::max(lowlat::Check::kCostMs, lowlat::Check::kCost * w.frame);
+            sum += w.cost; sq += w.cost * w.cost; noise += w.noise; ++n;
+            const bool o = w.cost > limit;
+            over += o; pairs += o && was; was = o;
+            noisy += w.cost > limit + lowlat::Check::kCostNoise * w.noise;
+        }
+        const double mean = n ? sum / n : 0, sd = n > 1 ? std::sqrt(std::max(0.0, (sq - n * mean * mean) / (n - 1))) : 0;
+        for (const std::string& l : h.log)
+            if (firstCut[i] < 0 && strstr(l.c_str(), "costs frame time (direct)")) firstCut[i] = atof(l.c_str()) - t0;
+        printf("    %-5s %3d windows: idle %.2f ms a frame (%.2f %%), %.2f apart (noise in the lines %.2f); %d over the limit (%d in a row), %d over it by 2 x the noise; "
+               "in %.0f minutes %d doubts, %d cuts (the first %.0f s in)\n", t[i].name, n, mean, 100 * mean / 33.0, sd, n ? noise / n : 0.0, over, pairs, noisy,
+               t[i].minutes, h.Count("may cost frame time (direct)"), h.Count("costs frame time (direct)"), firstCut[i]);
+        if (i == 0)
+            Ok(n > 1000 && mean > 0.15 && mean < 0.25 && sd > 0.08 && sd < 0.16 && over >= 50 && pairs >= 3 && h.Count("costs frame time (direct)") == 0 &&
+               h.c.shortMs == 0,
+               "a cost of %.2f ms a frame (%.2f apart), %d of %d windows over the limit (%d in a row, each pair a cut without the noise): %d cuts in 30 minutes", mean,
+               sd, over, n, pairs, h.Count("costs frame time (direct)"));
+    }
+    Ok(firstCut[1] > 0 && firstCut[1] < 300 && firstCut[2] > 0 && firstCut[2] < 120, "a real cost is cut: 1.5 %% after %.0f s, 2 %% after %.0f s", firstCut[1], firstCut[2]);
+}
+
+// (3) Where no reading comes, the check that takes the wait away reads Wuthering Waves 4x's wait, which costs no frame
+// time, as +0.94 % with a spread of 1.09 % (215 readings, 71 launches): as frames 1 % longer with the wait in them,
+// one frame 1 ms off from the next. Two hours: at 1 % (as made) the wait is cut, at kAbCost not. A wait that does cost
+// 3 % is cut at kAbCost as well
+static void DeckFallback()
+{
+    printf("the deck: the check that takes the wait away, where no reading comes\n");
+    using lowlat::Direct;
+    int cuts[2] = { 0, 0 };
+    for (int i = 0; i < 2; ++i)
+    {
+        HandCheck h;
+        h.c.abCost = i ? lowlat::Check::kAbCost : lowlat::Check::kCost;
+        h.frameMs = 25.0; h.frameSd = 1.0; h.waitCostMs = 0.25;
+        h.Frames(288000, Reading(Direct::Counted, 10.0, 0.0), 0, 0, false);
+        cuts[i] = h.Count("shorter from here on") + h.Count("no wait for");
+        printf("    limit %.0f %%: %d verdicts kept, %d doubts, %d cuts or times off\n", 100 * h.c.abCost, h.Count("is kept: frame"), h.Count("may cost frame time"), cuts[i]);
+    }
+    Ok(cuts[0] >= 1 && cuts[1] == 0, "a wait that the check reads as 1 %% (two hours): %d cuts at 1 %%, %d at %.0f %%", cuts[0], cuts[1], 100 * lowlat::Check::kAbCost);
+    HandCheck c;
+    c.c.abCost = lowlat::Check::kAbCost;
+    c.frameMs = 25.0; c.frameSd = 1.0; c.waitCostMs = 0.75;
+    c.Frames(4800, Reading(Direct::Counted, 10.0, 0.0), 0, 0, false);   // 2 minutes
+    Ok(c.Count("costs frame time") >= 1, "a wait that costs 3 %%: %d cuts in 2 minutes at %.0f %%", c.Count("costs frame time"), 100 * lowlat::Check::kAbCost);
+}
+
+// (5) A frame limit begins (SteamOS's limit at 40 on CONTROL Resonant 4x, an FSR route, 2026-12-19): the frames go from
+// 32 to 47, 50 and 83 ms while LatHold follows with its hold, from 15 to 26, 29 and 59 ms, and the GPU idles 4.9 and
+// 3.5 ms a frame before the work while the limit holds the display; the reading took that for the hold's cost and cut
+// it by 8.8 ms. With the wait moving there is no verdict: no doubt and no cut, before, during or after the limit
+static void DeckLimitOnset()
+{
+    printf("the deck: a frame limit begins, and the wait follows it\n");
+    using lowlat::Direct;
+    HandCheck h;
+    h.c.abCost = lowlat::Check::kAbCost;
+    h.frameSd = 0.8;
+    h.idleShare = 0.17; h.idleMs = 1.2;
+    h.allLines = true;
+    // stretches: seconds, frame time from -> to, wait from -> to, the GPU's idle a frame (a share of the frames: 0.9)
+    struct { double s, f0, f1, w0, w1, idle; } st[] = {
+        { 60, 32, 32, 15, 15, 0 },      // play
+        { 0.5, 32, 47, 15, 18, 4.9 },   // the limit begins: the frames are at 47 ms at once, the hold follows
+        { 2.5, 47, 47, 18, 26, 4.9 },
+        { 2.5, 47, 47, 26, 29, 3.5 },
+        { 10, 47, 83, 29, 59, 1.0 },
+        { 25, 83, 64, 59, 36, 0.5 },    // the limit holds
+        { 6, 64, 32, 36, 15, 0.1 },     // it ends
+        { 60, 32, 32, 15, 15, 0 } };    // play
+    int doubtsIn = 0;
+    for (const auto& x : st)
+    {
+        if (x.idle > 0) { h.idleShare = 0.9; h.idleMs = x.idle / 0.9; } else { h.idleShare = 0.17; h.idleMs = 1.2; }
+        const int before = h.Count("may cost frame time (direct)");
+        for (double done = 0; done < x.s * 1000;)
+        {
+            const double k = done / (x.s * 1000);
+            h.frameMs = x.f0 + (x.f1 - x.f0) * k;
+            h.frameSd = 0.025 * h.frameMs;
+            h.Frames(1, Reading(Direct::Counted, x.w0 + (x.w1 - x.w0) * k, 0.0));
+            done += h.frameMs;
+        }
+        if (x.idle > 0) doubtsIn += h.Count("may cost frame time (direct)") - before;
+    }
+    const int moving = h.Count("no verdict, the wait is moving");
+    printf("    %d windows 'the wait is moving', %d doubts (%d while the limit began or held), %d cuts, cut %.1f ms, %d verdicts kept\n", moving,
+           h.Count("may cost frame time (direct)"), doubtsIn, h.Count("costs frame time (direct)"), h.c.shortMs, h.Count("is kept (direct)"));
+    Ok(h.Count("costs frame time (direct)") == 0 && h.c.shortMs == 0 && doubtsIn == 0 && moving >= 3,
+       "a frame limit begins: %d cuts (cut %.1f ms), %d doubts while it began or held, %d windows with the wait moving", h.Count("costs frame time (direct)"),
+       h.c.shortMs, doubtsIn, moving);
+}
+
+// (6) The same limit on an FSR route once LatHold's hold has followed it (CONTROL Resonant 4x, 2026-12-20): for 20 s the
+// hold stays at 24 - 26 ms, the frames at 46 - 47 ms, the GPU idles 2 - 3.7 ms a frame before the work, and 2 - 6 of
+// the 26 - 42 frames of a window stand in front of their Present while the GPU waits; the reading cut the hold by
+// 9 ms. With LatHold's displayStood those windows give no verdict; without it the hold is cut
+static void DeckLimitStood()
+{
+    printf("the deck: a frame limit that holds, on an FSR route\n");
+    using lowlat::Direct;
+    int cuts[2] = { 0, 0 }, display[2] = { 0, 0 };
+    for (int k = 0; k < 2; ++k)
+    {
+        HandCheck h;
+        h.c.abCost = lowlat::Check::kAbCost;
+        h.c.displayStood = k ? 2 : 0;
+        h.allLines = true;
+        h.frameMs = 32.0; h.frameSd = 0.8; h.idleShare = 0.17; h.idleMs = 1.2;
+        h.Frames((int) (60000 / 32.0), Reading(Direct::Counted, 15.0, 0.0));   // play
+        h.frameMs = 47.0; h.frameSd = 1.2; h.idleShare = 0.9; h.idleMs = 3.0 / 0.9;
+        lowlat::Direct stood = Reading(Direct::Paced, 25.0, 0.0);
+        stood.stood = true;
+        for (int i = 0; i < 100; ++i)   // 50 s of the limit, the hold at 25 ms: one frame in eleven stands
+        {
+            h.Frames(10, Reading(Direct::Counted, 25.0, 0.0));
+            h.Frames(1, stood);
+        }
+        h.frameMs = 32.0; h.frameSd = 0.8; h.idleShare = 0.17; h.idleMs = 1.2;
+        h.Frames((int) (60000 / 32.0), Reading(Direct::Counted, 15.0, 0.0));   // play again
+        cuts[k] = h.Count("costs frame time (direct)");
+        display[k] = h.Count("the display paces the frames");
+        printf("    displayStood %d: %d windows paced by the display, %d doubts, %d cuts, cut %.1f ms at the end\n", h.c.displayStood, display[k],
+               h.Count("may cost frame time (direct)"), cuts[k], h.c.shortMs);
+    }
+    Ok(cuts[0] >= 1 && cuts[1] == 0 && display[1] >= 20, "a limit that holds on an FSR route: %d cuts without displayStood, %d with it (%d windows paced by the display)",
+       cuts[0], cuts[1], display[1]);
+}
+
+// (4) Death Stranding 2 at 4x on the deck: the game thread calls xellSleep about 6 ms into the Present of the frame before,
+// which stands 14 ms and more (game thread 5 ms, the GPU 34 + 7 ms a frame, the frame's work submitted at its Present).
+// GpuSide.cpp handed over no stamps while a Present was under way, and the direct reading began 115 s after frame
+// generation came on (at 3x, where the Present takes 2.5 - 4.9 ms: 4.7 s). Now it hands that Present over unfinished
+// and AutoPace.h leaves it out. And readings that come while the check that takes the wait away is in its first window
+// (nothing taken away yet) take over at once
+static Game Ds2At4x(uint64_t seed)
+{
+    Game g = GpuQueue(seed);
+    g.cpu = 5.0; g.jitter = 0.6; g.render = 0; g.work = 26.2; g.workSpread = 1.0; g.own = 14.0;
+    g.gpu = 34.0; g.fgGpu = 7.0; g.submit = 26.0; g.relAfter = 10.3; g.callInPresent = 6.0;
+    g.listShare[0] = 1; g.listShare[1] = g.listShare[2] = 0;
+    return g;
+}
+static void DeckStamps()
+{
+    printf("the deck: the GPU's side while a Present is under way\n");
+    // AutoPace::GpuFrames leaves out a Present that is under way, at the end only
+    AutoPace a;
+    GpuStamps s[40] = {};
+    for (int i = 0; i < 40; ++i) s[i].presE = 1000 + i;
+    s[4].presE = 0;
+    a.GpuFrames(s, 5);
+    const bool four = a.gpuN == 4 && a.gpuF[3].presE == 1003;
+    a.GpuFrames(s, 4);
+    const bool same = a.gpuN == 4 && a.gpuF[3].presE == 1003;
+    s[39].presE = 0;
+    a.GpuFrames(s, 40);
+    Ok(four && same && a.gpuN == AutoPace::kGpuRing && a.gpuF[0].presE == 1007 && a.gpuF[AutoPace::kGpuRing - 1].presE == 1038,
+       "the newest Present under way is left out: %s, the frames before it stay (%d of 40, the newest %llu)", four ? "yes" : "no", a.gpuN,
+       (unsigned long long) a.gpuF[AutoPace::kGpuRing - 1].presE);
+    // the simulated game: when does the direct reading begin?
+    double began[2] = { -1, -1 };
+    int abVerdicts[2] = { 0, 0 };
+    for (int old = 0; old < 2; ++old)
+    {
+        NewPace p = Pacer(1, 0);
+        Game g = Ds2At4x(95);
+        g.stampsAsBefore = old;
+        const Run r = Play(g, p, 6000);
+        const int on = r.Find("frames are held back"), dir = r.Find("checked by its direct reading from here on");
+        began[old] = dir >= 0 ? r.f[dir].t - r.f[std::max(on, 0)].t : -1;
+        abVerdicts[old] = r.Count("is kept: frame") + r.Count("costs frame time: frame");
+        Show(old ? "(stamps as before) Death Stranding 2 at 4x" : "Death Stranding 2 at 4x", r, 3000, 6000);
+        if (!old) Lines(r, "is kept (direct)", 1);
+    }
+    printf("    the direct reading began %.1f s after frame generation came on (%.1f s with the stamps as before: -1 = not in 250 s), the other check gave %d "
+           "verdicts first (%d)\n", began[0], began[1], abVerdicts[0], abVerdicts[1]);
+    Ok(began[0] > 0 && began[0] < 8 && abVerdicts[0] == 0 && (began[1] < 0 || began[1] > 60) && abVerdicts[1] >= 1,
+       "Death Stranding 2 at 4x: the direct reading %.1f s after frame generation came on, with the stamps as before %.1f s", began[0], began[1]);
+    // readings that come in B1 of the check that takes the wait away: at once, the wait never taken away
+    using lowlat::Direct;
+    HandCheck h;
+    h.Frames(400, Reading(Direct::Counted, 10.0, 0.0), 0, 0, false);   // 10 s without readings: B1 from 5 s on
+    const int b1 = h.c.state;
+    const double from = h.t;
+    h.Frames(800, Reading(Direct::Counted, 10.0, 0.0));
+    int at = -1;
+    for (const std::string& l : h.log)
+        if (at < 0 && strstr(l.c_str(), "checked by its direct reading from here on")) at = (int) std::lround((atof(l.c_str()) - from) / 0.025);
+    Ok(b1 == lowlat::Check::B1 && at == 0 && h.offs == 0 && h.Count("is kept: frame") == 0 && h.Count("is kept (direct)") == 1,
+       "readings in B1 (state %d): the direct reading after %d frames, %d frames without the wait, %d verdicts of the other check", b1, at, h.offs,
+       h.Count("is kept: frame"));
+}
+#endif
 
 int main()
 {
@@ -1231,6 +2075,16 @@ int main()
     InsidePresent();
     DisplayRate();
     GpuSide();
+    DirectRule();
+    DirectVerdicts();
+    DirectGames();
+    DirectAb();
+    DeckSteady();
+    DeckNoisyCost();
+    DeckFallback();
+    DeckStamps();
+    DeckLimitOnset();
+    DeckLimitStood();
     if (g_fails) printf("pace_test: %d of %d checks FAILED\n", g_fails, g_checks);
     else printf("pace_test: all %d checks passed\n", g_checks);
 #endif
