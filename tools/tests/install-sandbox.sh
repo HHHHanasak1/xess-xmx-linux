@@ -65,14 +65,20 @@ mkdir "$PKG/tools" && cp "$TREE"/tools/*.sh "$TREE"/tools/*.py "$PKG/tools/"
 cp "$TREE/layer/gpu-ids.txt" "$TREE/layer/VkLayer_xess_xmx.json" "$PKG/layer/"
 printf 'MZ the shim, IGDEXT_TRACE\n' > "$PKG/igdext64.dll"
 printf 'MZ the stand-in for the Control Library, XESS_FG\n' > "$PKG/ControlLib.dll"
-driver() { # <file> <text>: a shared object that loads and holds the text the scripts look for in a driver
-  printf 'const char xmx_test_driver[] = "%s";\n' "$2" | "$CC_BIN" -shared -fPIC -x c - -o "$1"
+driver() { # <file> <text> [<linker options>]: a shared object that loads and holds the text the scripts look for in a
+  # driver
+  local f=$1 t=$2; shift 2
+  printf 'const char xmx_test_driver[] = "%s";\n' "$t" | "$CC_BIN" -shared -fPIC -x c - -x none -o "$f" "$@"
 }
+# the fallback SPIRV-Tools build (lib/bundled/), which the stand-ins link as the drivers do, with their run path lib/deps
+printf 'int xmx_test_spirv;\n' | "$CC_BIN" -shared -fPIC -x c - -Wl,-soname,libSPIRV-Tools.so -o "$PKG/lib/bundled/libSPIRV-Tools.so" ||
+  { echo "install-sandbox: the C compiler failed"; exit 2; }
 for v in 26.1.2 26.3.2 stock-26.3.2; do
   mkdir -p "$PKG/lib/mesa-$v"
   m=${v#stock-}
   # "vkd3d|DXVK": what a driver with Mesa's driconf defaults compiled in holds (tools/session-check.sh, driver_facts)
-  driver "$PKG/lib/mesa-$v/libvulkan_intel.so" "Mesa $m vkd3d|DXVK cmk2-c1" || { echo "install-sandbox: the C compiler failed"; exit 2; }
+  driver "$PKG/lib/mesa-$v/libvulkan_intel.so" "Mesa $m vkd3d|DXVK cmk2-c1" -L"$PKG/lib/bundled" -Wl,--no-as-needed \
+    -lSPIRV-Tools -Wl,-rpath,'$ORIGIN/../deps' || { echo "install-sandbox: the C compiler failed"; exit 2; }
 done
 driver "$PKG/lib/libvulkan_intel.so" "xess-xmx: using the Mesa"
 echo 26.3.2 > "$PKG/lib/active"
@@ -160,7 +166,11 @@ ENVF="$HOME/.config/environment.d/50-xess-xmx.conf"; UNITS="$HOME/.config/system
 tree_state() { ( cd "$S" && find home/.local home/.config lib2 \( -type f -o -type l \) -exec sha256sum {} + 2>/dev/null | sort -k2 ); }
 
 # ---- 1. install.sh, the patched driver
+# a copy in lib/deps that no driver links any more (libdisplay-info.so.3 of an older driver)
+mkdir -p "$PKG/lib/deps" && echo "an old copy" > "$PKG/lib/deps/libdisplay-info.so.3"
 ok "install.sh runs" run "$O/install" env XMX_DRIVER=patched bash "$PKG/install.sh"
+ok "lib/deps: SPIRV-Tools for the drivers" test -f "$PKG/lib/deps/libSPIRV-Tools.so"
+ok "lib/deps: a copy no driver links any more goes" test ! -e "$PKG/lib/deps/libdisplay-info.so.3"
 ok "environment file" test -f "$ENVF"
 ok "environment: the package's ICD first" grep -q "^VK_DRIVER_FILES=$PKG/run/intel_icd.json\(:\|\$\)" "$ENVF"
 ok "environment: vkd3d-proton extensions" line "$ENVF" "VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_buffer,VK_EXT_descriptor_heap,VK_KHR_present_wait2"

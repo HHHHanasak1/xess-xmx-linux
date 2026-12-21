@@ -111,6 +111,7 @@ cached() { # <name> <file> <command...>: the command's output, kept in CACHE/<na
 #    libdisplay-info: the package's drivers do not link it (-Ddisplay-info=disabled) and the package carries no copy.
 #    A driver that does link it (built by hand without that option, or by the tools/rebuild-driver.sh of a release up
 #    to 20261207 on a system that has the library) gets the host's libdisplay-info.so.3 the same way.
+#    A copy that no driver of the package links any more (libdisplay-info.so.3 once such a driver is gone) is removed.
 LDCACHE=$({ /sbin/ldconfig -p || ldconfig -p; } 2>/dev/null)   # the host's libraries, once
 hostlib() { # <soname, or an awk regex with -r> -> path of the host's 64-bit library
   local p d
@@ -166,6 +167,10 @@ for n in $needed; do
   [ -z "$src" ] && [ -f "$PKG/lib/bundled/$n" ] && src="$PKG/lib/bundled/$n"
   [ -n "$src" ] || continue
   cmp -s "$src" "$PKG/lib/deps/$n" || { cp -L "$src" "$PKG/lib/deps/$n.new" && mv -f "$PKG/lib/deps/$n.new" "$PKG/lib/deps/$n"; }
+done
+for f in "$PKG"/lib/deps/*; do
+  [ -e "$f" ] || continue
+  case " $needed " in *" ${f##*/} "*) ;; *) rm -f "$f" ;; esac
 done
 
 # 0b. run-time compiled kernels of an older toolchain: the driver names them <hash>_<pci id>_<gen>.cmk, <gen> being
