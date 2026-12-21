@@ -44,9 +44,10 @@
 //                          swap chain every frame (GetFrameStatistics, CheckColorSpaceSupport) is answered as of
 //                          its last Present and never waits for XeSS-FG's presentation thread; 0: asked from the
 //                          swap chain each time (the XMX shim reads it too, for a game's own XeSS-FG)
-//   IGDEXT_XELL_CHECK=0    the low latency's wait is not checked (by default it stays only where the frame time with
-//                          it is within 1 % of the frame time without it and the latency is lower; the XMX shim
-//                          reads it too)
+//   IGDEXT_XELL_CHECK=0    the low latency's wait is not checked (by default it stays only where it costs no frame
+//                          rate: read directly from the GPU's side, LatGpu, where the GPU is watched, otherwise by
+//                          taking it away now and then; the XMX shim reads it too). =ab: taken away now and then
+//                          everywhere, with the direct reading in the log next to it (common/lowlat_check.h)
 //   FFX_XEFG_HDR10=1       XeSS-FG is told when the game's back buffer is HDR10 (PQ); by default it is not, and
 //                          interpolates the PQ values as they are (ffx_xefg_swapchain.cpp)
 // The same KEY=VALUE lines can go into ffx_xefg.env next to the DLL (the environment wins). XESS_FG itself belongs in

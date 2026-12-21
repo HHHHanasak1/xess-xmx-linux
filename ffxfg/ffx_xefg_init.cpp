@@ -161,7 +161,11 @@ static BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*)
     TR(if (GetEnvironmentVariableA("FFX_XEFG_HOLD", env, MAX_PATH)) g_holdMs = (float)atof(env));
     TR(if (GetEnvironmentVariableA("FFX_XEFG_LATTARGET", env, MAX_PATH)) g_latOld = !_stricmp(env, "old"));
     TR(if (GetEnvironmentVariableA("FFX_XEFG_LATQUEUE", env, MAX_PATH)) g_latQueueMs = std::max(1.5, atof(env)));
-    g_latCheck = EnvInt("IGDEXT_XELL_CHECK", 1) != 0;
+    {
+        // IGDEXT_XELL_CHECK, as the shim reads it: ab, 0 (or anything that is no number), else the default
+        const DWORD n = GetEnvironmentVariableA("IGDEXT_XELL_CHECK", env, 32);
+        g_latCheck = n == 0 || n >= 32 ? 1 : !_stricmp(env, "ab") ? 2 : atoi(env) != 0 ? 1 : 0;
+    }
     g_hdr10 = EnvInt("FFX_XEFG_HDR10", 0) != 0;
     TR(g_hdr10AbSec = EnvInt("FFX_XEFG_HDR10_AB", 0));
     TR(tr::g_subs = EnvInt("FFX_XEFG_TRACE_SUBS", 0) != 0; if (EnvInt("FFX_XEFG_TRACE", 0)) tr::Start(dir));
@@ -184,6 +188,12 @@ static BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*)
         g_pollCache ? "as of the last Present (no wait)" : "by the swap chain");
     if (g_lat == 1 && !g_ffxCap && g_latMarginMs != 0)
         Log("  each frame starts %.1f ms earlier", g_latMarginMs);
+    if (g_lat == 1 && !g_ffxCap)
+        Log("  the wait is checked %s (IGDEXT_XELL_CHECK%s)",
+            g_latCheck == 0   ? "not at all"
+            : g_latCheck == 2 ? "by taking it away now and then, with its direct reading in the log next to it"
+                              : "by its direct reading of the GPU's side (taking it away now and then where there is none)",
+            g_latCheck == 2 ? "=ab" : g_latCheck == 0 ? "=0" : "");
     if (capped && !asyncSet)
         Log("FFX_XEFG_ASYNC: off under the frame cap (%s), the proxy's Present on the game's thread; FFX_XEFG_ASYNC=1 "
             "(XESS_ASYNC=1) turns it on", g_ffxCap ? "FFX_XEFG_CAP" : "XeLL's fixed cap");

@@ -184,10 +184,21 @@ bool PaceStop(ScState* st)
 //     own XeSS-FG). The two times of 2. do not show everything a frame can wait for: a game's own render work may
 //     wait for its compute queue in the middle of a frame (Resident Evil Requiem, about 4 ms), XeSS-FG's later
 //     images for the display, and a frame that waits in front of Present can still be the one the GPU waits for
-//     next. So the wait has to show that it costs no frame rate and lowers the latency: now and then it is left out
-//     for 100 frames, between two windows with it, and it stays only if the frame time with it is within 1 % and the
-//     latency (frame start -> end of its present) lower by at least half the wait. A wait that costs in two checks
-//     in a row is shortened and checked again; one that does not help is off for a while.
+//     next. So the wait has to show that it costs no frame rate and lowers the latency. Where the GPU is watched
+//     (LatGpu, nearly always) the check reads that directly and never takes the wait away (the direct reading,
+//     IGDEXT_XELL_CHECK=1, the default): each frame's hold put its first work off by the whole hold, and the GPU's
+//     idle before that work (it came after the fence of the frame before was reached) is the hold's cost as far as the
+//     hold made it. Left out are a frame without a hold, one whose work came to an idle GPU by more than its hold (it
+//     came late by itself), and one held up in front of its Present (kLatHeldUpMs) while the GPU waited for its work:
+//     it waited for a release that was not the GPU's (XeSS-FG's presentation thread, the display). No submission of a
+//     frame but its first is seen here: what a hold costs between them (a game that hands a light part of a frame over
+//     first and the rest later) is not. In CONTROL Resonant 4x the hold made the GPU idle 0.20 ms a frame (0.6 %; the
+//     check that takes the wait away, =ab in the same scene: 0.18 %), under the limit of 1 %; lowlat_check.h's noise
+//     rule keeps the windows that cross the limit by chance from cutting the hold.
+//     Elsewhere (and with =ab) the wait is left out now and then for 100 frames, between two windows with it, and it
+//     stays only if the frame time with it is within 2 % (kAbCost: what that check reads of a wait that costs nothing
+//     varies by about 1 %) and the latency (frame start -> end of its present) lower by at least half the wait. A
+//     wait that costs in two checks in a row is shortened and checked again; one that does not help is off for a while.
 //     (Measured 2026-11-11 against the release build, separate runs: in the three games the wait costs 0 to 0.2 ms
 //     a frame. What a wait that is too long costs, IGDEXT_XELL_CAP=auto:-20 in Resident Evil Requiem: 1.1 to 1.8 ms.)
 // IGDEXT_XELL_CAP=off: no wait of ours and the swap chain's own answers, all as before. IGDEXT_XELL_CAP=<us>
@@ -198,6 +209,11 @@ bool PaceStop(ScState* st)
 // deviation) in the three games, and a frame that comes late leaves the GPU idle for that long.
 static const double kLatTargetMs = 2.5;
 static const double kLatAheadMs = 1.5;
+// The check's direct reading: a frame held up this long in front of its Present waited there (without a wait about
+// 0.2 ms, the time between XeSS-FG's submissions; kLatTargetMs is what the hold leaves)
+static const double kLatHeldUpMs = 1.0;
+// ... and a window with this many such frames that the GPU waited for is paced by the display (lowlat_check.h)
+static const int kLatDisplayStood = 2;
 // A real queue on the GPU decides alone: where the GPU is watched and a frame's first work reached the GPU's queue
 // more than g_latQueueMs (6 ms) before the GPU got free, the wait grows by that queue, even though the time held up
 // in front of Present is already below kLatTargetMs. A queued frame is still held up there for about 3 ms, so with
@@ -375,6 +391,7 @@ float LatHold(ScState* st, uint64_t tEnd, float blockMs, uint64_t first, uint64_
     // the GPU is still busy with it (then our work was there long before it gets free).
     ScState::LatGpu& gp = st->latGpu;
     double ahead = 1e9;   // this frame's first work reached the GPU's queue this long before the GPU got free (ms)
+    double gapMs = 0;     // the check's direct reading: ... after the GPU was through with the frame before (negative: before)
     if (gp.thread && steady && st->xefgEnabled) {
         const uint64_t v = gp.signalled.load();
         const uint64_t donePrev = v >= 2 ? gp.doneAt[(v - 1) % 16].load() : 0;
@@ -382,6 +399,9 @@ float LatHold(ScState* st, uint64_t tEnd, float blockMs, uint64_t first, uint64_
         if (!first)
             first = st->tStart;   // the Present call
         ahead = !donePrev ? 30.0 : donePrev >= first ? QpcMs(first, donePrev) : -(double)QpcMs(donePrev, first);
+        // (the frame before not done yet: its work has stood in the queue since it came, until now at least)
+        gapMs = donePrev ? (first >= donePrev ? (double)QpcMs(donePrev, first) : -(double)QpcMs(first, donePrev))
+                         : -(double)QpcMs(first, std::max(first, tEnd));
         ahead = std::max(-30.0, std::min(ahead, 30.0));
         c.aheadMs = c.gpuN ? c.aheadMs + 0.15 * (ahead - c.aheadMs) : ahead;
         if (donePrev && c.prevFirst) {
@@ -430,7 +450,15 @@ float LatHold(ScState* st, uint64_t tEnd, float blockMs, uint64_t first, uint64_
         bool wait = true;
         if (g_latCheck && !g_abSec && g_holdMs <= 0) {
             const double lat = start && tEnd > start ? QpcMs(start, tEnd) : 0;
-            wait = c.chk.Frame((double)tEnd / (double)g_qpf.QuadPart, dt, c.lastHeld, lat, !gp.thread || c.gpuN >= 8, Log);
+            const double t = (double)tEnd / (double)g_qpf.QuadPart;
+            // The direct reading where the GPU is watched (common/lowlat_check.h, "Low latency" 3. above): the hold
+            // before this frame, and its first work against the GPU's end of the frame before
+            c.chk.direct = g_latCheck == 2 ? 2 : 1;
+            c.chk.abCost = lowlat::Check::kAbCost;
+            c.chk.displayStood = kLatDisplayStood;
+            if (gp.thread && c.gpuN >= 8)
+                c.chk.Add(t, lowlat::FromHold(c.lastHeld, gapMs, blockMs, kLatHeldUpMs));
+            wait = c.chk.Frame(t, dt, c.lastHeld, lat, !gp.thread || c.gpuN >= 8, Log);
             if (wait != c.chkAllowed) {
                 c.chkAllowed = wait;
                 if (!wait) {

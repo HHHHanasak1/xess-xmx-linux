@@ -153,7 +153,10 @@ inline DBG_SWITCH bool g_abOld = false;  // FFX_XEFG_AB_OLD
 inline DBG_SWITCH float g_holdMs = 0;    // FFX_XEFG_HOLD
 inline DBG_SWITCH bool g_latOld = false; // FFX_XEFG_LATTARGET=old (ffx_xefg_lowlat.cpp, g_latQueueMs)
 inline DBG_SWITCH double g_latQueueMs = 6.0;   // FFX_XEFG_LATQUEUE=<ms>: the GPU queue the low latency's wait leaves
-inline bool g_latCheck = true;      // IGDEXT_XELL_CHECK=0: the wait is not checked
+// IGDEXT_XELL_CHECK: 1 (the default) the wait is checked by its direct reading where the GPU's side is watched
+// (LatGpu), by taking it away now and then elsewhere; 2 (=ab) by taking it away, with the direct reading in the log
+// next to it; 0 not checked (common/lowlat_check.h)
+inline int g_latCheck = 1;
 inline bool g_hdr10 = false;        // FFX_XEFG_HDR10=1: XeSS-FG is told when the back buffer is HDR10 ("HDR10")
 inline DBG_SWITCH int g_hdr10AbSec = 0;   // FFX_XEFG_HDR10_AB=s: told and not told in turns of s seconds, told first
 inline bool g_hudless = true;   // FFX_XEFG_HUDLESS=0: no HUD-less color, no UI composition

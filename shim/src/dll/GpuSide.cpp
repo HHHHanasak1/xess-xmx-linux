@@ -354,7 +354,9 @@ int GpuSideStamps(GpuStamps* out, int max)
     {
         const FrameTimes& f = g_f[k % kFrames];
         const LONG64 presE = f.presE;
-        if ((uint64_t) f.id != k || !presE) { n = 0; continue; }   // a gap: only the frames in a row behind it
+        // a gap: only the frames in a row behind it. The newest Present may be under way (presE 0): it comes along, and
+        // the frames before it stay (AutoPace::GpuFrames leaves it out)
+        if ((uint64_t) f.id != k || (!presE && k != newest)) { n = 0; continue; }
         GpuStamps& o = out[n++];
         o.first = Ns(f.first); o.presS = Ns(f.presS); o.fg = Ns(f.fg); o.presE = Ns(presE);
         o.doneR = Ns(DoneOf(f.valR)); o.doneD = Ns(DoneOf(f.valD));

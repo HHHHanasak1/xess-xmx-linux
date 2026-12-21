@@ -43,6 +43,16 @@ glslangValidator -V --target-env vulkan1.1 -S comp "$T/../src/fill.comp" -o "$O/
 # thread in their order and go out apart, with the structures they came with, and pass through again afterwards
 "${CC[@]}" "${INC[@]}" -o "$O/test_pace" "$T/test_pace.c" "$T/../src/pace.c" -lpthread
 "$O/test_pace" "$O"
+# the rule that turns the pacing on and off (src/pace.c included), fed with made-up ready times: frame generation's
+# images, images that pacing evens out (the hold against flapping), frame generation turned off, A/B stretches; the
+# release's bookkeeping by hand (frame latency, acquire) and the GPU figures from made-up fdinfo files
+"${CC[@]}" "${INC[@]}" -o "$O/test_pace_rule" "$T/test_pace_rule.c" -lpthread
+"$O/test_pace_rule"
+# the release (src/pace.c included) against a model of vkd3d-proton's swap chain and of a display, in real time (40 s):
+# a Present at its frame latency and an acquire never wait for an image the layer holds made, no release where the
+# game does not wait, the A/B stretches, a swap chain made anew and one destroyed while images are held
+"${CC[@]}" "${INC[@]}" -o "$O/test_pace_release" "$T/test_pace_release.c" -lpthread
+"$O/test_pace_release" "$O"
 "${CC[@]}" -o "$O/test_cmk" "$T/test_cmk.c" "$T/../src/cmk.c"
 # the offline kernel set (zebins with the cmk_pack.py image of each), if present
 CMK_SET="${CMK_SET:-$HOME/decouple-exp/out/nlpi}"
@@ -183,9 +193,8 @@ B3SRC=("$B3/blake3.c" "$B3/blake3_dispatch.c" "$B3/blake3_portable.c")
 B3DEF=(-DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 -DBLAKE3_USE_NEON=0)
 "${CC[@]}" "${B3DEF[@]}" -o "$O/test_anvbin" "$T/test_anvbin.c" \
   "$T/../src/anvbin.c" "${B3SRC[@]}"
-# which build of a Mesa version wrote a template (Mesa as released, this project's patched driver, a build with the
-# performance series): made-up binaries of every version and build, then the template as real drivers exported it
-# (fixtures/*.hex, see fixtures/README.md)
+# which build of a Mesa version wrote a template (Mesa as released, this project's patched driver): made-up binaries
+# of every version and build, then the template as real drivers exported it (fixtures/*.hex, see fixtures/README.md)
 "$O/test_anvbin" --builds
 "$O/test_anvbin" -f "$T"/fixtures/*.hex
 if [ -n "${TEMPLATES:-}" ] && ls "$TEMPLATES"/*.blob >/dev/null 2>&1; then

@@ -150,15 +150,13 @@ enum anvbin_build
 anvbin_detect(const struct anv_layout *L, const uint8_t *d, size_t n, size_t hdr_len, struct anv_layout *out,
               struct anvbin *b, char *err, size_t errlen)
 {
-   struct anv_layout cand[3];
-   enum anvbin_build kind[3];
+   struct anv_layout cand[2];
+   enum anvbin_build kind[2];
    unsigned nc = 0;
    cand[nc] = *L;
    kind[nc++] = ANVBIN_BUILD_MESA;
    if (anv_layout_patched(L, &cand[nc]))
       kind[nc++] = ANVBIN_BUILD_PATCHED;
-   if (anv_layout_perf(L, &cand[nc]))
-      kind[nc++] = ANVBIN_BUILD_PERF;
    unsigned parsed = 0, found = 0;
    char e[200], first[200] = "";
    for (unsigned i = 0; i < nc; i++) {
@@ -191,7 +189,6 @@ anvbin_build_name(enum anvbin_build build)
    switch (build) {
    case ANVBIN_BUILD_MESA: return "Mesa as released";
    case ANVBIN_BUILD_PATCHED: return "this project's patched driver";
-   case ANVBIN_BUILD_PERF: return "a build with this project's performance series";
    default: return "none";
    }
 }

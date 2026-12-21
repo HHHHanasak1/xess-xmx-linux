@@ -147,6 +147,31 @@
 // for a verdict; while a scene changes the rule stays. (A test of the rule's own, the 100 frames after it came on
 // against the 100 before, took a scene that got heavier by itself for a cost on the device, and is gone.)
 // With IGDEXT_XELL_GPU=log the GPU's side is measured and logged and every wait is as without it.
+//
+// The check's direct reading (DirectFrames; common/lowlat_check.h, "The direct reading"). Wherever the GPU's side is
+// watched (IGDEXT_XELL_GPU=1 or log; not with IGDEXT_XEFG_ASYNC, whose Presents GpuSide.cpp does not see), the check
+// no longer takes the wait away: every frame the GPU has finished says what its wait cost. The frame of a report is
+// the GPU side's Present whose return the report's present end follows within 1 ms (as above), and the frame before it
+// is the Present before that one, if it is the report of the frame before. Its wait is the one this file made for it
+// (ring: Slept's, less what the display's rate added to it). Its work is put off by the wait only as far as the render
+// thread waited for the frame: render submit start - the present end of the frame before (late). A frame that came
+// later than that by more than its wait (kIdleMs) came late by itself, by the game thread's own time or its own frame
+// limit (Cpu). A frame that XeLL's own sleep held back kXellHeldMs or longer while XeLL has an interval (a frame cap
+// of the game's, minimumIntervalUs; the caller tells xellHeldMs and xellInterval), and one the display's rate held
+// back, are capped (Cap). A frame whose Present stood (kStandMs over inPresentFloor) while the GPU waited for its work
+// waited for a release that was not the GPU's, the display's or a frame limit's (Paced): under FIFO or SteamOS's frame
+// limit the time inside Present (lateMs) starts the frames later by what their Present would stand, and the GPU's idle
+// in them is the display's. The pieces are the game's work (its first submission -> the GPU had finished it, doneR)
+// and XeSS-FG's (its first submission inside Present -> doneD), and, in a sampled frame, every submission with when
+// the GPU had finished it: so a sampled frame also says what the wait cost between the submissions (midMs), and the
+// check counts that for the frames between the samples. The frames' reports and stamps are those of the GPU's side
+// above (32 Presents); a frame is read once, a few frames after it started, when the GPU has finished it.
+// GpuSide.cpp hands over the newest Present also while it is under way (GpuFrames leaves it out). Until 2026-12-18 it
+// handed over none then: where xellSleep comes while the render thread is in Present (Death Stranding 2 at 4x on an
+// Arc B390, 2026-12-18: a frame of 41 ms calls Present some 31 ms after its simulation started, the Present stands 14
+// ms and more, and the next frame's xellSleep comes about 37 ms after that start), the direct reading and the rule
+// above got stamps now and then only, and the direct reading began 115 s after frame generation came on, against
+// 4.7 s at 3x, where the Present takes 2.5 - 4.9 ms (10 launches).
 #pragma once
 #include "../../../common/lowlat_check.h"
 #include <algorithm>
@@ -183,6 +208,8 @@ struct AutoPace
     static constexpr double kCapOver = 1.004;
     static constexpr double kGpuKeepMs = 1.5, kGpuMaxShare = 0.6, kGpuShortMs = 0.3, kGpuAdaptUpMs = 0.25, kGpuAdaptDownMs = 0.005, kGpuAdaptMaxMs = 4.0;
     static constexpr double kGpuOffS = 60, kGpuOffMaxS = 600, kGpuActiveMs = 0.3, kGpuAdaptMidMs = 0.5;
+    static constexpr double kXellHeldMs = 0.25, kCapHeldMs = 0.05;   // the direct reading: a frame a cap held back this long
+    static constexpr double kStandMs = 0.5;   // ... a Present that took this much over its floor stood (DirectOf)
     static constexpr int kGpuFrames = 8;
     enum { kGpuRing = 32, kGpuMid = 8 };
     enum { kRing = 128 };
@@ -219,6 +246,10 @@ struct AutoPace
     double inPresentNow = -1;  // the median of the newest kLateNow
     double inPresentFloor = -1;   // what a Present takes when it does not stand: among the shortest, coming up slowly
     double sumLate = 0, sumInPresent = 0; int nInPresent = 0;   // for the log
+    // the check's direct reading (the top of this file): XeLL's own sleep in the call under way (the caller's, before
+    // Wait), whether XeLL has an interval to hold frames back for, and the newest frame read
+    double xellHeldMs = 0; bool xellInterval = false;
+    uint32_t directLast = 0;
 
     double gHist[3] = { 0, 0, 0 }; int gN = 0, since = 0; double uncappedMs = 0;
     double cpuBase = 1e9, cpuKept = 0; int queued = 0, waitRun = 0;
@@ -234,12 +265,16 @@ struct AutoPace
     double lastLatMs = 0;      // the latency of the newest finished frame, in the call that first saw it (0 otherwise)
     // what each frame was started with: how much earlier than its CPU time before the render thread gets free
     // (the margin and the check's cuts, less what it came too late for), and the wait that was made
-    struct Started { uint32_t id; float early, wait, more; };   // more: how much later than by the reports it started for the GPU's side
+    // more: how much later than by the reports it started for the GPU's side; cap: what of the wait was the display's
+    // rate; xell: how long XeLL's own sleep held it back under XeLL's interval (0: no interval)
+    struct Started { uint32_t id; float early, wait, more, cap, xell; };
     Started ring[kRing] = {};
 
     AutoPace()
     {
         chk.cutCost = kCutCost; chk.cutMaxMs = kCutMaxMs; chk.cutSumMs = kCutSumMs; chk.regimeFrame = kRegimeFrame;
+        chk.abCost = lowlat::Check::kAbCost;   // the check that takes the wait away, where it runs (lowlat_check.h)
+        chk.directMid = true;   // GpuSide.cpp samples one frame in eight
     }
 
     void Forget(bool all)
@@ -249,7 +284,7 @@ struct AutoPace
         gpuMoreMs = 0; gpuN = 0; gpuAfterMs = -1; gpuMidN = 0;
         gpuMoreSlow = 0;
         if (all) { gpuAdaptMs = 0; gpuOffS = gpuOffUntil = 0; gpuBack = false; gpuKept = 0; gpuNeedOk = false; }
-        if (all) { cpuKept = 0; known = 0; knownOnce = false; }
+        if (all) { cpuKept = 0; known = 0; knownOnce = false; directLast = 0; }
         chk.Reset(all);
     }
 
@@ -283,9 +318,11 @@ struct AutoPace
         sumGpuStart += startMs; sumGpuEnd += endMs; sumGpuFrame += frameMs; sumGpuAfter += afterMs; sumGpuTurn += turnMs; ++nGpu;
     }
 
-    // The newest Presents of the GPU's side with their stamps, oldest first, before Wait
+    // The newest Presents of the GPU's side with their stamps, oldest first, before Wait. The newest can still be under
+    // way (no presE yet, the top of this file): the frames before it are the ones there are
     void GpuFrames(const GpuStamps* f, int n)
     {
+        while (n > 0 && !f[n - 1].presE) --n;
         gpuN = n < 0 ? 0 : n > kGpuRing ? (int) kGpuRing : n;
         for (int i = 0; i < gpuN; ++i) gpuF[i] = f[n - gpuN + i];
     }
@@ -370,6 +407,81 @@ struct AutoPace
         gpuPeriodMs = per;
         const double free = ((double) doneNew - (double) nowNs) / 1e6 + (frame - 1 - idNew) * per;   // the GPU has finished the frame before this one
         return free - gpuNeedMs - keep;
+    }
+
+    // The direct reading of one finished frame (the top of this file): its report n, the report of the frame before
+    // (p; null: not there, or not the frame before), the GPU's side of its Present (f) and of the Present before (e)
+    lowlat::Direct DirectOf(const XellFrameReport& n, const XellFrameReport* p, const GpuStamps& f, const GpuStamps& e) const
+    {
+        lowlat::Direct d;   // NoData
+        const Started& s = ring[n.id % kRing];
+        if (s.id != n.id) return d;   // not a frame this file started
+        d.waitMs = std::max(0.0, (double) s.wait - (double) s.cap);
+        if (d.waitMs < lowlat::Check::kNoWaitMs) { d.why = lowlat::Direct::NoWait; return d; }
+        if (s.cap > kCapHeldMs || s.xell >= kXellHeldMs) { d.why = lowlat::Direct::Cap; return d; }
+        if (!p || !n.rsS || !p->prE || !e.doneD || !f.doneR || !f.doneD) return d;
+        // the render thread waited this long for the frame (negative: the frame waited for the render thread)
+        const double late = ((double) n.rsS - (double) p->prE) / 1e6;
+        if (late > d.waitMs + lowlat::kIdleMs) { d.why = lowlat::Direct::Cpu; return d; }
+        const double delay = std::max(0.0, std::min(d.waitMs, late));
+        // ms after the GPU was through with the frame before
+        const auto ms = [&](uint64_t ns) { return ((double) ns - (double) e.doneD) / 1e6; };
+        const double first = ms(f.first ? f.first : f.presS), fg = ms(f.fg ? f.fg : f.presS), own = ms(f.doneR), done = ms(f.doneD);
+        const lowlat::Piece two[2] = { { first, own - std::max(first, 0.0) }, { fg, done - std::max(fg, own) } };
+        bool whole = f.nsub > 0;
+        for (uint32_t k = 0; k < f.nsub; ++k) whole &= f.subDone[k] != 0;
+        if (!whole) d = lowlat::Attribute(d.waitMs, delay, two, 2, 0, nullptr, 0);
+        else
+        {
+            // a sampled frame: every submission, from when it was made to when the GPU had finished it
+            lowlat::Piece all[GpuStamps::kSubs];
+            double prev = 0;
+            for (uint32_t k = 0; k < f.nsub; ++k)
+            {
+                all[k].at = ms(f.subT[k]);
+                all[k].busy = ms(f.subDone[k]) - std::max(all[k].at, prev);
+                prev = std::max(prev, ms(f.subDone[k]));
+            }
+            d = lowlat::Attribute(d.waitMs, delay, all, (int) f.nsub, 0, two, 2);
+        }
+        // The frame's Present stood (kStandMs over what it takes when it does not stand: the frame was early for its
+        // release) and yet the GPU waited for the frame's work: the frame was not late, its work was where the
+        // release that its Present waited for let it be. Where the GPU waited before the frame's first work, that
+        // release came after the GPU had been idle: not the GPU's but the display's or a frame limit's (FIFO, SteamOS's
+        // limit; XeSS-FG's later images wait for the display). The time inside Present (lateMs) starts such frames
+        // later on purpose, by what their Present would stand, and the GPU's idle in them (before the first work or,
+        // with a light first piece, after it) is the display's: it would be there without the wait.
+        if (d.why == lowlat::Direct::Counted && (d.costMs > 0 || d.midMs > 0) && inPresentFloor >= 0 && n.prS && n.prE > n.prS &&
+            (double) (n.prE - n.prS) / 1e6 >= inPresentFloor + kStandMs)
+        {
+            d.why = lowlat::Direct::Paced;
+            d.stood = true;
+        }
+        return d;
+    }
+
+    // Every frame the GPU has finished since the last call, once and oldest first, to the check (each call of Wait;
+    // the reports and the GPU's side as they are now)
+    void DirectFrames(const XellFrameReport* r, double tS)
+    {
+        for (int j = 1; j < gpuN; ++j)
+        {
+            const GpuStamps& f = gpuF[j];
+            const GpuStamps& e = gpuF[j - 1];
+            if (!f.doneD || !f.presE || !e.presE) continue;
+            int a = -1, b = -1;
+            for (int i = 0; i < 64; ++i)
+            {
+                if (!r[i].id || !r[i].prE) continue;
+                if (r[i].prE >= f.presE && r[i].prE - f.presE < 1000000ull) a = i;
+                else if (r[i].prE >= e.presE && r[i].prE - e.presE < 1000000ull) b = i;
+            }
+            if (a < 0) continue;
+            if (r[a].id + 1000 < directLast) directLast = 0;   // XeLL's frame ids started over
+            if (r[a].id <= directLast) continue;
+            directLast = r[a].id;
+            chk.Add(tS, DirectOf(r[a], b >= 0 && r[b].id + 1 == r[a].id ? &r[b] : nullptr, f, e));
+        }
     }
 
     // The 64 reports as they are now, for the frame xellSleep was called with: the wait before its simulation may
@@ -516,12 +628,13 @@ struct AutoPace
         double sleepMs = leftMs < 0 ? 0 : leftMs > g * 2 ? g * 2 : leftMs;
         // the check: may this frame wait? (not asked during the very first start: the CPU time is a guess there)
         const double chkLatMs = latMs > 0 && gpu == 1 && gpuAfterMs >= 0 ? latMs + gpuAfterMs : latMs;
+        if (gpu && chk.direct) DirectFrames(r, tS);   // the direct reading of the frames the GPU has finished since
         const bool gpuIn = gpu == 1 && gpuMoreSlow > kGpuActiveMs;   // the waits of late had the GPU's side in them
         if (gpuIn && gpuBack && chk.state == lowlat::Check::Run)
         {
             // back in the waits after a verdict took it away: checked as soon as the frames are steady, and one check decides
             chk.nextAt = chk.nextAt < 0 ? tS + lowlat::Check::kFirstS : std::min(chk.nextAt, tS + lowlat::Check::kFirstS);
-            chk.doubt = true; gpuBack = false;
+            chk.doubt = true; chk.doubtAt = tS; gpuBack = false;
         }
         const lowlat::Check chkWas = gpuIn ? chk : lowlat::Check();
         bool mayWait = chk.Frame(tS, dtMs, waitedMs - waitedCapMs, chkLatMs, started || cpuKept > 0, log);
@@ -530,6 +643,7 @@ struct AutoPace
             // a verdict against a wait with the GPU's side in it: that part goes first (the top of this file)
             chk = chkWas;
             chk.state = lowlat::Check::Run; chk.doubt = false; chk.lastAt = tS; chk.nextAt = tS;
+            chk.Changed();   // the direct reading: the frames after this one are of the wait without the GPU's side
             gpuOffS = gpuOffS > 0 ? std::min(gpuOffS * 2, kGpuOffMaxS) : kGpuOffS;
             gpuOffUntil = tS + gpuOffS; gpuBack = true; gpuMoreSlow = 0;
             log("low latency: not so: that wait had the GPU's side in it (IGDEXT_XELL_GPU), and its later start goes first, for %.0f s; the wait "
@@ -560,6 +674,7 @@ struct AutoPace
         // this frame starts sleepMs from now; with its CPU time it would be just in time leftMs + aheadMs from now
         Started& s = ring[frame % kRing];
         s.id = frame; s.early = (float) std::max(0.0, leftCpu + aheadMs - sleepMs); s.wait = 0; s.more = (float) gpuMoreMs;
+        s.cap = (float) lastCapMs; s.xell = xellInterval ? (float) xellHeldMs : 0.0f;
         return sleepMs;
     }
 

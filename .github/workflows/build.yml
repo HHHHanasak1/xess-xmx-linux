@@ -7,8 +7,7 @@ name: build
 #                        archive's builds, with the developer switches (artifacts igdext64-debug, libxess_dx11-debug)
 #   libvulkan_intel.so   (Mesa ANV with patches/*.patch applied, Arch Linux toolchain; stock-26.3.2: without the XMX
 #                        patches, only 0006 to 0010: four Mesa bug fixes and five per-game entries of Mesa's
-#                        driconf left out; perf-26.3.2: stock-26.3.2 with the performance series,
-#                        patches/mesa-26.3-perf/),
+#                        driconf left out),
 #                        the forwarding ICD (icd/) and the bundled SPIRV-Tools (tools/build-deps.sh)
 #   libVkLayer_xess_xmx.so (layer/, the Vulkan layer for an unpatched ANV)
 # plus syntax checks of the scripts, a run of the install scripts, of the Proton hook and of the release script in a
@@ -334,7 +333,7 @@ jobs:
             mesa_sha256: a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d
             patches: patches/mesa-26.3
             arch_snapshot: 2026/10/14
-          # without the XMX patches (lib/mesa-stock-26.3.2/): Xe2's default driver, with the Vulkan layer for the XMX
+          # without the XMX patches (lib/mesa-stock-26.3.2/): Xe3's and Xe2's default, with the Vulkan layer for the XMX
           # kernels. It carries only fixes of Mesa 26.3.2 bugs: 0007, upstream's fix for a GPU hang, and 0006 and 0008
           # for shaders that reach Jay with variable derefs (undefined behaviour in a release build: whether the game
           # crashes while it compiles such a shader depends on the compiler the driver was built with), 0009, which
@@ -349,20 +348,6 @@ jobs:
               patches/mesa-26.3/0008-brw-systolic-vectorize-leftover-matrices.patch
               patches/mesa-26.3/0009-anv-re-engine-games-keep-jay.patch
               patches/mesa-26.3/0010-jay-sendc-for-the-closing-null-rt-write.patch
-            arch_snapshot: 2026/10/14
-          # stock-26.3.2 with the performance series on top (lib/mesa-perf-26.3.2/): Xe3's default driver, with the same
-          # layer. patches/mesa-26.3-perf/ changes how the shaders of D3D12 games are compiled (its README.md lists the
-          # patches and the switch of each); with its two switches off the driver compiles as stock-26.3.2 does.
-          - name: perf-26.3.2
-            version: 26.3.2
-            mesa_sha256: a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d
-            patches: >-
-              patches/mesa-26.3/0006-anv-cmat-vars-before-jay.patch
-              patches/mesa-26.3/0007-jay-avoid-lowering-helper-predication.patch
-              patches/mesa-26.3/0008-brw-systolic-vectorize-leftover-matrices.patch
-              patches/mesa-26.3/0009-anv-re-engine-games-keep-jay.patch
-              patches/mesa-26.3/0010-jay-sendc-for-the-closing-null-rt-write.patch
-              patches/mesa-26.3-perf
             arch_snapshot: 2026/10/14
     env:
       MESA_VERSION: ${{ matrix.version || matrix.name }}
@@ -430,24 +415,13 @@ jobs:
           if grep -aq -e '/drirc\.d' -e 'DRIRC_CONFIGDIR' "$so"; then
             echo "the driver still reads driconf files (a drirc.d folder, DRIRC_CONFIGDIR)"; exit 1
           fi
-      # the performance series names its build in driverInfo ("xess-xmx-perf") and brings its switches; no other build
-      # may have either. The XMX patches (patches/0001, patches/mesa-26.3/0001) read ANV_CM_KERNEL_DIR: the patched
-      # builds only (tools/make-release.py checks both marks again when it packs lib/)
-      - name: the build is the one its name says (the performance series only in perf-*, the XMX patches only in the patched builds)
+      # The XMX patches (patches/0001, patches/mesa-26.3/0001) read ANV_CM_KERNEL_DIR: the patched builds only
+      # (tools/make-release.py checks the mark again when it packs lib/)
+      - name: the build is the one its name says (the XMX patches only in the patched builds)
         run: |
           so=mesa/build/src/intel/vulkan/libvulkan_intel.so
           case "${{ matrix.name }}" in
-            perf-*)
-              grep -aq 'xess-xmx-perf' "$so"
-              grep -aq 'anv_shader_tune_defaults' "$so"
-              grep -aq 'anv perf: engine %s' "$so" ;;
-            *)
-              if grep -aq 'xess-xmx-perf\|anv_shader_tune_defaults\|INTEL_SHADER_TUNE' "$so"; then
-                echo "${{ matrix.name }} has the performance series"; exit 1
-              fi ;;
-          esac
-          case "${{ matrix.name }}" in
-            stock-*|perf-*)
+            stock-*)
               if grep -aq 'ANV_CM_KERNEL_DIR' "$so"; then
                 echo "${{ matrix.name }} has the XMX patches"; exit 1
               fi ;;

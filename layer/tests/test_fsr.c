@@ -1671,11 +1671,9 @@ test_driver(void)
       { "Mesa 26.1.2 (git-18b3910ac0)", true, true },
       /* Mesa 26.3.2 as released, which hangs the GPU at the fixed rate */
       { "Mesa 26.3.2", false, true },
-      /* the package's stock, stock with 0011, perf and patched builds: a distribution's build from git looks the
-       * same, and the perf build's name does not make a driver the package's either */
+      /* the package's stock, stock with 0011 and patched builds: a distribution's build from git looks the same */
       { "Mesa 26.3.2 (git-2f413fd541)", false, true },
       { "Mesa 26.3.2 (git-14817c6cb1)", false, true },
-      { "Mesa 26.3.2 (git-d67a8facbc) xess-xmx-perf", false, true },
       { "Mesa 26.3.2 (git-eaf29a4847)", false, true },
       /* the package's from 26.3.2 on only: a 26.3.1 build of an older release may lack 0010 */
       { "Mesa 26.3.1 (git-0123456789)", false, false },

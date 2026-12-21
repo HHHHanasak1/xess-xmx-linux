@@ -22,20 +22,20 @@
 PKG="$(cd "$(dirname "$0")/.." && pwd)"
 # the default driver (lib/libvulkan_intel.so only forwards to the one lib/active names)
 LIB="${XMX_CHECK_LIB:-$PKG/lib/mesa-$(cat "$PKG/lib/active" 2>/dev/null)/libvulkan_intel.so}"
-# perf mode and stock mode (install.sh's defaults on Xe3 and on Xe2, or XMX_DRIVER=perf / XMX_DRIVER=stock): the
-# session's MESA=perf-<version> / MESA=stock-<version> picks the package's driver with the performance series / its
-# unpatched driver, and the layer has the kernels. KIND names the mode; STOCK=1 in both
+# stock mode (install.sh's default on Xe3 and Xe2, or XMX_DRIVER=stock): the session's MESA=stock-<version> picks the
+# package's unpatched driver, and the layer has the kernels (STOCK=1). perf mode was retired: a session that an older
+# release set to it (run/session-driver "perf", MESA=perf-<version>) is stock mode, as the package's ICD loads the
+# unpatched driver for that MESA
 STOCK=0
-KIND=""
 CHECK_MESA=""
-case "$(cat "$PKG/run/session-driver" 2>/dev/null)" in stock) KIND=stock ;; perf) KIND=perf ;; esac
-if [ -n "$KIND" ] && [ -z "${XMX_CHECK_LIB:-}" ]; then
-  STOCK=1
+SESSION=$(cat "$PKG/run/session-driver" 2>/dev/null)
+case "$SESSION" in stock|perf) [ -z "${XMX_CHECK_LIB:-}" ] && STOCK=1 ;; esac
+if [ "$STOCK" = 1 ]; then
   CHECK_MESA="${MESA:-}"
   case "$CHECK_MESA" in
-    "$KIND"-*) ;;
-    *) # install.sh's dry run: not in the session yet, the newest one (what install.sh writes)
-       CHECK_MESA=$(cd "$PKG/lib" && ls -d mesa-"$KIND"-*/ 2>/dev/null | sed 's|^mesa-||; s|/$||' | sort -V | tail -1) ;;
+    stock-*) ;;
+    *) # install.sh's dry run (not in the session yet) or MESA=perf-<version>: the newest one, what install.sh writes
+       CHECK_MESA=$(cd "$PKG/lib" && ls -d mesa-stock-*/ 2>/dev/null | sed 's|^mesa-||; s|/$||' | sort -V | tail -1) ;;
   esac
   LIB="$PKG/lib/mesa-$CHECK_MESA/libvulkan_intel.so"
 fi
@@ -48,8 +48,8 @@ mkdir -p "$CACHE"
 fail() { # <reason> [stock]
   # another driver of the package (lib/mesa-<version>/) may still work: use it instead of the stock drivers (not with
   # "stock": the ICD file the session names is broken, which another driver would not mend)
-  # (not in stock or perf mode either: the session's MESA overrides lib/active, and the patched drivers do not go with
-  # the layer)
+  # (not in stock mode either: the session's MESA overrides lib/active, and the patched drivers do not go with the
+  # layer)
   if [ "${DRY:-0}" != 1 ] && [ -z "${XMX_CHECK_LIB:-}" ] && [ "${2:-}" != stock ] && [ "$STOCK" = 0 ]; then
     local d v
     for d in "$PKG"/lib/mesa-*/; do
@@ -286,7 +286,8 @@ if cur:
 EOF
 fi
 
-[ "$STOCK" = 1 ] && [ ! -f "$PKG/layer/libVkLayer_xess_xmx.so" ] && fail "$KIND mode without $PKG/layer/libVkLayer_xess_xmx.so" stock
+[ "$STOCK" = 1 ] && [ ! -f "$PKG/layer/libVkLayer_xess_xmx.so" ] &&
+  fail "stock mode without $PKG/layer/libVkLayer_xess_xmx.so" stock
 # 1. the ICD file the session's VK_DRIVER_FILES names, and the library it points to (the loader gets nothing else)
 icdlib=$(sed -n 's/.*"library_path"[^"]*"\(\([^"\\]\|\\.\)*\)".*/\1/p' "$ICD" 2>/dev/null | head -1)
 b='\'; q='"'; icdlib=${icdlib//"$b$q"/"$q"}; icdlib=${icdlib//"$b$b"/"$b"}   # the two escapes of xmx_icd_json
@@ -354,6 +355,9 @@ if [ -n "${DRIRC_CONFIGDIR:-}" ]; then
     *) note="$note (note: DRIRC_CONFIGDIR is set: this driver and the system's Mesa drivers read that folder in place of /usr/share/drirc.d)" ;;
   esac
 fi
+# a session that install.sh has not set up again since perf mode was retired
+[ "$STOCK" = 1 ] && [ "$SESSION" = perf ] &&
+  note="$note (note: perf mode was retired, stock mode is used; run install.sh again)"
 echo "ok $(date '+%F %T') $LIB ${ours}${note}" > "$STATUS"
-echo "${CHECK_MESA:+$KIND mode, $CHECK_MESA: }the package's ANV loads and finds the GPU: ${ours}${note}"
+echo "${CHECK_MESA:+stock mode, $CHECK_MESA: }the package's ANV loads and finds the GPU: ${ours}${note}"
 exit 0
