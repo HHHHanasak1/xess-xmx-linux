@@ -40,13 +40,16 @@ DIRS="$(prefix_shim_dirs "$PFXROOT")"
 
 # 1. shim DLL
 while IFS= read -r PFX; do
-  [ -f "$PFX/igdext64.dll.stock" ] || { [ -f "$PFX/igdext64.dll" ] && cp "$PFX/igdext64.dll" "$PFX/igdext64.dll.stock"; }
-  cp "$ROOT/igdext64.dll" "$PFX/igdext64.dll"
+  # (the shim of an earlier run is no original)
+  if [ -f "$PFX/igdext64.dll" ] && [ ! -f "$PFX/igdext64.dll.stock" ] && ! xmx_is_shim "$PFX/igdext64.dll"; then
+    xmx_put_file "$PFX/igdext64.dll" "$PFX/igdext64.dll.stock" -pP
+  fi
+  xmx_put_file "$ROOT/igdext64.dll" "$PFX/igdext64.dll"
 done <<< "$DIRS"
 # ControlLib.dll: the stand-in for Intel's Control Library, for XESS_FG (frame generation override)
 S32="$PFXROOT/drive_c/windows/system32"
 if [ -f "$ROOT/ControlLib.dll" ] && { [ ! -f "$S32/ControlLib.dll" ] || xmx_is_controllib "$S32/ControlLib.dll"; }; then
-  cp "$ROOT/ControlLib.dll" "$S32/ControlLib.dll"
+  xmx_put_file "$ROOT/ControlLib.dll" "$S32/ControlLib.dll"
 fi
 rm -f "$PFXROOT/drive_c/igdext_kernels/compile_failed.txt" "$PFXROOT/drive_c/igdext_kernels/compile_failed_heap.txt"
 

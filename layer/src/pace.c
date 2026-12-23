@@ -15,10 +15,11 @@
  *    timing) is queued;
  *  - the watcher thread waits for the fences in order: the time each image became ready (GPU done);
  *  - the presenter thread presents them in order. While at least a fifth of the last 48 images became ready right
- *    behind another one (less than 0.4 of the mean time between images), an image goes out at
- *    max(ready, previous present + K * that mean), whatever its place in a rendered frame: frame generation's
- *    images come out at their own mean rate. Holds are bounded (four mean times + 2 ms, 60 ms). Otherwise each
- *    image is presented as soon as it is dequeued (no wait for the GPU).
+ *    behind another one (less than 0.4 of the time between images: image_time), an image goes out at
+ *    max(ready, previous present + K * that time), whatever its place in a rendered frame: frame generation's
+ *    images come out at their own rate. Holds are bounded (four of those times + 2 ms, 60 ms), and where the game
+ *    itself waits for the held images, the images follow each other faster (pace_step). Otherwise each image is
+ *    presented as soon as it is dequeued (no wait for the GPU).
  *    The rule comes on after 8 such checks in a row (one per image) and goes off after 24 without. Where pacing
  *    itself evens out when the images become ready (the game waits for the images the layer holds), that turned it
  *    off and on again every second or two (Forza Horizon 6 with FSR_FG=inject: 24 times in 60 s; Wuthering Waves
@@ -93,6 +94,8 @@
  * XMX_LAYER_PACE_GPU=1: a read took 0.5 to 2.8 ms, up to 380 ms a second, and the GPU idles after a hold rather than
  * in it (est. cost 0.36% where the holds cost 9.2% of the images). The "ab:" lines carry the same for each
  * stretch.
+ * SteamOS's frame limit: while it is on, no image goes out sooner after the one before than the display takes it
+ * (limit_floor).
  * A stall (the log only): where no present has been called for 5 s, a line says once what the layer's threads wait
  * for and how many of the application's threads wait in the layer (acquire, present wait, room in the queue, the
  * queue to empty), so that a game that hangs shows whether it hangs in the layer. */
@@ -107,8 +110,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
+
+#include <drm/drm.h>
 
 #include "pace.h"
 
@@ -117,6 +123,7 @@
 #define MAXIMG 16
 #define NJOB 64
 #define NHIST 48
+#define NSPAN 12                /* images that are whole rendered frames at 2x, 3x and 4x (image_time) */
 #define NPID 32                 /* unfinished presents followed (vkd3d-proton's frame latency is 16 at most) */
 #define MS 1000000ull
 
@@ -139,7 +146,8 @@ struct psw {
    VkSemaphore sem[MAXIMG];     /* signalled by the layer's submission, waited by the present */
    VkFence fence[MAXIMG];
    bool busy[MAXIMG];           /* fence submitted, the watcher has not seen it signalled yet */
-   VkResult sticky;             /* a deferred present failed: presents pass through until the swap chain is gone */
+   VkResult sticky;             /* (atomic) a deferred present or a fence failed: presents pass through until the swap
+                                 * chain is gone */
    int pending;                 /* queued presents not presented yet */
    int want;                    /* the presenter waits for m: a polling acquire steps aside (mutexes are not fair) */
    /* the present ids and the application's present waits (the release at the frame latency; p->m) */
@@ -219,6 +227,13 @@ struct gpu {
    bool rescan;
 };
 
+/* SteamOS's frame limit, the watcher's (limit_floor) */
+struct limit {
+   int fd;                      /* gamescope's file for it, -1: none */
+   uint64_t at, refresh_at;     /* when the file and the display's rate were last read */
+   uint64_t refresh, floor;     /* ns */
+};
+
 struct xpace {
    uint64_t key;
    VkDevice dev;
@@ -238,7 +253,7 @@ struct xpace {
    /* the ready times and what they show */
    uint64_t hist[NHIST];
    unsigned nhist, hpos;
-   double T;                    /* ms: the mean time between the last images */
+   double T;                    /* ms: the time between images (image_time) */
    int good, inrow;             /* checks in a row with images in a row; how many of the last ones were */
    bool active;
    bool armed;                  /* the presents are deferred; false: they pass through and only their calls count */
@@ -247,6 +262,10 @@ struct xpace {
    int cgood;                   /* ... and the checks in a row that found calls in a row */
    uint64_t idle_since;         /* armed: since when the rule has been off (0: it is on) */
    uint64_t last_out;
+   double held[NSPAN];          /* ms: how long the last images of the pacing were to be held (pace_step) */
+   unsigned nheld;              /* ... how many there have been since it came on */
+   uint64_t floor, slot;        /* ns from one image to the next at the least (0: none), from lim; the last one's slot */
+   struct limit lim;
    double K;
    uint64_t ab_ns, ab_from;     /* XMX_LAYER_PACE_AB: the length of a stretch, the start of this one */
    bool ab_off;                 /* ... and whether pacing is held off in it */
@@ -899,6 +918,26 @@ stretch_cost(struct xpace *p, double s, char *out, size_t n)
 }
 
 /* ---- what the ready times show: images in a row ---- */
+/* The time between images, ms, from the times r of the last NHIST ones, oldest first: what NSPAN images in a row took,
+ * for each of them; the median over the window, or the last NSPAN where they came faster. One long gap (a hitch, a
+ * loading screen) does not change it. In the mean over the window it stayed for 48 images: they were held longer (4x,
+ * after a gap of 150 ms: 20 ms on average instead of 4), and images at even intervals passed for frame generation's */
+static double
+image_time(const uint64_t *r)
+{
+   const unsigned n = NHIST - NSPAN;
+   uint64_t s[NHIST - NSPAN];   /* sorted */
+   for (unsigned i = 0; i < n; i++) {
+      const uint64_t v = r[i + NSPAN] - r[i];
+      unsigned k = i;
+      for (; k && s[k - 1] > v; k--)
+         s[k] = s[k - 1];
+      s[k] = v;
+   }
+   const uint64_t med = s[n / 2], last = r[NHIST - 1] - r[NHIST - 1 - NSPAN];
+   return (double)(last < med ? last : med) / NSPAN / 1e6;
+}
+
 static void classify_rule(struct xpace *p);
 
 /* armed -> not armed: the rule has been off for 5 s (a menu, frame generation turned off). Presents that are queued
@@ -952,12 +991,12 @@ classify_rule(struct xpace *p)
          p->ab_n = 0;
       }
    }
-   const double avg = (double)(r[NHIST - 1] - r[0]) / (NHIST - 1) / 1e6;
+   const double per = image_time(r);
    int tiny = 0;
    for (unsigned i = 1; i < NHIST; i++)
-      tiny += (double)(r[i] - r[i - 1]) / 1e6 < 0.4 * avg;
-   const bool ok = avg >= 2.0 && avg <= 50.0 && tiny * 5 >= (int)(NHIST - 1);
-   p->T = avg;
+      tiny += (double)(r[i] - r[i - 1]) / 1e6 < 0.4 * per;
+   const bool ok = per >= 2.0 && per <= 50.0 && tiny * 5 >= (int)(NHIST - 1);
+   p->T = per;
    p->inrow = tiny;
    p->good = ok ? p->good + 1 : 0;
    p->bad = ok ? 0 : p->bad + 1;
@@ -983,7 +1022,65 @@ classify_rule(struct xpace *p)
       p->off_at = 0;
    if (was != p->active)
       plog(p, "pacing %s: %.2f ms between images on average, %d of the last %d right behind another%s",
-           p->active ? "ON" : "off", avg, tiny, NHIST - 1, why);
+           p->active ? "ON" : "off", per, tiny, NHIST - 1, why);
+}
+
+/* ---- SteamOS's frame limit ---- */
+/* the refresh of the display, ns, as DRM has it: the shortest of the active CRTCs (gamescope drives one). 0: not known */
+static uint64_t
+display_refresh(void)
+{
+   uint64_t best = 0;
+   for (int i = 0; i < 4; i++) {
+      char name[24];
+      snprintf(name, sizeof(name), "/dev/dri/card%d", i);
+      const int fd = open(name, O_RDWR | O_CLOEXEC);
+      if (fd < 0)
+         continue;
+      uint32_t id[16];
+      struct drm_mode_card_res res = { .crtc_id_ptr = (uintptr_t)id, .count_crtcs = 16 };
+      const int n = ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) ? 0 : res.count_crtcs < 16 ? (int)res.count_crtcs : 16;
+      for (int k = 0; k < n; k++) {
+         struct drm_mode_crtc c = { .crtc_id = id[k] };
+         if (ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &c) || !c.mode_valid || !c.mode.clock)
+            continue;
+         const uint64_t t = (uint64_t)c.mode.htotal * c.mode.vtotal * 1000000ull / c.mode.clock;   /* clock: kHz */
+         best = t && (!best || t < best) ? t : best;
+      }
+      close(fd);
+   }
+   return best;
+}
+
+/* p->m held, the presenter: an image is about to go out while the limit is on: when it may. The slots follow each other
+ * without the lateness of a wake-up, else the images would come a little slower than the display takes them */
+static uint64_t
+limit_slot(struct xpace *p, uint64_t now)
+{
+   const uint64_t next = p->slot + p->floor;
+   p->slot = now < next + p->floor / 4 ? next : now;
+   return p->slot;
+}
+
+/* While the limit is on (1 in gamescope's file), a game presents in FIFO: gamescope shows its images in turn, and that
+ * holds the game at the display's rate. With variable refresh and the limit at that rate it lets two through in one
+ * refresh now and then where they come evenly, as the pacing hands them over (gamescope 3.17.2, 144 Hz: CONTROL
+ * Resonant made up to 220 images a second, never over 143 without the pacing). So the pacing keeps to the rate itself.
+ * The file is read four times a second, the rate every 2 s. */
+static uint64_t
+limit_floor(struct limit *l, uint64_t now)
+{
+   if (l->at && now - l->at < 250 * MS)
+      return l->floor;
+   l->at = now;
+   uint32_t on = 0;
+   if (l->fd < 0 || pread(l->fd, &on, sizeof(on), 0) != (ssize_t)sizeof(on) || on != 1)
+      return l->floor = l->refresh_at = 0;
+   if (!l->refresh_at || now - l->refresh_at >= 2000 * MS) {
+      l->refresh_at = now;
+      l->refresh = display_refresh();
+   }
+   return l->floor = l->refresh / 1000 * 995;   /* a little less, so that the display's own clock decides */
 }
 
 /* ---- a stall: no present call for 5 s (the log) ---- */
@@ -1056,18 +1153,40 @@ watcher_main(void *arg)
       }
       VkFence f = j->s->fence[j->idx];
       pthread_mutex_unlock(&p->m);
-      VkResult r = p->WaitForFences(p->dev, 1, &f, VK_TRUE, 2000 * MS);
+      const uint64_t floor = limit_floor(&p->lim, now_ns());
+      /* until it signals, however long the GPU takes (another program has it, it is reset): the next present of the
+       * image waits for that */
+      VkResult r;
+      for (bool said = false; (r = p->WaitForFences(p->dev, 1, &f, VK_TRUE, 2000 * MS)) == VK_TIMEOUT; said = true) {
+         pthread_mutex_lock(&p->m);
+         if (!said && p->log) {
+            plog(p, "image %u not made after 2 s", j->idx);
+            fflush(p->log);
+         }
+         stall_check(p, now_ns());
+         const bool quit = p->quit;
+         pthread_mutex_unlock(&p->m);
+         if (quit)
+            break;
+      }
       const uint64_t t = now_ns();
       if (r == VK_SUCCESS)
          p->ResetFences(p->dev, 1, &f);
       pthread_mutex_lock(&p->m);
-      if (r != VK_SUCCESS) {
-         plog(p, "fence wait failed: %d", r);
+      if (r != VK_SUCCESS && r != VK_TIMEOUT) {
+         plog(p, "fence wait failed: %d (presents of this swap chain pass through from now on)", r);
+         if (p->log)
+            fflush(p->log);
+         if (!j->s->sticky)
+            __atomic_store_n(&j->s->sticky, r, __ATOMIC_RELAXED);
          stall_check(p, t);
       }
+      if (!floor != !p->floor)
+         plog(p, "SteamOS's frame limit %s: %.2f ms between images at the least", floor ? "on" : "off", floor / 1e6);
+      p->floor = floor;
       j->ready = t;
       j->watched = true;
-      j->s->busy[j->idx] = r != VK_SUCCESS;   /* a fence that never signalled is not used again */
+      j->s->busy[j->idx] = r != VK_SUCCESS;   /* a fence that failed is not used again */
       if (p->trace && p->mode == 2)
          plog(p, "R %u ready %.3f", j->idx, (t - p->t0) / 1e6);
       p->hist[p->hpos] = t;
@@ -1188,6 +1307,35 @@ present_job(struct xpace *p, struct pjob *j, double *call_ms, double *lockw_ms)
    return r == VK_SUCCESS ? res : r;
 }
 
+/* from one image to the next, ms: K of the time between images. Where every one of the last NSPAN was to be held for more
+ * than 1 ms, the game waits for the held images itself (its Present for the frame latency): it makes them no faster than
+ * they go out, and by K alone that gets 3 % faster with every NSPAN images. With every NHIST, as image_time was at first,
+ * a game took 5 to 10 s to come back after a drop to half its frame rate, with the GPU idle half the time (Forza Horizon
+ * 6, CONTROL Resonant). So the least of those holds goes within a few images: a quarter of it less, half the time between
+ * images at most */
+static double
+pace_step(const struct xpace *p)
+{
+   double least = p->nheld >= NSPAN ? p->held[0] : 0;
+   for (unsigned i = 1; i < NSPAN && least > 1.0; i++)
+      least = p->held[i] < least ? p->held[i] : least;
+   const double less = least > 1.0 ? (least - 1.0) / 4 : 0;
+   return p->K * p->T - (less < 0.5 * p->T ? less : 0.5 * p->T);
+}
+
+/* when an image ready at `ready` goes out after one that went out at `prev`: pace_step later, at once (cut) where that
+ * is a hold of more than four of the times between images + 2 ms, or 60 ms; note: the hold counts for pace_step */
+static uint64_t
+pace_target(struct xpace *p, uint64_t prev, uint64_t ready, bool note, bool *cut)
+{
+   const uint64_t target = prev + (uint64_t)(pace_step(p) * 1e6);
+   const double hold = target > ready ? (double)(target - ready) / 1e6 : 0;
+   if (note)
+      p->held[p->nheld++ % NSPAN] = hold;
+   *cut = hold > 4.0 * p->T + 2.0 || hold > 60.0;
+   return *cut || target < ready ? ready : target;
+}
+
 static void *
 presenter_main(void *arg)
 {
@@ -1210,15 +1358,10 @@ presenter_main(void *arg)
                 pthread_cond_timedwait(&p->cv, &p->m, &ts) != ETIMEDOUT)
             ;
          if (j->watched && p->active && p->head >= p->rel_to) {
-            /* at the images' own mean rate */
+            /* at the images' own rate */
             paced = true;
             ready = j->ready;
-            const double per = p->T;
-            const uint64_t D = (uint64_t)(p->K * per * 1e6);
-            target = p->last_out + D > ready ? p->last_out + D : ready;
-            const double hold = (double)(target - ready) / 1e6;
-            if (hold > 4.0 * per + 2.0 || hold > 60.0)
-               target = ready, cut = true;
+            target = pace_target(p, p->last_out, ready, true, &cut);
             const uint64_t t = now_ns();
             if (target > t)
                want_now(p, j, t);   /* the game may wait for this image already */
@@ -1228,17 +1371,24 @@ presenter_main(void *arg)
                ;
          }
          p->holding = false;
+      } else if (!p->active) {
+         p->nheld = 0;
       }
       const bool rel = p->head < p->rel_to;
       if (rel && target > ready) {
          plan = target;   /* released in its wait for its time */
       } else if (rel && p->active && j->watched) {
          /* released before its turn: its time after the last job the release presented, from its ready time */
-         const uint64_t D = (uint64_t)(p->K * p->T * 1e6), base = p->rel_plan > p->last_out ? p->rel_plan : p->last_out;
-         plan = base + D > j->ready ? base + D : j->ready;
-         const double hold = (double)(plan - j->ready) / 1e6;
-         if (hold > 4.0 * p->T + 2.0 || hold > 60.0)
-            plan = j->ready;
+         bool none;
+         plan = pace_target(p, p->rel_plan > p->last_out ? p->rel_plan : p->last_out, j->ready, false, &none);
+      }
+      if (p->floor) {
+         /* the frame limit: released or not */
+         const uint64_t from = limit_slot(p, now_ns());
+         struct timespec ts;
+         abs_ts(&ts, from);
+         while (!p->quit && now_ns() < from && pthread_cond_timedwait(&p->rcv, &p->m, &ts) != ETIMEDOUT)
+            ;
       }
       p->presenting = true;
       pthread_mutex_unlock(&p->m);
@@ -1256,7 +1406,7 @@ presenter_main(void *arg)
          p->rel_plan = 0;
       }
       if (r != VK_SUCCESS && !j->s->sticky) {
-         j->s->sticky = r;
+         __atomic_store_n(&j->s->sticky, r, __ATOMIC_RELAXED);
          plog(p, "deferred present: %d (presents of this swap chain pass through from now on)", r);
       }
       p->l_pres++;
@@ -1293,8 +1443,8 @@ presenter_main(void *arg)
 
 /* ---- vkQueuePresentKHR ---- */
 /* Not armed: has the time come? Frame generation shows in the calls already: several presents in a row for each
- * rendered frame (a sixth of the last 48 calls less than half the mean time after the one before, in 8 checks in a
- * row). The rule itself then works on when the images are ready, which the calls do not say. */
+ * rendered frame (a sixth of the last 48 calls less than half the time between calls after the one before, in 8 checks
+ * in a row). The rule itself then works on when the images are ready, which the calls do not say. */
 static bool
 arm(struct xpace *p, uint64_t call)
 {
@@ -1307,12 +1457,14 @@ arm(struct xpace *p, uint64_t call)
    if (p->nchist < NHIST)
       p->nchist++;
    if (p->nchist == NHIST) {
-      /* chpos is the oldest one now */
-      const double avg = (double)(call - p->chist[p->chpos]) / (NHIST - 1) / 1e6;
+      uint64_t r[NHIST];   /* chpos is the oldest one now */
+      for (unsigned i = 0; i < NHIST; i++)
+         r[i] = p->chist[(p->chpos + i) % NHIST];
+      const double per = image_time(r);
       int tiny = 0;
       for (unsigned i = 1; i < NHIST; i++)
-         tiny += (double)(p->chist[(p->chpos + i) % NHIST] - p->chist[(p->chpos + i - 1) % NHIST]) / 1e6 < 0.5 * avg;
-      const bool ok = avg >= 2.0 && avg <= 50.0 && tiny * 6 >= (int)(NHIST - 1);
+         tiny += (double)(r[i] - r[i - 1]) / 1e6 < 0.5 * per;
+      const bool ok = per >= 2.0 && per <= 50.0 && tiny * 6 >= (int)(NHIST - 1);
       p->cgood = ok ? p->cgood + 1 : 0;
       if (p->cgood >= 8) {
          yes = true;
@@ -1324,7 +1476,7 @@ arm(struct xpace *p, uint64_t call)
          p->idle_since = 0;
          __atomic_store_n(&p->armed, true, __ATOMIC_RELEASE);
          plog(p, "presents in a row (%.2f ms between calls on average, %d of the last %d right behind another): "
-              "they are deferred from here on", avg, tiny, NHIST - 1);
+              "they are deferred from here on", per, tiny, NHIST - 1);
       }
    }
    pthread_mutex_unlock(&p->m);
@@ -1382,7 +1534,8 @@ xpace_present(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
       plog(p, "stall over: a present call again after %.1f s", (double)(call - was) / 1e9);
    struct psw *s = pi->swapchainCount == 1 ? psw_of(p, pi->pSwapchains[0]) : NULL;
    struct pjob j = { .s = s, .call = call };
-   bool unknown = !s || s->sticky || pi->waitSemaphoreCount > 16 || pi->pImageIndices[0] >= s->n;
+   const bool sticky = s && __atomic_load_n(&s->sticky, __ATOMIC_RELAXED);
+   bool unknown = !s || sticky || pi->waitSemaphoreCount > 16 || pi->pImageIndices[0] >= s->n;
    for (const VkBaseInStructure *e = pi->pNext; e && !unknown; e = e->pNext) {
       switch (e->sType) {
       case VK_STRUCTURE_TYPE_PRESENT_ID_KHR: {
@@ -1428,7 +1581,7 @@ xpace_present(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
    }
    if (unknown) {
       static bool said;
-      if (!said && s && !s->sticky) {
+      if (!said && s && !sticky) {
          said = true;
          plog(p, "a present the layer does not defer (%u swap chains, pNext %d): passed through",
               pi->swapchainCount, pi->pNext ? ((const VkBaseInStructure *)pi->pNext)->sType : 0);
@@ -1441,12 +1594,16 @@ xpace_present(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
    j.qh = queue;
    pthread_mutex_lock(&p->m);
    /* the image's fence is free once the watcher saw its last use signalled (the image was presented and acquired
-    * again since, so this is a formality); a full ring waits for the presenter */
+    * again since, so this is a formality unless the GPU stalls); a full ring waits for the presenter. A fence that
+    * failed is never free: this present passes through, as the next ones do */
    __atomic_add_fetch(&p->in_room, 1, __ATOMIC_RELAXED);
-   while (!p->quit && (s->busy[idx] || p->tail - (p->head < p->watch ? p->head : p->watch) >= NJOB))
+   while (!p->quit && !s->sticky && (s->busy[idx] || p->tail - (p->head < p->watch ? p->head : p->watch) >= NJOB))
       pthread_cond_wait(&p->cv, &p->m);
    __atomic_sub_fetch(&p->in_room, 1, __ATOMIC_RELAXED);
+   const bool through = s->sticky;
    pthread_mutex_unlock(&p->m);
+   if (through)
+      return present_through(p, queue, pi);
    VkPipelineStageFlags stages[16];
    for (uint32_t i = 0; i < pi->waitSemaphoreCount; i++)
       stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
@@ -1880,9 +2037,13 @@ xpace_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa)
    const char *fl = getenv("VKD3D_SWAPCHAIN_LATENCY_FRAMES");
    const long flv = fl ? strtol(fl, NULL, 0) : 0;
    p->lat_floor = flv >= 1 && flv <= 16 ? (unsigned)flv : 3;
+   const char *gl = getenv("GAMESCOPE_LIMITER_FILE");
+   p->lim.fd = gl && *gl ? open(gl, O_RDONLY | O_CLOEXEC) : -1;
    if (!p->QueueSubmit || !p->QueuePresentKHR || !p->AcquireNextImageKHR || !p->CreateSwapchainKHR ||
        !p->DestroySwapchainKHR || !p->GetSwapchainImagesKHR || !p->WaitForFences || !p->ResetFences) {
       plog(p, "no swap chain on this device: no pacing");
+      if (p->lim.fd >= 0)
+         close(p->lim.fd);
       if (p->log)
          fclose(p->log);
       free(p);
@@ -1906,6 +2067,8 @@ xpace_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa)
    if (!ok) {
       pthread_condattr_destroy(&ca);
       plog(p, "no threads: no pacing");
+      if (p->lim.fd >= 0)
+         close(p->lim.fd);
       if (p->log)
          fclose(p->log);
       free(p);
@@ -2008,6 +2171,8 @@ xpace_destroy(struct xpace *p)
         "cut; held back: acquire %.0f ms, present %.0f ms%s", p->release ? "" : " off, due",
         p->release ? c->rel_acq : c->due_acq, p->release ? c->rel_pw : c->due_pw, c->rel_extra, c->rel_img, c->cut,
         c->acq, c->blk, due);
+   if (p->lim.fd >= 0)
+      close(p->lim.fd);
    if (p->log)
       fclose(p->log);
    if (p->gpu.on) {

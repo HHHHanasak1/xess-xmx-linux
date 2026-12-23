@@ -2,7 +2,8 @@
 # install-sandbox.sh - runs the package's install scripts in a sandbox and checks what they do: install.sh (patched,
 # stock, the retired perf mode, the choice by GPU, again, as the watcher), tools/switch-driver.sh,
 # tools/session-check.sh and its copy outside the package,
-# enable.sh / disable.sh / xmx-launch.sh, xmx-stock.sh, tools/fsr-fg.sh and uninstall.sh; then install.sh with paths
+# enable.sh / disable.sh / xmx-launch.sh, xmx-stock.sh, tools/fsr-fg.sh and uninstall.sh, the watcher and fsr-fg.sh also
+# on a full disk; then install.sh with paths
 # that systemd's files treat specially, and tools/get-igc.sh against made-up GitHub releases.
 # The sandbox is a temporary folder with a made-up HOME, a Steam tree (two libraries, three Protons, prefixes as Proton
 # Experimental, proton-cachyos and Proton 11.0 leave them, two games) and a package made of this tree's scripts plus
@@ -109,6 +110,18 @@ for c in curl pgrep; do printf '#!/bin/sh\necho "%s $*" >> "%s"\nexit 1\n' "$c" 
 chmod +x "$S/bin"/*
 export PATH="$S/bin:$PATH"
 : > "$CALLS"
+full_disk() { # <on|off>: with "on", cp writes the first bytes of the file and fails
+  rm -f "$S/bin/cp"
+  [ "$1" = on ] || return 0
+  cat > "$S/bin/cp" <<'EOF'
+#!/bin/bash
+args=("$@"); to=${args[-1]}
+head -c 5 "${args[-2]}" > "$to"
+echo "cp: error writing '$to': No space left on device" >&2
+exit 1
+EOF
+  chmod +x "$S/bin/cp"
+}
 
 # ---- Steam: the main library and a second one. Protons: one with its own igdext64.dll, one without (and with the
 # user's own user_settings.py), one in compatibilitytools.d. Prefixes: 111 with a stock igdext64.dll, 222 (second
@@ -265,6 +278,10 @@ ok "switch: says how that one is chosen" has "$O/switch4" "XMX_DRIVER=stock ./in
 # of the package's drivers any more. The next run of install.sh removes it (4)
 mkdir -p "$PKG/lib/mesa-perf-26.3.2"
 driver "$PKG/lib/mesa-perf-26.3.2/libvulkan_intel.so" "Mesa 26.3.2 xess-xmx-perf vkd3d|DXVK cmk2-c1"
+# and a link under such a name, to a folder of the user's own
+mkdir "$S/own-build" && echo "the user's build log" > "$S/own-build/build.log"
+driver "$S/own-build/libvulkan_intel.so" "Mesa 26.3.1 xess-xmx-perf"
+ln -s "$S/own-build" "$PKG/lib/mesa-perf-26.3.1"
 ok "switch: list, next to a perf driver an older release left" run "$O/list2" bash "$PKG/tools/switch-driver.sh"
 no "switch: that driver is not listed" grep -q perf "$O/list2"
 no "switch: nor chosen" run "$O/switch5" bash "$PKG/tools/switch-driver.sh" perf
@@ -282,6 +299,8 @@ ok "stock: what the session check tests" is "$PKG/run/session-driver" stock
 ok "stock: the driver check tested the unpatched driver" has "$HOME/.cache/xess-xmx/driver-status" "$PKG/lib/mesa-stock-26.3.2/libvulkan_intel.so"
 ok "stock: the perf driver an older release left is gone" test ! -e "$PKG/lib/mesa-perf-26.3.2"
 ok "stock: and said so" has "$O/install3" "lib/mesa-perf-26.3.2 (perf mode was retired)"
+ok "stock: a link under such a name goes, the files it leads to stay" \
+  test ! -L "$PKG/lib/mesa-perf-26.3.1" -a -f "$S/own-build/libvulkan_intel.so" -a -f "$S/own-build/build.log"
 ok "stock: the other drivers stay" test -f "$PKG/lib/mesa-stock-26.3.2/libvulkan_intel.so" -a -f "$PKG/lib/mesa-26.3.2/libvulkan_intel.so"
 
 # ---- 4b. the retired perf mode: XMX_DRIVER=perf, the choice of it that an older release kept, and a session still
@@ -341,8 +360,10 @@ ok "by GPU, none of the layer's GPUs: patched" test "$(auto none none)" = patche
 mv "$PKG/lib/mesa-stock-26.3.2" "$S/stock.away"
 ok "by GPU, Xe3, a package without the unpatched driver (the perf driver left): patched" \
   test "$(auto xe3-nostock xe3)" = patched
+mkdir "$PKG/lib/mesa-perf-26.3.2" && touch "$PKG/lib/mesa-perf-26.3.2/libvulkan_intel.so"
 no "stock mode without that driver is refused" run "$O/stock3" env XMX_DRIVER=stock bash "$PKG/install.sh"
 no "so is XMX_DRIVER=perf" run "$O/perf4" env XMX_DRIVER=perf bash "$PKG/install.sh"
+ok "... and nothing is removed then" test -f "$PKG/lib/mesa-perf-26.3.2/libvulkan_intel.so"
 mv "$S/stock.away" "$PKG/lib/mesa-stock-26.3.2"
 # a mode chosen once stays: patched chosen on Xe3 is not replaced by that GPU's default
 ok "install.sh, patched chosen on Xe3" \
@@ -497,6 +518,28 @@ ok "watcher, waiting: the folder marked as the package's" test -f "$P666/$FAUX/$
 ok "watcher, waiting: ControlLib.dll in" cmp "$PKG/ControlLib.dll" "$P666/drive_c/windows/system32/ControlLib.dll"
 ok "watcher, waiting: shim in system32 of the new prefix" cmp "$PKG/igdext64.dll" "$P666/$S32/igdext64.dll"
 
+# a full disk while the watcher runs, after another Proton update and with another new prefix: what a copy was to
+# replace stays, however often the watcher comes by, and no half file is left; with room again everything goes in
+P1000="$ST/steamapps/compatdata/1000/pfx"
+for t in "$ST" "$S/ref/Steam"; do
+  echo "stock igdext of Proton 10, updated twice" > "$t/steamapps/common/Proton 10.0/$IGD/igdext64.dll"
+  wine_inf "$t/steamapps/compatdata/1000/pfx"
+done
+full_disk on
+ok "install.sh as the watcher, the disk full" run "$O/full" env XMX_NO_ENV=1 XMX_WAIT_PREFIX=4 bash "$PKG/install.sh"
+full_disk off
+ok "full disk: cp failed" has "$O/full" "No space left on device"
+ok "full disk: Proton 10's new file stays" is "$P10/$IGD/igdext64.dll" "stock igdext of Proton 10, updated twice"
+ok "full disk: the original kept before stays" is "$P10/$IGD/igdext64.dll.stock" "stock igdext of Proton 10, updated"
+ok "full disk: no half file in the new prefix" \
+  test ! -e "$P1000/$FAUX/igdext64.dll" -a ! -e "$P1000/$S32/igdext64.dll" -a ! -e "$P1000/$S32/ControlLib.dll"
+ok "full disk: nor anywhere else" test -z "$(find "$ST" "$L2" -name '*.xmx-new')"
+ok "install.sh as the watcher, room again" run "$O/full2" env XMX_NO_ENV=1 XMX_WAIT_PREFIX=1 bash "$PKG/install.sh"
+ok "room again: shim in Proton 10" cmp "$PKG/igdext64.dll" "$P10/$IGD/igdext64.dll"
+ok "room again: the new original kept" is "$P10/$IGD/igdext64.dll.stock" "stock igdext of Proton 10, updated twice"
+ok "room again: shim in the new prefix" cmp "$PKG/igdext64.dll" "$P1000/$FAUX/igdext64.dll"
+ok "room again: ControlLib.dll in the new prefix" cmp "$PKG/ControlLib.dll" "$P1000/$S32/ControlLib.dll"
+
 # ---- 7. per game: enable.sh, xmx-launch.sh, disable.sh, on a prefix of another launcher
 OTHER="$S/other/pfx"; CONF="$S/other/launch.conf"; mkdir -p "$OTHER/drive_c/windows/system32"
 echo "# the user's own line" > "$CONF"
@@ -504,6 +547,8 @@ mkdir "$OTHER/drive_c/igdext_kernels"
 echo failed > "$OTHER/drive_c/igdext_kernels/compile_failed.txt"
 echo "-1 0123456789abcdef heap" > "$OTHER/drive_c/igdext_kernels/compile_failed_heap.txt"
 ok "enable.sh" run "$O/enable" env XMX_PREFIX="$OTHER" XMX_CONF="$CONF" XMX_GAME=game.exe bash "$PKG/enable.sh"
+ok "enable.sh again (its own shim is no original to keep: disable.sh below)" \
+  run "$O/enable1b" env XMX_PREFIX="$OTHER" XMX_CONF="$CONF" bash "$PKG/enable.sh"
 ok "enable: both failed-compile markers gone" test -z "$(ls "$OTHER/drive_c/igdext_kernels")"
 ok "enable: shim in" cmp "$PKG/igdext64.dll" "$OTHER/$FAUX/igdext64.dll"
 ok "enable: ControlLib.dll in" cmp "$PKG/ControlLib.dll" "$OTHER/drive_c/windows/system32/ControlLib.dll"
@@ -565,6 +610,14 @@ ok "xmx-stock.sh without a system driver: the game still starts" run "$O/stock3"
 ok "stock wrapper: started unchanged" line "$O/stock3" started
 
 # ---- 9. fsr-fg.sh: by app id, and by a folder whose name has pattern characters
+full_disk on
+run "$O/fsr0" bash "$PKG/tools/fsr-fg.sh" all 222
+full_disk off
+ok "fsr-fg, the disk full: the game's own files stay" \
+  is "$L2/steamapps/common/Game Two/bin/amd_fidelityfx_framegeneration_dx12.dll" "the game's frame generation"
+ok "fsr-fg, the disk full: says so" has "$O/fsr0" "bin/amd_fidelityfx_framegeneration_dx12.dll stays"
+ok "fsr-fg, the disk full: no half file" \
+  test -z "$(find "$L2/steamapps/common/Game Two" -name '*.dll*' ! -name 'amd_fidelityfx_*_dx12.dll')"
 for g in 222 "$L2/steamapps/common/Game [3] x*y"; do
   case "$g" in 222) G="$L2/steamapps/common/Game Two" ;; *) G=$g ;; esac
   n=${G##*/}
@@ -585,12 +638,14 @@ ok "fsr-fg: usage to its last line" has "$O/fsr4" 'uninstall.sh runs "off" for e
 # the other game stays switched: uninstall.sh has to put it back
 
 # ---- 10. uninstall.sh: the libraries as if the package had never been there
+chmod a-w "$P10/$IGD/igdext64.dll"   # as Proton does with its own files at its first start after an update
 ok "uninstall.sh" run "$O/uninstall" bash "$PKG/uninstall.sh"
 ok "uninstall: environment file gone" test ! -e "$ENVF"
 ok "uninstall: units gone" test -z "$(ls "$UNITS" 2>/dev/null)"
 ok "uninstall: session check copy gone" test ! -e "$HOME/.config/xess-xmx"
 ok "uninstall: session variables dropped" grep -q "^systemctl --user unset-environment VK_DRIVER_FILES " "$CALLS"
-for id in 333 444 666; do
+ok "uninstall: Proton 10 has its own file back, though the shim was read-only" is "$P10/$IGD/igdext64.dll" "stock igdext of Proton 10, updated twice"
+for id in 333 444 666 1000; do
   p="$ST/steamapps/compatdata/$id/pfx"
   ok "uninstall: the folder made in prefix $id gone, Wine's drivers there" test ! -e "$p/$FAUX" -a -f "$p/$WINEINF/winebus.inf"
 done

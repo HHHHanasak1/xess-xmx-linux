@@ -738,8 +738,8 @@ def vkd3d_extensions(s):
 
 def anv_queues(s):
     """ANV_QUEUE_OVERRIDE=gc=4 while the package's driver or layer is on: four graphics queues from Mesa's Intel driver
-    instead of two, so that vkd3d-proton gives each D3D12 direct queue a Vulkan queue of its own. XeSS frame
-    generation creates a direct queue of its own; on two graphics queues it shares a Vulkan queue with the game's,
+    instead of one, so that vkd3d-proton gives each D3D12 direct queue a Vulkan queue of its own. XeSS frame
+    generation creates a direct queue of its own; on one graphics queue it shares the Vulkan queue with the game's,
     and vkd3d-proton then submits the game's command lists one at a time, each after the previous one has completed
     (its staggered submissions, meant for FSR 3 frame generation on drivers with one graphics queue): the render
     engine idles about 1 ms per Present. Cyberpunk 2077 at 4x on an Arc B390 at 35 W: 162.8 -> 174.5 fps.
@@ -801,9 +801,12 @@ def pacing(s, route, game="", found=None):
     has been shown: with vkd3d-proton's 3 the game then waits for the image the layer holds (Resident Evil 4 at 2x
     paced: 9 % less frame rate with 3, 1 % with 4). The Presents per rendered frame are the frame generation DLL's
     multiplier: FFX_XEFG_MULT, else XESS_FG, else 2.
-    routes "fsr" and "inject", the FSR routes: neither. A larger frame latency only adds latency there, as the frame
-    generation DLL's wait holds the frames (CONTROL Resonant 4x paced: 41.7 ms with 6 in place of 23 ms with 3, at the
-    same cost of the pacing).
+    routes "fsr" and "inject", the FSR routes: four more swap chain images in place of the layer's two
+    (XMX_LAYER_PACE_IMAGES=4): seven in all, as with a game's own XeSS-FG, for which the shim asks for five. With five
+    some games wait for an image the layer holds, and the layer then lets one go early (CONTROL Resonant 4x: a quarter
+    of the images, none with seven). A larger frame latency only adds latency there, as the frame generation DLL's wait
+    holds the frames (CONTROL Resonant 4x paced: 41.7 ms with 6 in place of 23 ms with 3, at the same cost of the
+    pacing).
     All of it only where the package's layer is on (stock mode, xmx-stock.sh): the patched driver alone
     (patched mode) has no pacing, and there IGDEXT_XELL_GPU and the frame latency above stay as the shim has them.
     The hook's log says what this run set, and for which route."""
@@ -828,6 +831,8 @@ def pacing(s, route, game="", found=None):
             presents = min(max(atoi(env.get("FFX_XEFG_MULT") or env.get("XESS_FG") or "2"), 2), 8)
             SETTINGS[LATENCY[1]] = str(presents + 2)
             chosen.append("%s=%d" % (LATENCY[1], presents + 2))
+        if route in ("fsr", "inject"):
+            default("XMX_LAYER_PACE_IMAGES", "4")
     if chosen:
         say("pacing by the route (%s): %s" % (
             {"own": "a game's own XeSS-FG" if xefg else "the game's own frame generation", "fsr": "FSR on XeSS",

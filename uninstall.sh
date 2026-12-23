@@ -20,7 +20,9 @@ LIBS=$(steam_libraries "$STEAM")   # every library root (SD card, second disk)
 n=0
 restore_shim() { # <igdext64.dll path>
   local f=$1
-  [ -f "$f" ] && [ -w "$f" ] || return
+  rm -f "$f.xmx-new" "$f.stock.xmx-new"   # of an install.sh that was killed in the middle of a copy
+  # (the folder: Proton makes its own files read-only at its first start after an update)
+  [ -f "$f" ] && [ -w "${f%/*}" ] || return
   if [ -f "$f.stock" ]; then mv -f "$f.stock" "$f" && n=$((n + 1)); elif xmx_is_shim "$f"; then rm -f "$f" && n=$((n + 1)); fi
 }
 remove_hook() { # <Proton folder>: the XESS hook; the user's own Proton settings back under their name
@@ -50,7 +52,7 @@ while IFS= read -r lib; do
   for d in "$lib"/steamapps/common/Proton*/; do remove_hook "${d%/}"; done
   rm -rf "$lib"/steamapps/compatdata/*/pfx/drive_c/igdext_kernels
   for c in "$lib"/steamapps/compatdata/*/pfx/drive_c/windows/system32/ControlLib.dll; do
-    [ -f "$c" ] && xmx_is_controllib "$c" && rm -f "$c"
+    [ -f "$c" ] && xmx_is_controllib "$c" && rm -f "$c" "$c.xmx-new"
   done
   # one walk over the game folders for both: files a killed XESS=latest / FSR_FG=xess run left as links into this
   # package or one in another folder (tools/proton-hook.py), and the markers of games switched with tools/fsr-fg.sh on

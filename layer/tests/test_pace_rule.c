@@ -15,7 +15,15 @@
  *     have been there; an acquire waiting while an image is held made (the default): the oldest image of that swap
  *     chain only, XMX_LAYER_PACE_RELEASE_ALL=1 every one; a stall line once, with what waits where;
  *  6. the GPU figures: xe's and i915's fdinfo read, the DRM clients found (one file each) in made-up /proc files, the
- *     busy share between two samples, the idle time while held back, the sampler thread started and stopped.
+ *     busy share between two samples, the idle time while held back, the sampler thread started and stopped;
+ *  7. the time between images (image_time), which the images are spaced by: that of the rendered frames at 2x, 3x and
+ *     4x where a frame's images come at once; the same after one gap of 150 ms, with every hold as before it; a faster
+ *     frame rate followed within 12 images, a slower one within 30; even images with a gap of 1.6 s are not taken for
+ *     frame generation's, neither by the rule nor by the calls;
+ *  8. a game that waits for the held images itself (pace_step): back at its frame rate within half a second after one
+ *     frame of 400 ms and after half a second at half the rate, at 2x, 3x and 4x;
+ *  9. SteamOS's frame limit: its file read (limit_floor); faster images go out at the display's rate, whatever the
+ *     wake-ups are late by, slower ones at once (limit_slot).
  * It prints what it found and returns 1 on a failure. */
 #include "../src/pace.c"
 #include <sys/stat.h>
@@ -170,6 +178,58 @@ gi915(const char *name, uint64_t id, uint64_t render_ns)
             "drm-engine-capacity-video:\t2\ndrm-engine-video-enhance:\t0 ns\n", (unsigned long long)id,
             (unsigned long long)render_ns);
    gfile(name, t);
+}
+
+/* ---- part 7: n rendered frames of `frame` ns, their x images made 0.3 ms apart; the times between images and the
+ * holds they give ---- */
+struct seen { double lo, hi, hold; unsigned cuts; };
+static uint64_t
+fg_frames(struct xpace *p, uint64_t t, unsigned n, unsigned x, uint64_t frame, struct seen *w)
+{
+   *w = (struct seen){ .lo = 1e9 };
+   for (unsigned i = 0; i < n * x; i++) {
+      const uint64_t r = t + i / x * frame + i % x * 300000ull;
+      feed(p, r);
+      bool cut;
+      p->last_out = pace_target(p, p->last_out, r, true, &cut);
+      const double hold = (double)(p->last_out - r) / 1e6;
+      w->lo = p->T < w->lo ? p->T : w->lo;
+      w->hi = p->T > w->hi ? p->T : w->hi;
+      w->hold = hold > w->hold ? hold : w->hold;
+      w->cuts += cut;
+   }
+   return t + n * frame;
+}
+
+/* ---- part 8 of the list above: a game whose GPU needs `frame` ns for a frame of x images, and `slow` times that for n
+ * frames in a row; a frame begins when the images of two frames before it are on the screen, 3 ms after they went out.
+ * How long after the slow ones, ms, 12 images in a row come at its rate again ---- */
+static double
+back_after(unsigned x, uint64_t frame, unsigned slow, unsigned n)
+{
+   struct xpace *p = make(0);
+   uint64_t shown[16] = { 0 }, outs[12] = { 0 }, start = 0, done = 1000 * MS, to = 0;
+   const unsigned from = 300;
+   double back = -1;
+   for (unsigned i = 2; back < 0 && i < 3000; i++) {
+      for (unsigned k = 0; k < x; k++)
+         start = shown[((i - 2) * x + k) % 16] > start ? shown[((i - 2) * x + k) % 16] : start;
+      done = (start > done ? start : done) + (i >= from && i < from + n ? slow : 1) * frame;
+      to = i == from + n - 1 ? done : to;
+      for (unsigned k = 0; k < x; k++) {
+         const unsigned m = i * x + k;
+         const uint64_t r = done + k * 300000ull;
+         bool cut;
+         feed(p, r);
+         const uint64_t out = p->active ? pace_target(p, p->last_out, r, true, &cut) : r;
+         if (back < 0 && to && outs[m % 12] >= to && out - outs[m % 12] < 12 * frame / x * 105 / 100)
+            back = (double)(outs[m % 12] - to) / 1e6;
+         p->last_out = outs[m % 12] = out;
+         shown[m % 16] = out + 3 * MS;
+      }
+   }
+   free(p);
+   return back;
 }
 
 int
@@ -536,6 +596,85 @@ main(void)
       remove(path8);
    }
    remove(groot);
+   /* 7a: 7 ms between images at 2x, 3x and 4x; then one gap of 150 ms; then 6 ms, then 8 */
+   for (unsigned x = 2; x <= 4; x++) {
+      struct seen w, g, f;
+      p = make(0);
+      t = fg_frames(p, 1000 * MS, 30, x, x * 7 * MS, &w);
+      t = fg_frames(p, t, 60, x, x * 7 * MS, &w);
+      CHECK(p->active && w.lo > 6.999 && w.hi < 7.001 && !w.cuts, "7a, %ux: %.3f to %.3f ms between images (7), %u "
+            "holds cut", x, w.lo, w.hi, w.cuts);
+      t = fg_frames(p, t + 150 * MS, 60, x, x * 7 * MS, &g);
+      CHECK(p->active && g.lo > 6.999 && g.hi < 7.001 && g.hold < w.hold + 0.001 && !g.cuts,
+            "7a, %ux, after a gap of 150 ms: %.3f to %.3f ms between images (7), longest hold %.2f ms (%.2f before), "
+            "%u holds cut", x, g.lo, g.hi, g.hold, w.hold, g.cuts);
+      t = fg_frames(p, t, 12 / x + 1, x, x * 6 * MS, &f);
+      const double fast = p->T;
+      t = fg_frames(p, t, 30 / x + 1, x, x * 8 * MS, &f);
+      const double slow = p->T;
+      CHECK(fast > 5.999 && fast < 6.001 && slow > 7.999 && slow < 8.001,
+            "7a, %ux: %.3f ms between images after a change to 6 ms, %.3f after one to 8", x, fast, slow);
+      printf("test_pace_rule: %ux, a frame's images at once: %.2f ms between images, longest hold %.2f ms; after a gap "
+             "of 150 ms %.2f to %.2f ms, longest hold %.2f ms\n", x, w.hi, w.hold, g.lo, g.hi, g.hold);
+      free(p);
+   }
+   /* 7b: even images, 7 ms apart, a gap of 1.6 s every 100 images; the same as calls */
+   p = make(0);
+   struct xpace *c = make(0);
+   c->armed = false;
+   unsigned on = 0, armed = 0;
+   t = 1000 * MS;
+   for (i = 0; i < 1000; i++) {
+      t += i % 100 == 99 ? 1600 * MS : 7 * MS;
+      feed(p, t);
+      on += p->active;
+      armed += arm(c, t);
+   }
+   printf("test_pace_rule: even images with gaps of 1.6 s: %u of 1000 paced, %u calls deferred\n", on, armed);
+   CHECK(!on && !armed, "7b: even images taken for frame generation's: %u paced, %u calls deferred", on, armed);
+   free(p);
+   free(c);
+   /* 8 */
+   for (unsigned x = 2; x <= 4; x++) {
+      const double hitch = back_after(x, x * 7 * MS, 400 / (x * 7), 1), half = back_after(x, x * 7 * MS, 2, 500 / (x * 14));
+      printf("test_pace_rule: %ux, a game that waits for held images: back at its rate %.0f ms after a frame of 400 ms, "
+             "%.0f ms after half a second at half the rate\n", x, hitch, half);
+      CHECK(hitch >= 0 && hitch < 500 && half >= 0 && half < 500, "8, %ux: back after %.0f and %.0f ms", x, hitch, half);
+   }
+   /* 9 */
+   {
+      char name[] = "/tmp/test_pace_rule-XXXXXX";
+      struct limit l = { .fd = mkstemp(name), .refresh = 6944444 };
+      uint32_t on = 1;
+      t = 1000 * MS;
+      l.refresh_at = t;   /* the display's rate as if just read */
+      CHECK(l.fd >= 0 && pwrite(l.fd, &on, sizeof(on), 0) == sizeof(on) && limit_floor(&l, t) == 6909280,
+            "9: the limit on: %.4f ms", l.floor / 1e6);
+      on = 0;
+      CHECK(pwrite(l.fd, &on, sizeof(on), 0) == sizeof(on) && limit_floor(&l, t + 100 * MS) == 6909280 &&
+            limit_floor(&l, t + 300 * MS) == 0, "9: the limit off: %.4f ms", l.floor / 1e6);
+      close(l.fd);
+      remove(name);
+      p = make(0);
+      p->floor = 6909280;
+      uint64_t out = t;
+      for (i = 0; i < 1000; i++) {
+         /* made as soon as the one before is out; the wake-up up to 0.9 ms late */
+         const uint64_t slot = limit_slot(p, out + 10000);
+         out = (slot > out + 10000 ? slot : out + 10000) + i % 10 * 100000ull;
+      }
+      const double each = (double)(out - t) / 1000 / 1e6;
+      CHECK(each > 6.90 && each < 6.92, "9: faster images go out every %.3f ms (6.909)", each);
+      unsigned waits = 0;
+      for (i = 0; i < 1000; i++) {
+         out += 7500000;
+         waits += limit_slot(p, out) > out;
+      }
+      CHECK(!waits, "9: %u of 1000 slower images wait", waits);
+      printf("test_pace_rule: SteamOS's frame limit at 144 Hz: faster images every %.3f ms, %u of 1000 slower ones wait\n",
+             each, waits);
+      free(p);
+   }
    printf("test_pace_rule: %s\n", fails ? "FAILED" : "ok");
    return fails ? 1 : 0;
 }

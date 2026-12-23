@@ -6,8 +6,8 @@
  *     every present there carries a present fence, and by turns a present id, or a present id 2 with a present
  *     timing, and a present mode: each arrives as it was given;
  *     a present with a structure the layer does not know passes through, in its place in the order;
- *  3. even intervals again: after 5 s the presents are back on the caller's thread, the order kept across the change
- *     (later by the rule's hold where part 2 turned the pacing off and on again: a busy machine wakes threads late).
+ *  3. even intervals again, until the presents are back on the caller's thread: 5 s after the rule went off, the order
+ *     kept across the change (a busy machine wakes threads late, which can turn the rule on again: 20 s at most).
  * No release all along (the layer's last log line): every acquire finds an image, and present ids without present
  * waits say nothing about a frame latency.
  * It prints what it found and returns 1 on a failure. The spacing of part 2 is checked with a wide margin (a loaded
@@ -350,17 +350,21 @@ main(int argc, char **argv)
       t += 28 * MS;
       sleep_until(t);
    }
-   /* 3: 1400 presents 5 ms apart */
-   for (int i = 0; i < 1400; i++) {
+   /* 3: presents 5 ms apart, until the last 100 were made on the caller's thread */
+   int n3 = 0;
+   for (int back = 0; back < 100 && n3 < 4000; n3++) {
       present(t, PLAIN);
       t += 5 * MS;
       sleep_until(t);
+      pthread_mutex_lock(&mm);
+      back = nlog == (int)seq && plog[nlog - 1].app_thread ? back + 1 : 0;
+      pthread_mutex_unlock(&mm);
    }
    CHECK(destroy != NULL, "destroy");
    destroy(DEV, SWAP, NULL);
    xpace_destroy(P);
 
-   const int n = nlog, total = 300 + frames * 4 + 1400;
+   const int n = nlog, total = 300 + frames * 4 + n3;
    CHECK(n == total, "%d presents reached the driver, %d were made", n, total);
    /* the order, and what each present carried */
    int bad_order = 0, bad_struct = 0, first_deferred = -1, last_deferred = -1, odd_at = -1;
@@ -394,25 +398,27 @@ main(int argc, char **argv)
           bad_struct, first_deferred, last_deferred, 300, 300 + frames * 4 - 1, odd_at);
    CHECK(!bad_order, "the presents' order");
    CHECK(!bad_struct, "the presents' structures");
-   /* deferred soon after frame generation began (48 calls and 8 checks), and for 5 s (1000 presents) at most and
-    * 4 s at least after it ended; where the rule went off and on again in part 2, the hold it then has (the log's
-    * "off from now on after <s> s without") comes on top */
-   double hold = 0;
+   /* deferred soon after frame generation began (48 calls and 8 checks), and until 5 s after the rule went off for the
+    * last time (by the log's times): 700 to 1150 presents after frame generation ended, later only where the rule came
+    * on again */
+   double off = 0, through = 0;
+   bool again = false;
+   char hl[512];
    FILE *hf = fopen(logf, "r");
-   if (hf) {
-      char line[512];
-      while (fgets(line, sizeof(line), hf)) {
-         const char *h = strstr(line, "off from now on after ");
-         if (h)
-            hold = atof(h + strlen("off from now on after "));
-      }
-      fclose(hf);
+   while (hf && fgets(hl, sizeof(hl), hf)) {
+      off = strstr(hl, " pacing off: ") ? atof(hl) : off;
+      through = strstr(hl, " the presents pass through again") ? atof(hl) : through;
+      again |= strstr(hl, "; on again ") != NULL;
    }
-   const int held = (int)(hold * 1000 / 5);   /* part 3's presents in that hold */
-   printf("test_pace: the rule's hold at the end of frame generation %.0f s (%d presents)\n", hold, held);
+   if (hf)
+      fclose(hf);
+   printf("test_pace: the presents pass through again %.2f s after the rule went off%s\n", (through - off) / 1000,
+          again ? " (it had come on again)" : "");
    CHECK(first_deferred >= 300 && first_deferred <= 300 + 80, "deferred from present %d", first_deferred);
-   CHECK(last_deferred >= 300 + frames * 4 + 700 && last_deferred <= 300 + frames * 4 + 1150 + held,
-         "deferred until present %d (hold %.0f s)", last_deferred, hold);
+   CHECK(n3 < 4000 && through > off + 4990 && through < off + 5500, "%d presents after frame generation, the rule off at "
+         "%.0f ms, the presents passed through again at %.0f", n3, off, through);
+   CHECK(last_deferred >= 300 + frames * 4 + 700 && (again || last_deferred <= 300 + frames * 4 + 1150),
+         "deferred until present %d", last_deferred);
    /* the last 100 frames of part 2: on the layer's thread, and apart */
    double gaps[400];
    int ng = 0, on_layer = 0;
