@@ -21,7 +21,9 @@
  *     frame rate followed within 12 images, a slower one within 30; even images with a gap of 1.6 s are not taken for
  *     frame generation's, neither by the rule nor by the calls;
  *  8. a game that waits for the held images itself (pace_step): back at its frame rate within half a second after one
- *     frame of 400 ms and after half a second at half the rate, at 2x, 3x and 4x.
+ *     frame of 400 ms and after half a second at half the rate, at 2x, 3x and 4x;
+ *  9. SteamOS's frame limit: its file read (limit_floor); faster images go out at the display's rate, whatever the
+ *     wake-ups are late by, slower ones at once (limit_slot).
  * It prints what it found and returns 1 on a failure. */
 #include "../src/pace.c"
 #include <sys/stat.h>
@@ -638,6 +640,40 @@ main(void)
       printf("test_pace_rule: %ux, a game that waits for held images: back at its rate %.0f ms after a frame of 400 ms, "
              "%.0f ms after half a second at half the rate\n", x, hitch, half);
       CHECK(hitch >= 0 && hitch < 500 && half >= 0 && half < 500, "8, %ux: back after %.0f and %.0f ms", x, hitch, half);
+   }
+   /* 9 */
+   {
+      char name[] = "/tmp/test_pace_rule-XXXXXX";
+      struct limit l = { .fd = mkstemp(name), .refresh = 6944444 };
+      uint32_t on = 1;
+      t = 1000 * MS;
+      l.refresh_at = t;   /* the display's rate as if just read */
+      CHECK(l.fd >= 0 && pwrite(l.fd, &on, sizeof(on), 0) == sizeof(on) && limit_floor(&l, t) == 6909280,
+            "9: the limit on: %.4f ms", l.floor / 1e6);
+      on = 0;
+      CHECK(pwrite(l.fd, &on, sizeof(on), 0) == sizeof(on) && limit_floor(&l, t + 100 * MS) == 6909280 &&
+            limit_floor(&l, t + 300 * MS) == 0, "9: the limit off: %.4f ms", l.floor / 1e6);
+      close(l.fd);
+      remove(name);
+      p = make(0);
+      p->floor = 6909280;
+      uint64_t out = t;
+      for (i = 0; i < 1000; i++) {
+         /* made as soon as the one before is out; the wake-up up to 0.9 ms late */
+         const uint64_t slot = limit_slot(p, out + 10000);
+         out = (slot > out + 10000 ? slot : out + 10000) + i % 10 * 100000ull;
+      }
+      const double each = (double)(out - t) / 1000 / 1e6;
+      CHECK(each > 6.90 && each < 6.92, "9: faster images go out every %.3f ms (6.909)", each);
+      unsigned waits = 0;
+      for (i = 0; i < 1000; i++) {
+         out += 7500000;
+         waits += limit_slot(p, out) > out;
+      }
+      CHECK(!waits, "9: %u of 1000 slower images wait", waits);
+      printf("test_pace_rule: SteamOS's frame limit at 144 Hz: faster images every %.3f ms, %u of 1000 slower ones wait\n",
+             each, waits);
+      free(p);
    }
    printf("test_pace_rule: %s\n", fails ? "FAILED" : "ok");
    return fails ? 1 : 0;

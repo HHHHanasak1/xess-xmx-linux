@@ -94,6 +94,8 @@
  * XMX_LAYER_PACE_GPU=1: a read took 0.5 to 2.8 ms, up to 380 ms a second, and the GPU idles after a hold rather than
  * in it (est. cost 0.36% where the holds cost 9.2% of the images). The "ab:" lines carry the same for each
  * stretch.
+ * SteamOS's frame limit: while it is on, no image goes out sooner after the one before than the display takes it
+ * (limit_floor).
  * A stall (the log only): where no present has been called for 5 s, a line says once what the layer's threads wait
  * for and how many of the application's threads wait in the layer (acquire, present wait, room in the queue, the
  * queue to empty), so that a game that hangs shows whether it hangs in the layer. */
@@ -108,8 +110,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
+
+#include <drm/drm.h>
 
 #include "pace.h"
 
@@ -222,6 +227,13 @@ struct gpu {
    bool rescan;
 };
 
+/* SteamOS's frame limit, the watcher's (limit_floor) */
+struct limit {
+   int fd;                      /* gamescope's file for it, -1: none */
+   uint64_t at, refresh_at;     /* when the file and the display's rate were last read */
+   uint64_t refresh, floor;     /* ns */
+};
+
 struct xpace {
    uint64_t key;
    VkDevice dev;
@@ -252,6 +264,8 @@ struct xpace {
    uint64_t last_out;
    double held[NSPAN];          /* ms: how long the last images of the pacing were to be held (pace_step) */
    unsigned nheld;              /* ... how many there have been since it came on */
+   uint64_t floor, slot;        /* ns from one image to the next at the least (0: none), from lim; the last one's slot */
+   struct limit lim;
    double K;
    uint64_t ab_ns, ab_from;     /* XMX_LAYER_PACE_AB: the length of a stretch, the start of this one */
    bool ab_off;                 /* ... and whether pacing is held off in it */
@@ -1011,6 +1025,64 @@ classify_rule(struct xpace *p)
            p->active ? "ON" : "off", per, tiny, NHIST - 1, why);
 }
 
+/* ---- SteamOS's frame limit ---- */
+/* the refresh of the display, ns, as DRM has it: the shortest of the active CRTCs (gamescope drives one). 0: not known */
+static uint64_t
+display_refresh(void)
+{
+   uint64_t best = 0;
+   for (int i = 0; i < 4; i++) {
+      char name[24];
+      snprintf(name, sizeof(name), "/dev/dri/card%d", i);
+      const int fd = open(name, O_RDWR | O_CLOEXEC);
+      if (fd < 0)
+         continue;
+      uint32_t id[16];
+      struct drm_mode_card_res res = { .crtc_id_ptr = (uintptr_t)id, .count_crtcs = 16 };
+      const int n = ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) ? 0 : res.count_crtcs < 16 ? (int)res.count_crtcs : 16;
+      for (int k = 0; k < n; k++) {
+         struct drm_mode_crtc c = { .crtc_id = id[k] };
+         if (ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &c) || !c.mode_valid || !c.mode.clock)
+            continue;
+         const uint64_t t = (uint64_t)c.mode.htotal * c.mode.vtotal * 1000000ull / c.mode.clock;   /* clock: kHz */
+         best = t && (!best || t < best) ? t : best;
+      }
+      close(fd);
+   }
+   return best;
+}
+
+/* p->m held, the presenter: an image is about to go out while the limit is on: when it may. The slots follow each other
+ * without the lateness of a wake-up, else the images would come a little slower than the display takes them */
+static uint64_t
+limit_slot(struct xpace *p, uint64_t now)
+{
+   const uint64_t next = p->slot + p->floor;
+   p->slot = now < next + p->floor / 4 ? next : now;
+   return p->slot;
+}
+
+/* While the limit is on (1 in gamescope's file), a game presents in FIFO: gamescope shows its images in turn, and that
+ * holds the game at the display's rate. With variable refresh and the limit at that rate it lets two through in one
+ * refresh now and then where they come evenly, as the pacing hands them over (gamescope 3.17.2, 144 Hz: CONTROL
+ * Resonant made up to 220 images a second, never over 143 without the pacing). So the pacing keeps to the rate itself.
+ * The file is read four times a second, the rate every 2 s. */
+static uint64_t
+limit_floor(struct limit *l, uint64_t now)
+{
+   if (l->at && now - l->at < 250 * MS)
+      return l->floor;
+   l->at = now;
+   uint32_t on = 0;
+   if (l->fd < 0 || pread(l->fd, &on, sizeof(on), 0) != (ssize_t)sizeof(on) || on != 1)
+      return l->floor = l->refresh_at = 0;
+   if (!l->refresh_at || now - l->refresh_at >= 2000 * MS) {
+      l->refresh_at = now;
+      l->refresh = display_refresh();
+   }
+   return l->floor = l->refresh / 1000 * 995;   /* a little less, so that the display's own clock decides */
+}
+
 /* ---- a stall: no present call for 5 s (the log) ---- */
 /* p->m held, the watcher, about once a second: a loading screen, or a game that hangs. Once until the next present
  * call: what the layer's threads wait for, and how many of the application's threads wait in the layer. Flushed at
@@ -1081,6 +1153,7 @@ watcher_main(void *arg)
       }
       VkFence f = j->s->fence[j->idx];
       pthread_mutex_unlock(&p->m);
+      const uint64_t floor = limit_floor(&p->lim, now_ns());
       /* until it signals, however long the GPU takes (another program has it, it is reset): the next present of the
        * image waits for that */
       VkResult r;
@@ -1108,6 +1181,9 @@ watcher_main(void *arg)
             __atomic_store_n(&j->s->sticky, r, __ATOMIC_RELAXED);
          stall_check(p, t);
       }
+      if (!floor != !p->floor)
+         plog(p, "SteamOS's frame limit %s: %.2f ms between images at the least", floor ? "on" : "off", floor / 1e6);
+      p->floor = floor;
       j->ready = t;
       j->watched = true;
       j->s->busy[j->idx] = r != VK_SUCCESS;   /* a fence that failed is not used again */
@@ -1305,6 +1381,14 @@ presenter_main(void *arg)
          /* released before its turn: its time after the last job the release presented, from its ready time */
          bool none;
          plan = pace_target(p, p->rel_plan > p->last_out ? p->rel_plan : p->last_out, j->ready, false, &none);
+      }
+      if (p->floor) {
+         /* the frame limit: released or not */
+         const uint64_t from = limit_slot(p, now_ns());
+         struct timespec ts;
+         abs_ts(&ts, from);
+         while (!p->quit && now_ns() < from && pthread_cond_timedwait(&p->rcv, &p->m, &ts) != ETIMEDOUT)
+            ;
       }
       p->presenting = true;
       pthread_mutex_unlock(&p->m);
@@ -1953,9 +2037,13 @@ xpace_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa)
    const char *fl = getenv("VKD3D_SWAPCHAIN_LATENCY_FRAMES");
    const long flv = fl ? strtol(fl, NULL, 0) : 0;
    p->lat_floor = flv >= 1 && flv <= 16 ? (unsigned)flv : 3;
+   const char *gl = getenv("GAMESCOPE_LIMITER_FILE");
+   p->lim.fd = gl && *gl ? open(gl, O_RDONLY | O_CLOEXEC) : -1;
    if (!p->QueueSubmit || !p->QueuePresentKHR || !p->AcquireNextImageKHR || !p->CreateSwapchainKHR ||
        !p->DestroySwapchainKHR || !p->GetSwapchainImagesKHR || !p->WaitForFences || !p->ResetFences) {
       plog(p, "no swap chain on this device: no pacing");
+      if (p->lim.fd >= 0)
+         close(p->lim.fd);
       if (p->log)
          fclose(p->log);
       free(p);
@@ -1979,6 +2067,8 @@ xpace_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa)
    if (!ok) {
       pthread_condattr_destroy(&ca);
       plog(p, "no threads: no pacing");
+      if (p->lim.fd >= 0)
+         close(p->lim.fd);
       if (p->log)
          fclose(p->log);
       free(p);
@@ -2081,6 +2171,8 @@ xpace_destroy(struct xpace *p)
         "cut; held back: acquire %.0f ms, present %.0f ms%s", p->release ? "" : " off, due",
         p->release ? c->rel_acq : c->due_acq, p->release ? c->rel_pw : c->due_pw, c->rel_extra, c->rel_img, c->cut,
         c->acq, c->blk, due);
+   if (p->lim.fd >= 0)
+      close(p->lim.fd);
    if (p->log)
       fclose(p->log);
    if (p->gpu.on) {
