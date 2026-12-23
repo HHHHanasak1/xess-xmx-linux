@@ -17,8 +17,9 @@
  *  - the presenter thread presents them in order. While at least a fifth of the last 48 images became ready right
  *    behind another one (less than 0.4 of the time between images: image_time), an image goes out at
  *    max(ready, previous present + K * that time), whatever its place in a rendered frame: frame generation's
- *    images come out at their own rate. Holds are bounded (four of those times + 2 ms, 60 ms). Otherwise each
- *    image is presented as soon as it is dequeued (no wait for the GPU).
+ *    images come out at their own rate. Holds are bounded (four of those times + 2 ms, 60 ms), and where the game
+ *    itself waits for the held images, the images follow each other faster (pace_step). Otherwise each image is
+ *    presented as soon as it is dequeued (no wait for the GPU).
  *    The rule comes on after 8 such checks in a row (one per image) and goes off after 24 without. Where pacing
  *    itself evens out when the images become ready (the game waits for the images the layer holds), that turned it
  *    off and on again every second or two (Forza Horizon 6 with FSR_FG=inject: 24 times in 60 s; Wuthering Waves
@@ -249,6 +250,8 @@ struct xpace {
    int cgood;                   /* ... and the checks in a row that found calls in a row */
    uint64_t idle_since;         /* armed: since when the rule has been off (0: it is on) */
    uint64_t last_out;
+   double held[NSPAN];          /* ms: how long the last images of the pacing were to be held (pace_step) */
+   unsigned nheld;              /* ... how many there have been since it came on */
    double K;
    uint64_t ab_ns, ab_from;     /* XMX_LAYER_PACE_AB: the length of a stretch, the start of this one */
    bool ab_off;                 /* ... and whether pacing is held off in it */
@@ -1228,13 +1231,31 @@ present_job(struct xpace *p, struct pjob *j, double *call_ms, double *lockw_ms)
    return r == VK_SUCCESS ? res : r;
 }
 
-/* when an image ready at `ready` goes out after one that went out at `prev`: K of the time between images later, at
- * once (cut) where that is a hold of more than four of those times + 2 ms, or 60 ms */
-static uint64_t
-pace_target(const struct xpace *p, uint64_t prev, uint64_t ready, bool *cut)
+/* from one image to the next, ms: K of the time between images. Where every one of the last NSPAN was to be held for more
+ * than 1 ms, the game waits for the held images itself (its Present for the frame latency): it makes them no faster than
+ * they go out, and by K alone that gets 3 % faster with every NSPAN images. With every NHIST, as image_time was at first,
+ * a game took 5 to 10 s to come back after a drop to half its frame rate, with the GPU idle half the time (Forza Horizon
+ * 6, CONTROL Resonant). So the least of those holds goes within a few images: a quarter of it less, half the time between
+ * images at most */
+static double
+pace_step(const struct xpace *p)
 {
-   const uint64_t target = prev + (uint64_t)(p->K * p->T * 1e6);
+   double least = p->nheld >= NSPAN ? p->held[0] : 0;
+   for (unsigned i = 1; i < NSPAN && least > 1.0; i++)
+      least = p->held[i] < least ? p->held[i] : least;
+   const double less = least > 1.0 ? (least - 1.0) / 4 : 0;
+   return p->K * p->T - (less < 0.5 * p->T ? less : 0.5 * p->T);
+}
+
+/* when an image ready at `ready` goes out after one that went out at `prev`: pace_step later, at once (cut) where that
+ * is a hold of more than four of the times between images + 2 ms, or 60 ms; note: the hold counts for pace_step */
+static uint64_t
+pace_target(struct xpace *p, uint64_t prev, uint64_t ready, bool note, bool *cut)
+{
+   const uint64_t target = prev + (uint64_t)(pace_step(p) * 1e6);
    const double hold = target > ready ? (double)(target - ready) / 1e6 : 0;
+   if (note)
+      p->held[p->nheld++ % NSPAN] = hold;
    *cut = hold > 4.0 * p->T + 2.0 || hold > 60.0;
    return *cut || target < ready ? ready : target;
 }
@@ -1264,7 +1285,7 @@ presenter_main(void *arg)
             /* at the images' own rate */
             paced = true;
             ready = j->ready;
-            target = pace_target(p, p->last_out, ready, &cut);
+            target = pace_target(p, p->last_out, ready, true, &cut);
             const uint64_t t = now_ns();
             if (target > t)
                want_now(p, j, t);   /* the game may wait for this image already */
@@ -1274,6 +1295,8 @@ presenter_main(void *arg)
                ;
          }
          p->holding = false;
+      } else if (!p->active) {
+         p->nheld = 0;
       }
       const bool rel = p->head < p->rel_to;
       if (rel && target > ready) {
@@ -1281,7 +1304,7 @@ presenter_main(void *arg)
       } else if (rel && p->active && j->watched) {
          /* released before its turn: its time after the last job the release presented, from its ready time */
          bool none;
-         plan = pace_target(p, p->rel_plan > p->last_out ? p->rel_plan : p->last_out, j->ready, &none);
+         plan = pace_target(p, p->rel_plan > p->last_out ? p->rel_plan : p->last_out, j->ready, false, &none);
       }
       p->presenting = true;
       pthread_mutex_unlock(&p->m);

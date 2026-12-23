@@ -19,7 +19,9 @@
  *  7. the time between images (image_time), which the images are spaced by: that of the rendered frames at 2x, 3x and
  *     4x where a frame's images come at once; the same after one gap of 150 ms, with every hold as before it; a faster
  *     frame rate followed within 12 images, a slower one within 30; even images with a gap of 1.6 s are not taken for
- *     frame generation's, neither by the rule nor by the calls.
+ *     frame generation's, neither by the rule nor by the calls;
+ *  8. a game that waits for the held images itself (pace_step): back at its frame rate within half a second after one
+ *     frame of 400 ms and after half a second at half the rate, at 2x, 3x and 4x.
  * It prints what it found and returns 1 on a failure. */
 #include "../src/pace.c"
 #include <sys/stat.h>
@@ -187,7 +189,7 @@ fg_frames(struct xpace *p, uint64_t t, unsigned n, unsigned x, uint64_t frame, s
       const uint64_t r = t + i / x * frame + i % x * 300000ull;
       feed(p, r);
       bool cut;
-      p->last_out = pace_target(p, p->last_out, r, &cut);
+      p->last_out = pace_target(p, p->last_out, r, true, &cut);
       const double hold = (double)(p->last_out - r) / 1e6;
       w->lo = p->T < w->lo ? p->T : w->lo;
       w->hi = p->T > w->hi ? p->T : w->hi;
@@ -195,6 +197,37 @@ fg_frames(struct xpace *p, uint64_t t, unsigned n, unsigned x, uint64_t frame, s
       w->cuts += cut;
    }
    return t + n * frame;
+}
+
+/* ---- part 8 of the list above: a game whose GPU needs `frame` ns for a frame of x images, and `slow` times that for n
+ * frames in a row; a frame begins when the images of two frames before it are on the screen, 3 ms after they went out.
+ * How long after the slow ones, ms, 12 images in a row come at its rate again ---- */
+static double
+back_after(unsigned x, uint64_t frame, unsigned slow, unsigned n)
+{
+   struct xpace *p = make(0);
+   uint64_t shown[16] = { 0 }, outs[12] = { 0 }, start = 0, done = 1000 * MS, to = 0;
+   const unsigned from = 300;
+   double back = -1;
+   for (unsigned i = 2; back < 0 && i < 3000; i++) {
+      for (unsigned k = 0; k < x; k++)
+         start = shown[((i - 2) * x + k) % 16] > start ? shown[((i - 2) * x + k) % 16] : start;
+      done = (start > done ? start : done) + (i >= from && i < from + n ? slow : 1) * frame;
+      to = i == from + n - 1 ? done : to;
+      for (unsigned k = 0; k < x; k++) {
+         const unsigned m = i * x + k;
+         const uint64_t r = done + k * 300000ull;
+         bool cut;
+         feed(p, r);
+         const uint64_t out = p->active ? pace_target(p, p->last_out, r, true, &cut) : r;
+         if (back < 0 && to && outs[m % 12] >= to && out - outs[m % 12] < 12 * frame / x * 105 / 100)
+            back = (double)(outs[m % 12] - to) / 1e6;
+         p->last_out = outs[m % 12] = out;
+         shown[m % 16] = out + 3 * MS;
+      }
+   }
+   free(p);
+   return back;
 }
 
 int
@@ -599,6 +632,13 @@ main(void)
    CHECK(!on && !armed, "7b: even images taken for frame generation's: %u paced, %u calls deferred", on, armed);
    free(p);
    free(c);
+   /* 8 */
+   for (unsigned x = 2; x <= 4; x++) {
+      const double hitch = back_after(x, x * 7 * MS, 400 / (x * 7), 1), half = back_after(x, x * 7 * MS, 2, 500 / (x * 14));
+      printf("test_pace_rule: %ux, a game that waits for held images: back at its rate %.0f ms after a frame of 400 ms, "
+             "%.0f ms after half a second at half the rate\n", x, hitch, half);
+      CHECK(hitch >= 0 && hitch < 500 && half >= 0 && half < 500, "8, %ux: back after %.0f and %.0f ms", x, hitch, half);
+   }
    printf("test_pace_rule: %s\n", fails ? "FAILED" : "ok");
    return fails ? 1 : 0;
 }
