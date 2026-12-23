@@ -15,9 +15,9 @@
  *    timing) is queued;
  *  - the watcher thread waits for the fences in order: the time each image became ready (GPU done);
  *  - the presenter thread presents them in order. While at least a fifth of the last 48 images became ready right
- *    behind another one (less than 0.4 of the mean time between images), an image goes out at
- *    max(ready, previous present + K * that mean), whatever its place in a rendered frame: frame generation's
- *    images come out at their own mean rate. Holds are bounded (four mean times + 2 ms, 60 ms). Otherwise each
+ *    behind another one (less than 0.4 of the time between images: image_time), an image goes out at
+ *    max(ready, previous present + K * that time), whatever its place in a rendered frame: frame generation's
+ *    images come out at their own rate. Holds are bounded (four of those times + 2 ms, 60 ms). Otherwise each
  *    image is presented as soon as it is dequeued (no wait for the GPU).
  *    The rule comes on after 8 such checks in a row (one per image) and goes off after 24 without. Where pacing
  *    itself evens out when the images become ready (the game waits for the images the layer holds), that turned it
@@ -117,6 +117,7 @@
 #define MAXIMG 16
 #define NJOB 64
 #define NHIST 48
+#define NSPAN 12                /* images that are whole rendered frames at 2x, 3x and 4x (image_time) */
 #define NPID 32                 /* unfinished presents followed (vkd3d-proton's frame latency is 16 at most) */
 #define MS 1000000ull
 
@@ -239,7 +240,7 @@ struct xpace {
    /* the ready times and what they show */
    uint64_t hist[NHIST];
    unsigned nhist, hpos;
-   double T;                    /* ms: the mean time between the last images */
+   double T;                    /* ms: the time between images (image_time) */
    int good, inrow;             /* checks in a row with images in a row; how many of the last ones were */
    bool active;
    bool armed;                  /* the presents are deferred; false: they pass through and only their calls count */
@@ -900,6 +901,26 @@ stretch_cost(struct xpace *p, double s, char *out, size_t n)
 }
 
 /* ---- what the ready times show: images in a row ---- */
+/* The time between images, ms, from the times r of the last NHIST ones, oldest first: what NSPAN images in a row took,
+ * for each of them; the median over the window, or the last NSPAN where they came faster. One long gap (a hitch, a
+ * loading screen) does not change it. In the mean over the window it stayed for 48 images: they were held longer (4x,
+ * after a gap of 150 ms: 20 ms on average instead of 4), and images at even intervals passed for frame generation's */
+static double
+image_time(const uint64_t *r)
+{
+   const unsigned n = NHIST - NSPAN;
+   uint64_t s[NHIST - NSPAN];   /* sorted */
+   for (unsigned i = 0; i < n; i++) {
+      const uint64_t v = r[i + NSPAN] - r[i];
+      unsigned k = i;
+      for (; k && s[k - 1] > v; k--)
+         s[k] = s[k - 1];
+      s[k] = v;
+   }
+   const uint64_t med = s[n / 2], last = r[NHIST - 1] - r[NHIST - 1 - NSPAN];
+   return (double)(last < med ? last : med) / NSPAN / 1e6;
+}
+
 static void classify_rule(struct xpace *p);
 
 /* armed -> not armed: the rule has been off for 5 s (a menu, frame generation turned off). Presents that are queued
@@ -953,12 +974,12 @@ classify_rule(struct xpace *p)
          p->ab_n = 0;
       }
    }
-   const double avg = (double)(r[NHIST - 1] - r[0]) / (NHIST - 1) / 1e6;
+   const double per = image_time(r);
    int tiny = 0;
    for (unsigned i = 1; i < NHIST; i++)
-      tiny += (double)(r[i] - r[i - 1]) / 1e6 < 0.4 * avg;
-   const bool ok = avg >= 2.0 && avg <= 50.0 && tiny * 5 >= (int)(NHIST - 1);
-   p->T = avg;
+      tiny += (double)(r[i] - r[i - 1]) / 1e6 < 0.4 * per;
+   const bool ok = per >= 2.0 && per <= 50.0 && tiny * 5 >= (int)(NHIST - 1);
+   p->T = per;
    p->inrow = tiny;
    p->good = ok ? p->good + 1 : 0;
    p->bad = ok ? 0 : p->bad + 1;
@@ -984,7 +1005,7 @@ classify_rule(struct xpace *p)
       p->off_at = 0;
    if (was != p->active)
       plog(p, "pacing %s: %.2f ms between images on average, %d of the last %d right behind another%s",
-           p->active ? "ON" : "off", avg, tiny, NHIST - 1, why);
+           p->active ? "ON" : "off", per, tiny, NHIST - 1, why);
 }
 
 /* ---- a stall: no present call for 5 s (the log) ---- */
@@ -1207,6 +1228,17 @@ present_job(struct xpace *p, struct pjob *j, double *call_ms, double *lockw_ms)
    return r == VK_SUCCESS ? res : r;
 }
 
+/* when an image ready at `ready` goes out after one that went out at `prev`: K of the time between images later, at
+ * once (cut) where that is a hold of more than four of those times + 2 ms, or 60 ms */
+static uint64_t
+pace_target(const struct xpace *p, uint64_t prev, uint64_t ready, bool *cut)
+{
+   const uint64_t target = prev + (uint64_t)(p->K * p->T * 1e6);
+   const double hold = target > ready ? (double)(target - ready) / 1e6 : 0;
+   *cut = hold > 4.0 * p->T + 2.0 || hold > 60.0;
+   return *cut || target < ready ? ready : target;
+}
+
 static void *
 presenter_main(void *arg)
 {
@@ -1229,15 +1261,10 @@ presenter_main(void *arg)
                 pthread_cond_timedwait(&p->cv, &p->m, &ts) != ETIMEDOUT)
             ;
          if (j->watched && p->active && p->head >= p->rel_to) {
-            /* at the images' own mean rate */
+            /* at the images' own rate */
             paced = true;
             ready = j->ready;
-            const double per = p->T;
-            const uint64_t D = (uint64_t)(p->K * per * 1e6);
-            target = p->last_out + D > ready ? p->last_out + D : ready;
-            const double hold = (double)(target - ready) / 1e6;
-            if (hold > 4.0 * per + 2.0 || hold > 60.0)
-               target = ready, cut = true;
+            target = pace_target(p, p->last_out, ready, &cut);
             const uint64_t t = now_ns();
             if (target > t)
                want_now(p, j, t);   /* the game may wait for this image already */
@@ -1253,11 +1280,8 @@ presenter_main(void *arg)
          plan = target;   /* released in its wait for its time */
       } else if (rel && p->active && j->watched) {
          /* released before its turn: its time after the last job the release presented, from its ready time */
-         const uint64_t D = (uint64_t)(p->K * p->T * 1e6), base = p->rel_plan > p->last_out ? p->rel_plan : p->last_out;
-         plan = base + D > j->ready ? base + D : j->ready;
-         const double hold = (double)(plan - j->ready) / 1e6;
-         if (hold > 4.0 * p->T + 2.0 || hold > 60.0)
-            plan = j->ready;
+         bool none;
+         plan = pace_target(p, p->rel_plan > p->last_out ? p->rel_plan : p->last_out, j->ready, &none);
       }
       p->presenting = true;
       pthread_mutex_unlock(&p->m);
@@ -1312,8 +1336,8 @@ presenter_main(void *arg)
 
 /* ---- vkQueuePresentKHR ---- */
 /* Not armed: has the time come? Frame generation shows in the calls already: several presents in a row for each
- * rendered frame (a sixth of the last 48 calls less than half the mean time after the one before, in 8 checks in a
- * row). The rule itself then works on when the images are ready, which the calls do not say. */
+ * rendered frame (a sixth of the last 48 calls less than half the time between calls after the one before, in 8 checks
+ * in a row). The rule itself then works on when the images are ready, which the calls do not say. */
 static bool
 arm(struct xpace *p, uint64_t call)
 {
@@ -1326,12 +1350,14 @@ arm(struct xpace *p, uint64_t call)
    if (p->nchist < NHIST)
       p->nchist++;
    if (p->nchist == NHIST) {
-      /* chpos is the oldest one now */
-      const double avg = (double)(call - p->chist[p->chpos]) / (NHIST - 1) / 1e6;
+      uint64_t r[NHIST];   /* chpos is the oldest one now */
+      for (unsigned i = 0; i < NHIST; i++)
+         r[i] = p->chist[(p->chpos + i) % NHIST];
+      const double per = image_time(r);
       int tiny = 0;
       for (unsigned i = 1; i < NHIST; i++)
-         tiny += (double)(p->chist[(p->chpos + i) % NHIST] - p->chist[(p->chpos + i - 1) % NHIST]) / 1e6 < 0.5 * avg;
-      const bool ok = avg >= 2.0 && avg <= 50.0 && tiny * 6 >= (int)(NHIST - 1);
+         tiny += (double)(r[i] - r[i - 1]) / 1e6 < 0.5 * per;
+      const bool ok = per >= 2.0 && per <= 50.0 && tiny * 6 >= (int)(NHIST - 1);
       p->cgood = ok ? p->cgood + 1 : 0;
       if (p->cgood >= 8) {
          yes = true;
@@ -1343,7 +1369,7 @@ arm(struct xpace *p, uint64_t call)
          p->idle_since = 0;
          __atomic_store_n(&p->armed, true, __ATOMIC_RELEASE);
          plog(p, "presents in a row (%.2f ms between calls on average, %d of the last %d right behind another): "
-              "they are deferred from here on", avg, tiny, NHIST - 1);
+              "they are deferred from here on", per, tiny, NHIST - 1);
       }
    }
    pthread_mutex_unlock(&p->m);
