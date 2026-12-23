@@ -14,7 +14,7 @@ if [ -n "$GAME" ] && pgrep -i "^${GAME:0:15}" >/dev/null; then echo "The game is
 while IFS= read -r PFX; do
   [ -n "$PFX" ] || continue
   if [ -f "$PFX/igdext64.dll.stock" ]; then
-    cp "$PFX/igdext64.dll.stock" "$PFX/igdext64.dll" && echo "stock igdext64.dll restored in $PFX"
+    xmx_put_file "$PFX/igdext64.dll.stock" "$PFX/igdext64.dll" -pP && echo "stock igdext64.dll restored in $PFX"
   elif [ -f "$PFX/igdext64.dll" ] && xmx_is_shim "$PFX/igdext64.dll"; then
     rm -f "$PFX/igdext64.dll" && echo "igdext64.dll removed from $PFX"   # a prefix without a stock one
   fi

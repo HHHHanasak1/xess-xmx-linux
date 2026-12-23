@@ -64,11 +64,11 @@ place() { # <source> <file in the game> <label>: the game's own file kept as .ff
   d=$(dirname "$f")
   cmp -s "$f" "$src" && { echo "   ${f#"$GAME"/}: already $3"; return 0; }
   if [ -f "$f" ]; then
-    [ -f "$f.ffxfg-orig" ] || cp -p "$f" "$f.ffxfg-orig"
+    [ -f "$f.ffxfg-orig" ] || xmx_put_file "$f" "$f.ffxfg-orig" -p || { echo "!! ${f#"$GAME"/} stays: no copy of it could be kept"; return 1; }
   else
     echo "$(basename "$f")" >> "$d/.ffxfg-added"
   fi
-  cp "$src" "$f" && echo "   ${f#"$GAME"/} <- $3"
+  xmx_put_file "$src" "$f" && echo "   ${f#"$GAME"/} <- $3"
 }
 
 xess_libs() { # <folder>: the XeSS SDK's libxess_fg.dll / libxell.dll (and libxess.dll for "all"), unless the game's own are newer

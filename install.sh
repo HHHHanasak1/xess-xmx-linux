@@ -88,12 +88,6 @@ if [ "$MODE" = perf ]; then
   [ "$MANUAL" = 1 ] && echo "== perf mode was retired: stock mode is used instead"
 fi
 [ "$save" = 1 ] && [ "$MANUAL" = 1 ] && echo "$MODE" > "$MODEF"
-# and the driver of perf mode that an older release left in lib/ goes (the package's ICD never loads it)
-if [ "$MANUAL" = 1 ]; then
-  for d in "$PKG"/lib/mesa-perf-*/; do
-    [ -d "$d" ] && rm -rf -- "$d" && echo "== removed ${d%/} (perf mode was retired)"
-  done
-fi
 case "$MODE" in ""|patched|stock) ;; *) MODE="" ;; esac   # a run/driver-mode this version does not know
 if [ -z "$MODE" ]; then
   MODE=patched
@@ -107,6 +101,13 @@ if [ "$MODE" = stock ]; then
 fi
 if [ -n "$LAYERV" ]; then
   [ -f "$PKG/layer/libVkLayer_xess_xmx.so" ] || { echo "XMX_DRIVER=$MODE needs $PKG/layer/libVkLayer_xess_xmx.so"; exit 1; }
+fi
+# the driver of perf mode that an older release left in lib/ goes (the package's ICD never loads it); of a link only the
+# link itself ("rm -r link/" would empty the folder it points to)
+if [ "$MANUAL" = 1 ]; then
+  for d in "$PKG"/lib/mesa-perf-*/; do
+    [ -d "$d" ] && rm -rf -- "${d%/}" && echo "== removed ${d%/} (perf mode was retired)"
+  done
 fi
 # what the session runs, for the session check (tools/session-check.sh)
 [ "$MANUAL" = 1 ] && echo "$MODE" > "$PKG/run/session-driver"
@@ -215,7 +216,7 @@ changed() { # <igdext64.dll>: a file of the user's whose modification time is no
   [ -f "$1" ] && [ -O "$1" ] && { [ "$1" -nt "$STAMP" ] || [ "$1" -ot "$STAMP" ]; }
 }
 put_shim() { # <igdext64.dll path>: the shim, stamped
-  cp "$SHIM" "$1" || return
+  xmx_put_file "$SHIM" "$1" || return
   touch -r "$STAMP" "$1" 2>/dev/null
   n=$((n + 1))
   echo "   shim -> $1"
@@ -233,14 +234,11 @@ $f";; esac
     return
   fi
   # keep the original as .stock. A file that is not the package's shim (xmx_is_shim) is a stock one, also a newer one
-  # that a Proton update just brought (then the old .stock is out of date and is replaced)
-  if ! xmx_is_shim "$f"; then
-    if [ ! -f "$f.stock" ] || ! cmp -s "$f" "$f.stock"; then
-      chmod u+w "$f.stock" 2>/dev/null
-      cp -p "$f" "$f.stock"
-    fi
+  # that a Proton update just brought (then the old .stock is out of date and is replaced). Without a copy of it (a full
+  # disk) it stays
+  if ! xmx_is_shim "$f" && ! cmp -s "$f" "$f.stock"; then
+    xmx_put_file "$f" "$f.stock" -pP || return   # -P: a link is kept as a link
   fi
-  chmod u+w "$f" 2>/dev/null
   put_shim "$f"
 }
 # the hook's path as a Python string literal (a package folder with quotes or backslashes in its name); without python3
@@ -252,7 +250,7 @@ install_hook() { # <Proton folder>: user_settings.py that runs tools/proton-hook
   [ -f "$p/proton" ] && [ -w "$p" ] || return
   # a user_settings.py of the user's own (Proton's debug settings) keeps working: it becomes user_settings.user.py
   if [ -f "$u" ] && ! grep -q 'xess-xmx proton hook' "$u"; then mv -f "$u" "$p/user_settings.user.py"; fi
-  cat > "$u.new" <<EOF
+  cat > "$u.new" <<EOF || { rm -f "$u.new"; return; }
 # xess-xmx proton hook - written by $PKG/install.sh, removed by uninstall.sh. Runs tools/proton-hook.py at every game
 # start (XESS=auto and the other launch options of docs/launch-options.md). Your own Proton settings go into
 # user_settings.user.py.
@@ -278,7 +276,7 @@ install_controllib() { # <prefix system32>: ControlLib.dll, the stand-in for Int
   [ -f "$PKG/ControlLib.dll" ] || return
   [ -f "$s" ] && ! xmx_is_controllib "$s" && return   # a ControlLib.dll that is not ours stays
   cmp -s "$PKG/ControlLib.dll" "$s" && return
-  cp "$PKG/ControlLib.dll" "$s" && n=$((n + 1)) && echo "   ControlLib.dll -> $s"
+  xmx_put_file "$PKG/ControlLib.dll" "$s" && n=$((n + 1)) && echo "   ControlLib.dll -> $s"
 }
 shim_pass() { # every Proton that bundles the library, and every prefix.
   # With "poll": the same places, but each file is read (cmp) or written only when a bash test says it must be - the
