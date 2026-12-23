@@ -548,7 +548,7 @@ def main():
 
     # ---- 6. VKD3D_CONFIG is the user's and vkd3d-proton's: the hook neither sets it nor adds to a value of the launch
     # options (release 20261213 put no_staggered_submit there; section 7's four queues end the staggering instead).
-    # The line for a game whose launch options keep the driver's two queues with frame generation stays as it is
+    # The line for a game whose launch options keep the driver's one queue with frame generation stays as it is
     q4 = " | ANV_QUEUE_OVERRIDE=gc=4"   # section 7's variable, there wherever the package is on
     for what, session, line, want in (
             ("stock mode: not set", stock, "", q4),
@@ -557,7 +557,7 @@ def main():
             ("with XESS=auto as well: not set", stock, "XESS=auto", None),
             ("a value of the launch options: as it is", stock, "VKD3D_CONFIG=dxr,", q4),
             ("an empty value of the launch options: as it is", stock, "VKD3D_CONFIG=", q4),
-            ("two queues and no_staggered_submit in the launch options: both as they are", stock,
+            ("one queue and no_staggered_submit in the launch options: both as they are", stock,
              "ANV_QUEUE_OVERRIDE= VKD3D_CONFIG=no_staggered_submit", ""),
             ("not installed: nothing", {}, "", "")):
         r = run("neither", line, session=session)

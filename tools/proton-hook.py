@@ -738,8 +738,8 @@ def vkd3d_extensions(s):
 
 def anv_queues(s):
     """ANV_QUEUE_OVERRIDE=gc=4 while the package's driver or layer is on: four graphics queues from Mesa's Intel driver
-    instead of two, so that vkd3d-proton gives each D3D12 direct queue a Vulkan queue of its own. XeSS frame
-    generation creates a direct queue of its own; on two graphics queues it shares a Vulkan queue with the game's,
+    instead of one, so that vkd3d-proton gives each D3D12 direct queue a Vulkan queue of its own. XeSS frame
+    generation creates a direct queue of its own; on one graphics queue it shares the Vulkan queue with the game's,
     and vkd3d-proton then submits the game's command lists one at a time, each after the previous one has completed
     (its staggered submissions, meant for FSR 3 frame generation on drivers with one graphics queue): the render
     engine idles about 1 ms per Present. Cyberpunk 2077 at 4x on an Arc B390 at 35 W: 162.8 -> 174.5 fps.
