@@ -133,7 +133,7 @@ So for a game's own XeSS-FG, the shim changes both by default. It gives vkd3d-pr
 
 * **For the rest of the game's run.** vkd3d-proton reads the number whenever it makes its Vulkan swap chain, the first time at the first `Present` and again after every change of the window or the display mode, so the variable stays set. Every swap chain the game creates from then on has five images, also one without frame generation. Two images are 9 MB each at 1920x1200.
 * **With V-Sync or SteamOS's frame limiter the images change nothing** where the frame latency is 3 (`XESS_LATENCY_FRAMES=off`): it holds the game before a fourth image is needed. Otherwise a game is no longer held near the refresh rate by the wait for an image; it renders what the GPU can, or what its own limiter allows, as it does on any other system.
-* **Not on the FSR routes and not with `OFLOW_FG`:** not measured there. `IGDEXT_XEFG_SWAPCHAIN_IMAGES=5` sets them by hand.
+* **Not on the FSR routes and not with `OFLOW_FG`.** There the frame pacing adds them (four on the FSR routes, two with `OFLOW_FG`; `XMX_LAYER_PACE_IMAGES`).
 * **Your own `VKD3D_SWAPCHAIN_IMAGES` decides.** `IGDEXT_XEFG_SWAPCHAIN_IMAGES=off` keeps vkd3d-proton's three.
 
 And it gives the swap chain that XeSS-FG creates a frame latency of the Presents per rendered frame + 2: `4` at 2x, `5` at 3x, `6` at 4x (with one Present per frame the same rule gives vkd3d-proton's own 3). vkd3d-proton reads that number from `VKD3D_SWAPCHAIN_LATENCY_FRAMES` when a swap chain is created; the shim sets the variable inside the game for the moment in which XeSS-FG creates its swap chain and puts it back right after, so no other swap chain of the game gets it.

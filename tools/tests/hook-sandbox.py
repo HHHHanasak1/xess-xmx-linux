@@ -14,9 +14,9 @@
 #   7. ANV_QUEUE_OVERRIDE=gc=4 in stock and patched mode, and with a value of the launch options
 #   8. the layer's pacing by the route the game runs on: on by default with a game's own XeSS-FG, FSR's frame
 #      generation on XeSS-FG, FSR_FG=inject and OFLOW_FG, where the layer is on (none of it in patched mode);
-#      with it the low queue priority with a game's own XeSS-FG, IGDEXT_XEFG_LATENCY_FRAMES with OFLOW_FG, neither on
-#      the FSR routes, and never a time slice (anv_xe_timeslice_us); also where XESS=auto picks the route, and next to
-#      values of the launch options
+#      with it the low queue priority with a game's own XeSS-FG, IGDEXT_XEFG_LATENCY_FRAMES with OFLOW_FG, two more
+#      swap chain images on the FSR routes, and never a time slice (anv_xe_timeslice_us); also where XESS=auto picks
+#      the route, and next to values of the launch options
 # The sandbox is a temporary folder with a package made of this tree's hook plus stand-ins for the binaries, a HOME
 # and a prefix: nothing outside it is touched, and no Proton, Steam, GPU or network is needed.
 # Run: python3 tools/tests/hook-sandbox.py     (KEEP=1 keeps the sandbox and prints its path)
@@ -589,13 +589,16 @@ def main():
     # XeSS-FG, FSR_FG=inject and OFLOW_FG, not in a game without XeSS-FG, and only where the layer is on (not in
     # patched mode: neither the pacing nor IGDEXT_XELL_GPU nor the frame latency). With the pacing on, what the route
     # needs for it: with a game's own XeSS-FG the low queue priority, with OFLOW_FG a frame latency of the Presents per
-    # rendered frame + 2 for XeSS-FG's swap chain, neither on the FSR routes (also where XESS=auto picks the route).
+    # rendered frame + 2 for XeSS-FG's swap chain, on the FSR routes four swap chain images of the layer's in place of
+    # its two (also where XESS=auto picks the route).
     # IGDEXT_XELL_GPU=1 with a game's own XeSS-FG. Never a time slice (anv_xe_timeslice_us: no driver of the package
     # reads it). A value of the launch options stays as it is; the hook's line names what it set.
     # frames: the IGDEXT_XEFG_LATENCY_FRAMES the game gets (None: none);
-    # flags: what else the hook sets: p XMX_LAYER_PACE=1, q XMX_LAYER_QUEUE_PRIORITY=low, g IGDEXT_XELL_GPU=1
+    # flags: what else the hook sets: p XMX_LAYER_PACE=1, q XMX_LAYER_QUEUE_PRIORITY=low, g IGDEXT_XELL_GPU=1,
+    # i XMX_LAYER_PACE_IMAGES=4
     lat = "IGDEXT_XEFG_LATENCY_FRAMES="
-    new = {"p": "XMX_LAYER_PACE=1", "q": "XMX_LAYER_QUEUE_PRIORITY=low", "g": "IGDEXT_XELL_GPU=1"}
+    new = {"p": "XMX_LAYER_PACE=1", "q": "XMX_LAYER_QUEUE_PRIORITY=low", "g": "IGDEXT_XELL_GPU=1",
+           "i": "XMX_LAYER_PACE_IMAGES=4"}
     for what, game, session, line, frames, flags in (
             ("XMX_LAYER_PACE=1", "neither", stock, "XMX_LAYER_PACE=1", None, "q"),
             ("XMX_LAYER_PACE=1 with the game's own XeSS-FG at 4x (the shim sizes its frame latency itself)", "neither",
@@ -608,8 +611,10 @@ def main():
             ("a game's own XeSS-FG with a time slice of the launch options: the pacing with the low queue priority",
              "old-xess+fsr", stock, "anv_xe_timeslice_us=5000", None, "pqg"),
             ("with FSR=xess (the package's own frame generation)", "neither", stock, "XMX_LAYER_PACE=1 FSR=xess", None,
-             ""),
-            ("with FSR_FG=inject", "neither", stock, "XMX_LAYER_PACE=1 FSR_FG=inject", None, ""),
+             "i"),
+            ("with FSR=xess and XMX_LAYER_PACE_IMAGES=2 of the launch options: that one stays", "neither", stock,
+             "XMX_LAYER_PACE=1 FSR=xess XMX_LAYER_PACE_IMAGES=2", None, ""),
+            ("with FSR_FG=inject", "neither", stock, "XMX_LAYER_PACE=1 FSR_FG=inject", None, "i"),
             ("with OFLOW_FG=1: the frame latency for 2x", "neither", stock, "XMX_LAYER_PACE=1 OFLOW_FG=1", "4", ""),
             ("with OFLOW_FG=1 XESS_FG=3", "neither", stock, "XMX_LAYER_PACE=1 OFLOW_FG=1 XESS_FG=3", "5", ""),
             ("with OFLOW_FG=1 XESS_FG=4", "neither", stock, "XMX_LAYER_PACE=1 OFLOW_FG=1 XESS_FG=4", "6", ""),
@@ -631,17 +636,17 @@ def main():
              stock, "OFLOW_FG=1", "4", "p"),
             ("OFLOW_FG=1 with XMX_LAYER_PACE=log", "neither", stock, "XMX_LAYER_PACE=log OFLOW_FG=1", None, ""),
             ("OFLOW_FG=1 next to FSR=xess (left out: the FSR route)", "neither", stock,
-             "XMX_LAYER_PACE=1 OFLOW_FG=1 FSR=xess", None, ""),
+             "XMX_LAYER_PACE=1 OFLOW_FG=1 FSR=xess", None, "i"),
             ("XESS=auto on FSR 3.1+ (the FSR route)", "fsr-fg", stock, "XMX_LAYER_PACE=1 XESS=auto XESS_FG=3", None,
-             ""),
+             "i"),
             ("XESS=auto on an FSR upscaler with frame generation asked for (FSR_FG=inject)", "xess-sr+fsr-up", stock,
-             "XMX_LAYER_PACE=1 XESS=auto XESS_FG=3", None, ""),
+             "XMX_LAYER_PACE=1 XESS=auto XESS_FG=3", None, "i"),
             ("XESS=auto on the game's own XeSS-FG", "old-xess+fsr", stock, "XMX_LAYER_PACE=1 XESS=auto XESS_FG=3", None,
              "qg"),
             ("XESS=auto OFLOW_FG=1 on the game's own XeSS-FG (OFLOW_FG left out)", "old-xess+fsr", stock,
              "XMX_LAYER_PACE=1 XESS=auto OFLOW_FG=1", None, "qg"),
             ("XESS=auto OFLOW_FG=1 on FSR 3.1+ (OFLOW_FG left out: the FSR route)", "fsr-fg", stock,
-             "XMX_LAYER_PACE=1 XESS=auto OFLOW_FG=1", None, ""),
+             "XMX_LAYER_PACE=1 XESS=auto OFLOW_FG=1", None, "i"),
             ("XESS=auto OFLOW_FG=1 where neither fits (the OFLOW_FG route)", "neither", stock,
              "XMX_LAYER_PACE=1 XESS=auto OFLOW_FG=1", "4", ""),
             ("XESS=latest on the game's own XeSS-FG", "old-xess+fsr", stock, "XMX_LAYER_PACE=1 XESS=latest", None,
@@ -657,15 +662,15 @@ def main():
             ("a game's own XeSS-FG with IGDEXT_XELL_GPU=0 XMX_LAYER_QUEUE_PRIORITY=normal: those stay", "old-xess+fsr",
              stock, "IGDEXT_XELL_GPU=0 XMX_LAYER_QUEUE_PRIORITY=normal", None, "p"),
             ("XESS=auto on the game's own XeSS-FG, no XMX_LAYER_PACE", "old-xess+fsr", stock, "XESS=auto", None, "pqg"),
-            ("FSR=xess, no XMX_LAYER_PACE: the pacing by default, nothing else", "fsr-fg", stock, "FSR=xess", None,
-             "p"),
-            ("XESS=auto on FSR 3.1+, no XMX_LAYER_PACE", "fsr-fg", stock, "XESS=auto XESS_FG=3", None, "p"),
-            ("FSR_FG=inject, no XMX_LAYER_PACE: the pacing by default, nothing else", "xess-sr+fsr-up", stock,
-             "FSR_FG=inject", None, "p"),
+            ("FSR=xess, no XMX_LAYER_PACE: the pacing by default, with its images", "fsr-fg", stock, "FSR=xess", None,
+             "pi"),
+            ("XESS=auto on FSR 3.1+, no XMX_LAYER_PACE", "fsr-fg", stock, "XESS=auto XESS_FG=3", None, "pi"),
+            ("FSR_FG=inject, no XMX_LAYER_PACE: the pacing by default, with its images", "xess-sr+fsr-up", stock,
+             "FSR_FG=inject", None, "pi"),
             ("FSR_FG=inject with XMX_LAYER_PACE=0: no pacing", "xess-sr+fsr-up", stock,
              "XMX_LAYER_PACE=0 FSR_FG=inject", None, ""),
             ("XESS=auto on an FSR upscaler with XESS_FG=3 (FSR_FG=inject), no XMX_LAYER_PACE", "xess-sr+fsr-up", stock,
-             "XESS=auto XESS_FG=3", None, "p"),
+             "XESS=auto XESS_FG=3", None, "pi"),
             ("XESS=auto OFLOW_FG=1 where neither fits, no XMX_LAYER_PACE", "neither", stock, "XESS=auto OFLOW_FG=1",
              "4", "p"),
             ("a game's own XeSS-FG, not installed", "old-xess+fsr", {}, "", None, ""),
@@ -681,7 +686,8 @@ def main():
         ts = [n for n in names if n.startswith("anv_xe_timeslice_us=")]
         fl = [n[len(lat):] for n in names if n.startswith(lat)]
         mine = sorted(n for n in names if n.split("=")[0] in ("XMX_LAYER_PACE", "XMX_LAYER_QUEUE_PRIORITY",
-                                                              "IGDEXT_XELL_GPU") and n.split("=")[0] + "=" not in line)
+                                                              "IGDEXT_XELL_GPU", "XMX_LAYER_PACE_IMAGES")
+                      and n.split("=")[0] + "=" not in line)
         want = sorted(new[c] for c in flags)
         good = not ts and fl == ([frames] if frames else []) and mine == want
         # the hook's line: there when it set something of the pacing, naming each
