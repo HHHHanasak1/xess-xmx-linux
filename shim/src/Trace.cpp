@@ -90,9 +90,7 @@ static const char* const kReadSwitches[] = { "IGDEXT_TRACE", "IGDEXT_GMD", "IGDE
 
 void StartXellHook();
 void StartXefgHook();
-#ifdef IGDEXT_DEBUG
-void StartXellDriverProbe();   // dll/XellDriver.cpp
-#endif
+void StartXellImportHook();   // dll/XellDriver.cpp
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH)
@@ -106,9 +104,7 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID)
 #endif
         StartXellHook();
         StartXefgHook();
-#ifdef IGDEXT_DEBUG
-        StartXellDriverProbe();
-#endif
+        StartXellImportHook();
     }
     return TRUE;
 }
