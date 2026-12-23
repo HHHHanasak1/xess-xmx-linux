@@ -43,6 +43,9 @@ glslangValidator -V --target-env vulkan1.1 -S comp "$T/../src/fill.comp" -o "$O/
 # thread in their order and go out apart, with the structures they came with, and pass through again afterwards
 "${CC[@]}" "${INC[@]}" -o "$O/test_pace" "$T/test_pace.c" "$T/../src/pace.c" -lpthread
 "$O/test_pace" "$O"
+# the same model with a GPU that stalls for 2.6 s and with a lost device (7 s): no present call waits for good
+"${CC[@]}" "${INC[@]}" -o "$O/test_pace_stall" "$T/test_pace_stall.c" "$T/../src/pace.c" -lpthread
+"$O/test_pace_stall" "$O"
 # the rule that turns the pacing on and off (src/pace.c included), fed with made-up ready times: frame generation's
 # images, images that pacing evens out (the hold against flapping), frame generation turned off, A/B stretches; the
 # release's bookkeeping by hand (frame latency, acquire) and the GPU figures from made-up fdinfo files

@@ -139,7 +139,8 @@ struct psw {
    VkSemaphore sem[MAXIMG];     /* signalled by the layer's submission, waited by the present */
    VkFence fence[MAXIMG];
    bool busy[MAXIMG];           /* fence submitted, the watcher has not seen it signalled yet */
-   VkResult sticky;             /* a deferred present failed: presents pass through until the swap chain is gone */
+   VkResult sticky;             /* (atomic) a deferred present or a fence failed: presents pass through until the swap
+                                 * chain is gone */
    int pending;                 /* queued presents not presented yet */
    int want;                    /* the presenter waits for m: a polling acquire steps aside (mutexes are not fair) */
    /* the present ids and the application's present waits (the release at the frame latency; p->m) */
@@ -1056,18 +1057,36 @@ watcher_main(void *arg)
       }
       VkFence f = j->s->fence[j->idx];
       pthread_mutex_unlock(&p->m);
-      VkResult r = p->WaitForFences(p->dev, 1, &f, VK_TRUE, 2000 * MS);
+      /* until it signals, however long the GPU takes (another program has it, it is reset): the next present of the
+       * image waits for that */
+      VkResult r;
+      for (bool said = false; (r = p->WaitForFences(p->dev, 1, &f, VK_TRUE, 2000 * MS)) == VK_TIMEOUT; said = true) {
+         pthread_mutex_lock(&p->m);
+         if (!said && p->log) {
+            plog(p, "image %u not made after 2 s", j->idx);
+            fflush(p->log);
+         }
+         stall_check(p, now_ns());
+         const bool quit = p->quit;
+         pthread_mutex_unlock(&p->m);
+         if (quit)
+            break;
+      }
       const uint64_t t = now_ns();
       if (r == VK_SUCCESS)
          p->ResetFences(p->dev, 1, &f);
       pthread_mutex_lock(&p->m);
-      if (r != VK_SUCCESS) {
-         plog(p, "fence wait failed: %d", r);
+      if (r != VK_SUCCESS && r != VK_TIMEOUT) {
+         plog(p, "fence wait failed: %d (presents of this swap chain pass through from now on)", r);
+         if (p->log)
+            fflush(p->log);
+         if (!j->s->sticky)
+            __atomic_store_n(&j->s->sticky, r, __ATOMIC_RELAXED);
          stall_check(p, t);
       }
       j->ready = t;
       j->watched = true;
-      j->s->busy[j->idx] = r != VK_SUCCESS;   /* a fence that never signalled is not used again */
+      j->s->busy[j->idx] = r != VK_SUCCESS;   /* a fence that failed is not used again */
       if (p->trace && p->mode == 2)
          plog(p, "R %u ready %.3f", j->idx, (t - p->t0) / 1e6);
       p->hist[p->hpos] = t;
@@ -1256,7 +1275,7 @@ presenter_main(void *arg)
          p->rel_plan = 0;
       }
       if (r != VK_SUCCESS && !j->s->sticky) {
-         j->s->sticky = r;
+         __atomic_store_n(&j->s->sticky, r, __ATOMIC_RELAXED);
          plog(p, "deferred present: %d (presents of this swap chain pass through from now on)", r);
       }
       p->l_pres++;
@@ -1382,7 +1401,8 @@ xpace_present(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
       plog(p, "stall over: a present call again after %.1f s", (double)(call - was) / 1e9);
    struct psw *s = pi->swapchainCount == 1 ? psw_of(p, pi->pSwapchains[0]) : NULL;
    struct pjob j = { .s = s, .call = call };
-   bool unknown = !s || s->sticky || pi->waitSemaphoreCount > 16 || pi->pImageIndices[0] >= s->n;
+   const bool sticky = s && __atomic_load_n(&s->sticky, __ATOMIC_RELAXED);
+   bool unknown = !s || sticky || pi->waitSemaphoreCount > 16 || pi->pImageIndices[0] >= s->n;
    for (const VkBaseInStructure *e = pi->pNext; e && !unknown; e = e->pNext) {
       switch (e->sType) {
       case VK_STRUCTURE_TYPE_PRESENT_ID_KHR: {
@@ -1428,7 +1448,7 @@ xpace_present(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
    }
    if (unknown) {
       static bool said;
-      if (!said && s && !s->sticky) {
+      if (!said && s && !sticky) {
          said = true;
          plog(p, "a present the layer does not defer (%u swap chains, pNext %d): passed through",
               pi->swapchainCount, pi->pNext ? ((const VkBaseInStructure *)pi->pNext)->sType : 0);
@@ -1441,12 +1461,16 @@ xpace_present(struct xpace *p, VkQueue queue, const VkPresentInfoKHR *pi)
    j.qh = queue;
    pthread_mutex_lock(&p->m);
    /* the image's fence is free once the watcher saw its last use signalled (the image was presented and acquired
-    * again since, so this is a formality); a full ring waits for the presenter */
+    * again since, so this is a formality unless the GPU stalls); a full ring waits for the presenter. A fence that
+    * failed is never free: this present passes through, as the next ones do */
    __atomic_add_fetch(&p->in_room, 1, __ATOMIC_RELAXED);
-   while (!p->quit && (s->busy[idx] || p->tail - (p->head < p->watch ? p->head : p->watch) >= NJOB))
+   while (!p->quit && !s->sticky && (s->busy[idx] || p->tail - (p->head < p->watch ? p->head : p->watch) >= NJOB))
       pthread_cond_wait(&p->cv, &p->m);
    __atomic_sub_fetch(&p->in_room, 1, __ATOMIC_RELAXED);
+   const bool through = s->sticky;
    pthread_mutex_unlock(&p->m);
+   if (through)
+      return present_through(p, queue, pi);
    VkPipelineStageFlags stages[16];
    for (uint32_t i = 0; i < pi->waitSemaphoreCount; i++)
       stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
