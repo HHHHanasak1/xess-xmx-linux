@@ -13,8 +13,9 @@ patches/                      Mesa 26.1.2 ANV: 0001 kernel injection and run-tim
                               0003 Large GRF (Xe-HPG, Xe2), 0005 sampler descriptor tables (FSR 4 on XMX);
                               patches/mesa-26.3/: the same for Mesa 26.3, plus what the unpatched driver carries
                               too: 0006 and 0008, Jay crash fixes (cooperative matrix and dot product shaders), 0007,
-                              an upstream Jay fix for a GPU hang, 0009, five RE Engine games left on Jay, and 0010,
-                              a Jay fix for a GPU hang (threads without a render target write end with SENDC);
+                              an upstream Jay fix for a GPU hang, 0009, five RE Engine games left on Jay, 0010,
+                              a Jay fix for a GPU hang (threads without a render target write end with SENDC), and
+                              0011, NIR halt lowered before Jay (a GPU hang with ray tracing);
                               patches/mesa-license/: Mesa's license statement and
                               MIT text, which the release archive carries for the drivers
 layer/, xmx-stock.sh          VK_LAYER_XESS_xmx: the XMX kernels on an ANV without the XMX patches (the session default on Xe3
@@ -295,7 +296,7 @@ distrobox enter <box> -- /path/to/package/tools/rebuild-driver.sh 26.3.2      # 
 
 There are two series with the XMX patches: `patches/` for Mesa `26.1.2` and `patches/mesa-26.3/` for Mesa `26.3.2` (first contributed in [#19](https://github.com/HHHHanasak1/xess-xmx-linux/issues/19) for rc1); other versions require rebasing. Both build from the release tarballs on `archive.mesa3d.org` rather than git tags, because upstream deleted the `mesa-26.3.0-rc1` tag and its commit when `staging/26.3` was re-branched.
 
-To build patched Mesa `26.1.2` by hand (for `26.3.2`, use `mesa-26.3.2.tar.xz` with its SHA-256 from [the section above](#3-rebuilding-a-patched-driver-toolsrebuild-driversh) and `../patches/mesa-26.3/0*.patch` with the same Meson options; the unpatched `lib/mesa-stock-26.3.2/` driver is the same `26.3.2` tarball built with the same Meson options and only `../patches/mesa-26.3/0006-anv-cmat-vars-before-jay.patch`, `0007-jay-avoid-lowering-helper-predication.patch`, `0008-brw-systolic-vectorize-leftover-matrices.patch`, `0009-anv-re-engine-games-keep-jay.patch` and `0010-jay-sendc-for-the-closing-null-rt-write.patch`):
+To build patched Mesa `26.1.2` by hand (for `26.3.2`, use `mesa-26.3.2.tar.xz` with its SHA-256 from [the section above](#3-rebuilding-a-patched-driver-toolsrebuild-driversh) and `../patches/mesa-26.3/0*.patch` with the same Meson options; the unpatched `lib/mesa-stock-26.3.2/` driver is the same `26.3.2` tarball built with the same Meson options and only `../patches/mesa-26.3/0006-anv-cmat-vars-before-jay.patch`, `0007-jay-avoid-lowering-helper-predication.patch`, `0008-brw-systolic-vectorize-leftover-matrices.patch`, `0009-anv-re-engine-games-keep-jay.patch`, `0010-jay-sendc-for-the-closing-null-rt-write.patch` and `0011-jay-lower-halt-to-returns.patch`):
 
 ```bash
 curl -sfLO https://archive.mesa3d.org/mesa-26.1.2.tar.xz
@@ -380,6 +381,9 @@ Leaves five of Mesa 26.3.2's per-game entries out of `src/intel/vulkan/00-anv-de
 
 Fixes a GPU hang in Jay (not part of the XMX feature). A fragment shader thread that has no render target write of its own, from a shader that discards every pixel or whose lanes are all demoted, ends with the null render target write that `jay_emit_eot()` or `setup_exit_block()` adds. Jay sent that write as a plain SEND: no `CHECK_TDR` came before it, so `jay_lower_scoreboard()` never made it a SENDC, and the thread could retire before the threads ahead of it on the same pixels; brw sends every render target write with `check_tdr`. On an Arc B390 that hangs the render engine (the kernel log shows `Timedout job` and an engine reset) once a draw at the per-pixel rate that writes stencil is followed by a draw whose fragment shader only discards. The Black Myth: Wukong benchmark tool hung that way about 60 s in, every run, with vkd3d-proton's pipelines at a fixed 1x1 rate (the layer's `XMX_LAYER_FSR=fixed`, its default for vkd3d-proton, and also without the layer when vkd3d-proton runs without `VK_KHR_fragment_shading_rate`); with the patch it runs to the end, at the same frame rate. The patch puts a `CHECK_TDR` before both null render target writes. It is a local fix, not upstream.
 
+### `0011-jay-lower-halt-to-returns.patch` (26.3.2, also in the unpatched driver)
+
+Fixes a GPU hang with ray tracing (not part of the XMX feature): the benchmark of Cyberpunk 2077 with path tracing hung 30–50 s into every run on an Arc B390, and the same game hangs with ray tracing on an Arc B570 ([#110](https://github.com/HHHHanasak1/xess-xmx-linux/issues/110)). Mesa 26.3.2's Jay turns `terminate` (NIR `halt`) into HALT instructions that reconverge. Since `040087be371` ("jay: Drop support for any reconverging HALT instructions") Mesa main lowers `halt` to returns and IF/ELSE before Jay sees it; that commit is the first of main without the hang on the Arc B390 (bisected). It does not apply to 26.3.2, and the patch is its NIR part. The early-out HALT after a demote stays: leaving out only that one did not end the hang.
 
 ---
 

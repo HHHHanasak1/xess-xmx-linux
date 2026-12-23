@@ -7,7 +7,7 @@ Each `template-*.hex` is the layer's template shader (`layer/src/template.comp`,
 
 `layer/tests/build.sh` runs `test_anvbin -f` over all of them. For each file the test checks that `anvbin_detect` finds the build the file names, that no other layout of the version takes the binary, and that the layer writes it back byte for byte.
 
-The 26.3.1 files date from 2026-12-08, when they were added; for the package's two builds the table names the recipes of that day. The drivers have moved on since: Mesa 26.3.2, the unpatched recipe with `patches/mesa-26.3/0006` to `0010`, the patched one with all of `patches/mesa-26.3/`. The files were not made again: Mesa 26.3.2 serializes a shader as 26.3.1 does (the same `anv_shader.c` and structures), none of the patches added since changes that, and the layer reads every 26.3 release with one table (`layer/src/layouts.h`).
+The 26.3.1 files date from 2026-12-08, when they were added; for the package's two builds the table names the recipes of that day. The drivers have moved on since: Mesa 26.3.2, the unpatched recipe with `patches/mesa-26.3/0006` to `0011`, the patched one with all of `patches/mesa-26.3/`. The files were not made again: Mesa 26.3.2 serializes a shader as 26.3.1 does (the same `anv_shader.c` and structures), none of the patches added since changes that, and the layer reads every 26.3 release with one table (`layer/src/layouts.h`).
 
 | File | Driver | Build |
 |---|---|---|
