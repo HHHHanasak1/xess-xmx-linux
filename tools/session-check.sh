@@ -82,10 +82,11 @@ fail() { # <reason> [stock]
 [ "${1:-}" = --dry-run ] && DRY=1
 
 cached() { # <name> <file> <command...>: the command's output, kept in CACHE/<name> for as long as <file> keeps its
-  # size, modification time and inode (a package unpacked again or an OS image changes those, a newer mtime alone
-  # would miss a downgrade). The output goes to stdout either way
-  local c="$CACHE/$1" key out lines=()
-  key=$(stat -c '%s %.Y %i' "$2" 2>/dev/null)
+  # size, modification time and inode (an OS image changes those, a newer mtime alone would miss a downgrade) and its
+  # first 4 KiB, where the build id is (the files of a release all have one time, and unzip over an older package keeps
+  # the inode). The output goes to stdout either way; the status is the command's, 0 from CACHE
+  local c="$CACHE/$1" key out rc lines=()
+  key=$(stat -c '%s %.Y %i' "$2" 2>/dev/null) && key="$key $(head -c 4096 "$2" | cksum)"
   shift 2
   if [ -n "$key" ]; then
     mapfile -t lines 2>/dev/null < "$c"
@@ -94,10 +95,12 @@ cached() { # <name> <file> <command...>: the command's output, kept in CACHE/<na
       return 0
     fi
   fi
-  out=$("$@")
-  # nothing is not kept: vulkaninfo may have failed this once (a timeout), and the next login should ask again
-  [ -n "$key" ] && [ -n "$out" ] && printf '%s\n' "$key" "$out" > "$c.new" && mv -f "$c.new" "$c"
+  out=$("$@"); rc=$?
+  # nothing is not kept: vulkaninfo may have failed this once (a timeout), and the next login should ask again. Nor is
+  # what a command that failed had to say
+  [ "$rc" = 0 ] && [ -n "$key" ] && [ -n "$out" ] && printf '%s\n' "$key" "$out" > "$c.new" && mv -f "$c.new" "$c"
   printf '%s\n' "$out"
+  return "$rc"
 }
 
 # 0. lib/deps (the drivers' run path): copies of the host libraries that games under Proton cannot reach otherwise.
@@ -133,19 +136,22 @@ driver_facts() { # <driver>: what the deps and the reports need from the file, r
   #                    (-Dxmlconfig=disabled: the engine pattern of the vkd3d-proton entry is in the file), read from
   #                    the system's /usr/share/drirc.d (drivers of packages up to 20261207), or from a folder of
   #                    another prefix, where there is none (meson's default /usr/local)
-  # objdump / readelf read only the ELF headers; without binutils the 25 MB file is scanned for the names
-  local names
+  # objdump / readelf read only the ELF headers; without binutils the 25 MB file is scanned for the names. A driver
+  # links the C library at least: no name at all is a tool that failed, and the status is 1
+  local names rc=0
   if command -v objdump >/dev/null 2>&1; then
     names=$(objdump -p "$1" 2>/dev/null | awk '$1 == "NEEDED" { print $2 }')
   elif command -v readelf >/dev/null 2>&1; then
     names=$(readelf -d "$1" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')
   else
-    names=$(grep -aoE 'lib(SPIRV-Tools[A-Za-z-]*|display-info)\.so[.0-9]*' "$1")
+    names=$(grep -aoE 'lib(c|SPIRV-Tools[A-Za-z-]*|display-info)\.so[.0-9]*' "$1")
   fi
+  [ -n "$names" ] || rc=1
   printf '%s\n' "$names" | grep -E '^lib(SPIRV-Tools[A-Za-z-]*|display-info)\.so' | sort -u | sed 's/^/needed /'
   if grep -aq 'vkd3d|DXVK' "$1"; then echo "drirc builtin"
   elif grep -aq '/usr/share/drirc.d' "$1"; then echo "drirc system"
   else echo "drirc none"; fi
+  return "$rc"
 }
 facts_of() { # <driver> -> its driver_facts, from the cache when the file is unchanged
   local d=${1%/*}
@@ -153,12 +159,14 @@ facts_of() { # <driver> -> its driver_facts, from the cache when the file is unc
 }
 mkdir -p "$PKG/lib/deps"
 needed=""
+all=1   # what every driver of the package links is known
 for so in "$PKG"/lib/mesa-*/libvulkan_intel.so; do
-  [ -f "$so" ] || continue
+  [ -f "$so" ] || { all=0; continue; }
+  facts=$(facts_of "$so") || all=0
   while read -r k v; do
     [ "$k" = needed ] || continue
     case " $needed " in *" $v "*) ;; *) needed="$needed $v" ;; esac
-  done <<< "$(facts_of "$so")"
+  done <<< "$facts"
 done
 for n in $needed; do
   src=$(hostlib "$n")
@@ -168,10 +176,12 @@ for n in $needed; do
   [ -n "$src" ] || continue
   cmp -s "$src" "$PKG/lib/deps/$n" || { cp -L "$src" "$PKG/lib/deps/$n.new" && mv -f "$PKG/lib/deps/$n.new" "$PKG/lib/deps/$n"; }
 done
-for f in "$PKG"/lib/deps/*; do
-  [ -e "$f" ] || continue
-  case " $needed " in *" ${f##*/} "*) ;; *) rm -f "$f" ;; esac
-done
+if [ "$all" = 1 ]; then
+  for f in "$PKG"/lib/deps/libSPIRV-Tools* "$PKG"/lib/deps/libdisplay-info*; do   # the names it copies
+    [ -e "$f" ] || continue
+    case " $needed " in *" ${f##*/} "*) ;; *) rm -f "$f" ;; esac
+  done
+fi
 
 # 0b. run-time compiled kernels of an older toolchain: the driver names them <hash>_<pci id>_<gen>.cmk, <gen> being
 #     anv_cm_toolchain_gen() of the patch (FNV-1a over the igc file names, both helper scripts and the .cmk packer

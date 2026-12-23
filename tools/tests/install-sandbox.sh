@@ -68,7 +68,8 @@ printf 'MZ the stand-in for the Control Library, XESS_FG\n' > "$PKG/ControlLib.d
 driver() { # <file> <text> [<linker options>]: a shared object that loads and holds the text the scripts look for in a
   # driver
   local f=$1 t=$2; shift 2
-  printf 'const char xmx_test_driver[] = "%s";\n' "$t" | "$CC_BIN" -shared -fPIC -x c - -x none -o "$f" "$@"
+  printf 'const char xmx_test_driver[] = "%s";\n' "$t" |
+    "$CC_BIN" -shared -fPIC -Wl,--build-id -x c - -x none -o "$f" "$@"
 }
 # the fallback SPIRV-Tools build (lib/bundled/), which the stand-ins link as the drivers do, with their run path lib/deps
 printf 'int xmx_test_spirv;\n' | "$CC_BIN" -shared -fPIC -x c - -Wl,-soname,libSPIRV-Tools.so -o "$PKG/lib/bundled/libSPIRV-Tools.so" ||
@@ -360,6 +361,38 @@ ok "patched again: the environment file as in the first run" cmp "$O/env1" "$ENV
 : > "$CALLS"
 ok "session check: fine" run "$O/check" bash "$PKG/tools/session-check.sh"
 no "session check: fine, the session is left alone" grep -q "set-environment" "$CALLS"
+# lib/deps when objdump and readelf are there but fail, at the first login after the drivers changed: the copies stay,
+# nothing of that is kept, and the next login reads the drivers again
+DEPS="$PKG/lib/deps"
+drivers() { local so; for so in "$PKG"/lib/mesa-*/libvulkan_intel.so; do "$1" "$so"; done; }   # <function>, for each
+renew() { cp -p "$1" "$1.x" && mv -f "$1.x" "$1"; }   # the same driver with another inode
+echo "an old copy" > "$DEPS/libdisplay-info.so.3"; echo "put there by hand" > "$DEPS/libother.so.1"
+drivers renew
+for c in objdump readelf; do printf '#!/bin/sh\nexit 1\n' > "$S/bin/$c"; chmod +x "$S/bin/$c"; done
+ok "lib/deps: session check, objdump fails" run "$O/deps1" bash "$PKG/tools/session-check.sh"
+ok "lib/deps: ... every copy stays" test -f "$DEPS/libSPIRV-Tools.so" -a -f "$DEPS/libdisplay-info.so.3"
+rm "$S/bin/objdump" "$S/bin/readelf"
+ok "lib/deps: session check, objdump works again" run "$O/deps2" bash "$PKG/tools/session-check.sh"
+ok "lib/deps: ... the drivers' library stays, the old copy goes" \
+  test -f "$DEPS/libSPIRV-Tools.so" -a ! -e "$DEPS/libdisplay-info.so.3"
+ok "lib/deps: ... a file of another name is not the script's to remove" is "$DEPS/libother.so.1" "put there by hand"
+rm "$DEPS/libother.so.1"
+# what the session check of a release up to 20261222 kept of such a failure: the drirc line alone
+half() { local d=${1%/*}; printf '%s\ndrirc builtin\n' "$(stat -c '%s %.Y %i' "$1")" > "$HOME/.cache/xess-xmx/driver-facts-${d##*/}"; }
+drivers half
+ok "lib/deps: session check, half an answer kept by an older release" run "$O/deps3" bash "$PKG/tools/session-check.sh"
+ok "lib/deps: ... the drivers' library stays" test -f "$DEPS/libSPIRV-Tools.so"
+# another build of the same size in a driver's place, with its time and inode (a release unpacked over an older one)
+so="$PKG/lib/mesa-26.3.2/libvulkan_intel.so"; cp -p "$so" "$S/keep.so"; same=$(stat -c '%s %.Y %i' "$so")
+driver "$S/another.so" "Mesa 26.3.2 vkd3x|DXVK cmk2-c1" -L"$PKG/lib/bundled" -Wl,--no-as-needed -lSPIRV-Tools \
+  -Wl,-rpath,'$ORIGIN/../deps'
+cat "$S/another.so" > "$so"; touch -r "$S/keep.so" "$so"
+ok "another build in a driver's place: the same size, time and inode" test "$(stat -c '%s %.Y %i' "$so")" = "$same"
+ok "another build in a driver's place: session check" run "$O/deps4" bash "$PKG/tools/session-check.sh" --dry-run
+ok "another build in a driver's place: it is read again" \
+  has "$HOME/.cache/xess-xmx/driver-status" "this driver has no driconf defaults"
+cat "$S/keep.so" > "$so"
+: > "$CALLS"
 # the layer's kernels of an older generation go, once one of the generation the package's layer computes now is there;
 # that file's name comes from the layer's own code (layer/src/compile.c)
 K="$HOME/.cache/xess-xmx/kernels"
