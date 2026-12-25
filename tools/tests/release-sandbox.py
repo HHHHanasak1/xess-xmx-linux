@@ -28,8 +28,8 @@ BINARIES = {
 # the other files whose content the script looks at
 OWN = {"ffxfg/dxgi.dll": b"MZ dxgi_xefg.log", "vkwrap/vulkan-1.dll": b"MZ xess-xmx vkwrap",
        "lib/libvulkan_intel.so": b"\x7fELF xess-xmx: using the Mesa",
-       "lib/mesa-26.3.2/libvulkan_intel.so": b"\x7fELF vkd3d|DXVK ANV_CM_KERNEL_DIR",
-       "lib/mesa-stock-26.3.2/libvulkan_intel.so": b"\x7fELF vkd3d|DXVK", "lib/active": b"26.3.2\n"}
+       "lib/mesa-26.3.3/libvulkan_intel.so": b"\x7fELF vkd3d|DXVK ANV_CM_KERNEL_DIR",
+       "lib/mesa-stock-26.3.3/libvulkan_intel.so": b"\x7fELF vkd3d|DXVK", "lib/active": b"26.3.3\n"}
 checks = fails = 0
 
 
@@ -145,7 +145,7 @@ def main():
     check(rc == 0 and z, "the tree no longer makes an archive after part 5 (%s)" % out)
 
     # 6. the drivers
-    stock_so, patched_so = "lib/mesa-stock-26.3.2/libvulkan_intel.so", "lib/mesa-26.3.2/libvulkan_intel.so"
+    stock_so, patched_so = "lib/mesa-stock-26.3.3/libvulkan_intel.so", "lib/mesa-26.3.3/libvulkan_intel.so"
     for rel, data, what in ((stock_so, b"\x7fELF vkd3d|DXVK xess-xmx-perf",
                              "a build with the performance series (retired) as the unpatched driver"),
                             (patched_so, b"\x7fELF vkd3d|DXVK ANV_CM_KERNEL_DIR xess-xmx-perf",
@@ -161,17 +161,17 @@ def main():
         check(rc != 0 and not z and rel in out, "%s: %s" % (what, "archive written" if z else out))
         put(sb, rel, OWN[rel])
     # the driver of the retired perf mode in its folder of the releases that had that mode
-    perf_so = "lib/mesa-perf-26.3.2/libvulkan_intel.so"
+    perf_so = "lib/mesa-perf-26.3.3/libvulkan_intel.so"
     put(sb, perf_so, b"\x7fELF vkd3d|DXVK xess-xmx-perf")
     rc, out, z = release(sb, "20270101")
-    check(rc != 0 and not z and perf_so in out, "lib/mesa-perf-26.3.2/: %s" % ("archive written" if z else out))
-    shutil.rmtree(os.path.join(sb, "lib", "mesa-perf-26.3.2"))
+    check(rc != 0 and not z and perf_so in out, "lib/mesa-perf-26.3.3/: %s" % ("archive written" if z else out))
+    shutil.rmtree(os.path.join(sb, "lib", "mesa-perf-26.3.3"))
     os.remove(os.path.join(sb, stock_so))
     rc, out, z = release(sb, "20270101")
     check(rc != 0 and not z and "lib/mesa-stock-" in out,
           "no unpatched driver: %s" % ("archive written" if z else out))
     put(sb, stock_so, OWN[stock_so])
-    put(sb, "lib/active", b"stock-26.3.2\n")
+    put(sb, "lib/active", b"stock-26.3.3\n")
     rc, out, z = release(sb, "20270101")
     check(rc != 0 and not z and "lib/active" in out,
           "lib/active on the unpatched driver: %s" % ("archive written" if z else out))

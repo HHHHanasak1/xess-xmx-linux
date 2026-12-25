@@ -5,7 +5,7 @@ name: build
 #                        amd_fidelityfx_framegeneration_dx12.dll and dxgi.dll (ffxfg/), libxess_dx11.dll
 #                        (dx11bridge/), vulkan-1.dll (vkwrap/); igdext64.dll and libxess_dx11.dll also as the debug
 #                        archive's builds, with the developer switches (artifacts igdext64-debug, libxess_dx11-debug)
-#   libvulkan_intel.so   (Mesa ANV with patches/*.patch applied, Arch Linux toolchain; stock-26.3.2: without the XMX
+#   libvulkan_intel.so   (Mesa ANV with patches/*.patch applied, Arch Linux toolchain; stock-26.3.3: without the XMX
 #                        patches, only 0006 to 0011: five Mesa bug fixes and five per-game entries of Mesa's
 #                        driconf left out),
 #                        the forwarding ICD (icd/) and the bundled SPIRV-Tools (tools/build-deps.sh)
@@ -329,21 +329,21 @@ jobs:
             mesa_sha256: bac2bca9121897a2b8162e79636b50ac998fca799c8e6cf914edd85962babdf0
             patches: patches
             arch_snapshot: 2026/09/20
-          - name: 26.3.2
-            mesa_sha256: a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d
+          - name: 26.3.3
+            mesa_sha256: 36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025
             patches: patches/mesa-26.3
             arch_snapshot: 2026/10/14
-          # without the XMX patches (lib/mesa-stock-26.3.2/): Xe3's and Xe2's default, with the Vulkan layer for the XMX
-          # kernels. It carries only fixes of Mesa 26.3.2 bugs: 0007, upstream's fix for a GPU hang, and 0006 and 0008
+          # without the XMX patches (lib/mesa-stock-26.3.3/): Xe3's and Xe2's default, with the Vulkan layer for the XMX
+          # kernels. It carries only fixes of Mesa 26.3.3 bugs: 0007, upstream's fix for a GPU hang, and 0006 and 0008
           # for shaders that reach Jay with variable derefs (undefined behaviour in a release build: whether the game
           # crashes while it compiles such a shader depends on the compiler the driver was built with), 0009, which
           # leaves five RE Engine games on Jay (Mesa's entries for them assume XeSS without a shim), and 0010, which
           # ends a fragment shader thread without a render target write of its own with SENDC (a GPU hang otherwise).
           # 0011 lowers NIR halt to returns and IF/ELSE before Jay, whose reconverging HALT for it hangs the GPU with
           # ray tracing (issue #110; Mesa main does the same since 040087be371).
-          - name: stock-26.3.2
-            version: 26.3.2
-            mesa_sha256: a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d
+          - name: stock-26.3.3
+            version: 26.3.3
+            mesa_sha256: 36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025
             patches: >-
               patches/mesa-26.3/0006-anv-cmat-vars-before-jay.patch
               patches/mesa-26.3/0007-jay-avoid-lowering-helper-predication.patch

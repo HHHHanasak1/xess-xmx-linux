@@ -493,13 +493,13 @@ def main():
     all3 = "VK_EXT_descriptor_buffer,VK_EXT_descriptor_heap,VK_KHR_present_wait2"
     no_heap = "VK_EXT_descriptor_buffer,VK_KHR_present_wait2"
     stock = {"VK_DRIVER_FILES": pkg + "/run/intel_icd.json:/usr/share/vulkan/icd.d/nvidia_icd.json",
-             "MESA": "stock-26.3.2", "VK_ADD_LAYER_PATH": pkg + "/layer", "VK_LOADER_LAYERS_ENABLE": "VK_LAYER_XESS_xmx",
+             "MESA": "stock-26.3.3", "VK_ADD_LAYER_PATH": pkg + "/layer", "VK_LOADER_LAYERS_ENABLE": "VK_LAYER_XESS_xmx",
              "ANV_CM_KERNEL_DIR": pkg + "/kernels", "VKD3D_DISABLE_EXTENSIONS": all3}
     patched = {"VK_DRIVER_FILES": pkg + "/run/intel_icd.json", "ANV_CM_KERNEL_DIR": pkg + "/kernels",
                "VKD3D_DISABLE_EXTENSIONS": all3}
     # a stock session as install.sh of an older release left it in perf mode (retired), not installed again: the
     # package's ICD loads the unpatched driver for its MESA
-    old_perf = dict(stock, MESA="perf-26.3.2")
+    old_perf = dict(stock, MESA="perf-26.3.3")
     # xmx-stock.sh: the system's Intel driver with the layer, here in a session of the patched driver
     wrapper = dict(patched, VK_DRIVER_FILES="/usr/share/vulkan/icd.d/intel_icd.x86_64.json",
                    VK_ADD_LAYER_PATH=pkg + "/layer", VK_LOADER_LAYERS_ENABLE="VK_LAYER_XESS_xmx")
@@ -512,7 +512,7 @@ def main():
             ("stock mode, XESS_HEAP=1 with a list of the launch options: the heap taken out, the other two added", stock,
              "XESS_HEAP=1 VKD3D_DISABLE_EXTENSIONS=VK_EXT_foo,VK_EXT_descriptor_heap", "VK_EXT_foo," + no_heap,
              "taken out"),
-            ("stock mode, XESS_HEAP=1 MESA=stock-26.3.2: the heap taken out", stock, "XESS_HEAP=1 MESA=stock-26.3.2",
+            ("stock mode, XESS_HEAP=1 MESA=stock-26.3.3: the heap taken out", stock, "XESS_HEAP=1 MESA=stock-26.3.3",
              no_heap, "taken out"),
             ("stock mode, XESS_HEAP=1 MESA=stock (a prefix: the package's ICD loads the unpatched build for "
              "it as well): the heap taken out", stock, "XESS_HEAP=1 MESA=stock", no_heap, "taken out"),
@@ -522,8 +522,8 @@ def main():
             ("stock mode, XESS_HEAP=OFF: as without it", stock, "XESS_HEAP=OFF", "", None),
             ("stock mode, XESS_HEAP=1 MESA=26.3 (a patched driver for this game): the heap stays off, and why", stock,
              "XESS_HEAP=1 MESA=26.3", "", "patched driver"),
-            ("stock mode, XESS_HEAP=1 MESA=perf-26.3.2 (the retired perf mode: the package's ICD loads the unpatched "
-             "driver for it): the heap taken out", stock, "XESS_HEAP=1 MESA=perf-26.3.2", no_heap, "taken out"),
+            ("stock mode, XESS_HEAP=1 MESA=perf-26.3.3 (the retired perf mode: the package's ICD loads the unpatched "
+             "driver for it): the heap taken out", stock, "XESS_HEAP=1 MESA=perf-26.3.3", no_heap, "taken out"),
             ("stock mode, XESS_HEAP=1 MESA=perf (a prefix: the unpatched driver as well): the heap taken out", stock,
              "XESS_HEAP=1 MESA=perf", no_heap, "taken out"),
             ("a session of the retired perf mode: the session's list as it is", old_perf, "", "", None),
