@@ -33,19 +33,17 @@ The prebuilt drivers in the archive are compiled on Arch Linux and require **gli
 
 ### 1. Session-Wide Driver Mode (`XMX_DRIVER`)
 
-When you run `./install.sh`, it checks your GPU's PCI device ID against the IDs `VK_LAYER_XESS_xmx`'s self-test serves (`layer/gpu-ids.txt`, which is compiled into the layer; the IDs Mesa 26.3 lists):
-* **Xe3:** Panther Lake `0xB080`–`0xB087`, `0xB08F`, `0xB090`, `0xB0A0`, `0xB0B0` and Wildcat Lake `0xFD80`, `0xFD81`. The shim's GPU table in `GpuInfo.cpp` covers all of `0xB080`–`0xB0FF` and `0xFD80`–`0xFD8F`; its other IDs use patched mode.
-* **Xe2:** Lunar Lake `0x6420`, `0x64A0`, `0x64B0` and Battlemage `0xE202`, `0xE209`, `0xE20B`–`0xE20D`, `0xE210`–`0xE212`, `0xE215`, `0xE216`, `0xE220`–`0xE223`, the IDs Mesa 26.3 lists.
+When you run `./install.sh`, it checks your GPU's PCI device ID against the IDs `VK_LAYER_XESS_xmx`'s self-test serves (`layer/gpu-ids.txt`, which is compiled into the layer): the Xe2 and Xe3 GPUs of [hardware.md](hardware.md).
 
 Then `install.sh` selects the session mode automatically:
-* **`stock` mode (default on Xe3 and Xe2):** Sets `MESA=stock-26.3.3` and `VK_ADD_LAYER_PATH=<package>/layer` in `~/.config/environment.d/50-xess-xmx.conf`. It also sets `VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx`, `XMX_LAYER_HELPER`, and `XMX_IGC_DIR` there. On Xe2, an unpatched driver runs every thread with 128 GRF, because nothing turns on Large GRF Mode. So the layer compiles every kernel for 128 GRF there (on Xe3 as well, where it is the faster choice). An offline compile of all 337 XeSS SIMD16 kernel bodies at 128 GRF for Battlemage and Lunar Lake needed no spilling. It cost about 0.6% more instructions on average, and 5–9% in a few convolution kernels. **Xe2 stock mode has not been tested on real Xe2 hardware yet**; if XeSS misbehaves there, use `XMX_DRIVER=patched ./install.sh` and report it.
+* **`stock` mode (default on Xe3 and Xe2):** Sets `MESA=stock-26.3.3` and `VK_ADD_LAYER_PATH=<package>/layer` in `~/.config/environment.d/50-xess-xmx.conf`. It also sets `VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx`, `XMX_LAYER_HELPER`, and `XMX_IGC_DIR` there. On Xe2, an unpatched driver runs every thread with 128 GRF, because nothing turns on Large GRF Mode. So the layer compiles every kernel for 128 GRF there (on Xe3 as well, where it is the faster choice). An offline compile of all 337 XeSS SIMD16 kernel bodies at 128 GRF for Battlemage and Lunar Lake needed no spilling. It cost about 0.6% more instructions on average, and 5–9% in a few convolution kernels. If XeSS misbehaves on Xe2, use `XMX_DRIVER=patched ./install.sh` and report it.
 * **`patched` mode (default on Xe-HPG and any other PCI ID):** Leaves `MESA` unset in the session environment so `lib/libvulkan_intel.so` loads the patched driver named in `lib/active` (`26.3.3` by default). On Xe2 it runs the kernels with their own 256 GRF (`patches/0003`). There the layer leaves Vulkan XeSS games to the patched driver as well.
 
 To override the automatic choice and save it in `run/driver-mode` for future runs of `install.sh`, run one of the following and then **log out and back in** (or reboot):
 
 ```bash
 XMX_DRIVER=patched ./install.sh   # use the patched driver named in lib/active for the whole session
-XMX_DRIVER=stock ./install.sh     # use stock-26.3.3 + VK_LAYER_XESS_xmx (on a GPU other than the Xe3 / Xe2 IDs above the layer declines its self-test and XeSS runs on DP4a)
+XMX_DRIVER=stock ./install.sh     # use stock-26.3.3 + VK_LAYER_XESS_xmx (Xe2 and Xe3 only: elsewhere the layer declines its self-test and XeSS runs on DP4a)
 XMX_DRIVER=auto ./install.sh      # remove run/driver-mode and return to the automatic choice by GPU
 ```
 
