@@ -75,7 +75,7 @@ driver() { # <file> <text> [<linker options>]: a shared object that loads and ho
 # the fallback SPIRV-Tools build (lib/bundled/), which the stand-ins link as the drivers do, with their run path lib/deps
 printf 'int xmx_test_spirv;\n' | "$CC_BIN" -shared -fPIC -x c - -Wl,-soname,libSPIRV-Tools.so -o "$PKG/lib/bundled/libSPIRV-Tools.so" ||
   { echo "install-sandbox: the C compiler failed"; exit 2; }
-for v in 26.1.2 26.3.2 stock-26.3.2; do
+for v in 26.1.2 26.3.3 stock-26.3.3; do
   mkdir -p "$PKG/lib/mesa-$v"
   m=${v#stock-}
   # "vkd3d|DXVK": what a driver with Mesa's driconf defaults compiled in holds (tools/session-check.sh, driver_facts)
@@ -83,7 +83,7 @@ for v in 26.1.2 26.3.2 stock-26.3.2; do
     -lSPIRV-Tools -Wl,-rpath,'$ORIGIN/../deps' || { echo "install-sandbox: the C compiler failed"; exit 2; }
 done
 driver "$PKG/lib/libvulkan_intel.so" "xess-xmx: using the Mesa"
-echo 26.3.2 > "$PKG/lib/active"
+echo 26.3.3 > "$PKG/lib/active"
 printf '#!/bin/sh\nexit 0\n' > "$PKG/igc/neo/bin/ocloc-25.18.1"; chmod +x "$PKG/igc/neo/bin/ocloc-25.18.1"
 touch "$PKG/igc/igc/local/lib/libigc.so.2"
 for f in libxess.dll libxess_fg.dll libxell.dll libxess_dx11.dll; do echo "the SDK's $f" > "$PKG/xess/$f"; done
@@ -102,8 +102,8 @@ EOF
 cat > "$S/bin/vulkaninfo" <<EOF
 #!/bin/sh
 echo "vulkaninfo \$*" >> "$CALLS"
-v=26.3.2
-case "\$VK_DRIVER_FILES" in /usr/share/vulkan/icd.d/*) v=\${XMX_TEST_SYS_MESA:-26.3.2} ;; esac
+v=26.3.3
+case "\$VK_DRIVER_FILES" in /usr/share/vulkan/icd.d/*) v=\${XMX_TEST_SYS_MESA:-26.3.3} ;; esac
 printf 'deviceName = Intel(R) Graphics (PTL)\ndriverInfo = Mesa %s\n' "\$v"
 EOF
 for c in curl pgrep; do printf '#!/bin/sh\necho "%s $*" >> "%s"\nexit 1\n' "$c" "$CALLS" > "$S/bin/$c"; done
@@ -248,7 +248,7 @@ ok "watcher: without downloads and environment" line "$UNITS/xess-xmx-shim.servi
 ok "session check: unit" line "$UNITS/xess-xmx-check.service" "ExecStart=/bin/bash \"$HOME/.config/xess-xmx/session-check.sh\""
 ok "session check: its copy outside the package" test -f "$HOME/.config/xess-xmx/session-check.sh"
 ok "driver check passed" has "$O/install" "== driver check: loads fine"
-ok "driver status" grep -q "^ok .*Mesa 26.3.2" "$HOME/.cache/xess-xmx/driver-status"
+ok "driver status" grep -q "^ok .*Mesa 26.3.3" "$HOME/.cache/xess-xmx/driver-status"
 ok "systemd: session environment set" grep -q "^systemctl --user set-environment VK_DRIVER_FILES=$PKG/run/intel_icd.json" "$CALLS"
 ok "systemd: watcher enabled" line "$CALLS" "systemctl --user enable xess-xmx-shim.path"
 ok "systemd: session check enabled" line "$CALLS" "systemctl --user enable xess-xmx-check.service"
@@ -267,17 +267,17 @@ ok "switch-driver.sh 26.1" run "$O/switch" bash "$PKG/tools/switch-driver.sh" 26
 ok "switch: lib/active" is "$PKG/lib/active" 26.1.2
 ok "switch: list" run "$O/list" bash "$PKG/tools/switch-driver.sh"
 ok "switch: the default is marked" line "$O/list" "* 26.1.2 (default)"
-ok "switch: the unpatched driver is listed" line "$O/list" "  stock-26.3.2"
+ok "switch: the unpatched driver is listed" line "$O/list" "  stock-26.3.3"
 no "switch: no such driver" run "$O/switch2" bash "$PKG/tools/switch-driver.sh" 99
 ok "switch: lib/active stays" is "$PKG/lib/active" 26.1.2
 ok "switch-driver.sh 26.3" run "$O/switch3" bash "$PKG/tools/switch-driver.sh" 26.3
-ok "switch: back" is "$PKG/lib/active" 26.3.2
+ok "switch: back" is "$PKG/lib/active" 26.3.3
 no "switch: the unpatched driver cannot be the default" run "$O/switch4" bash "$PKG/tools/switch-driver.sh" stock
 ok "switch: says how that one is chosen" has "$O/switch4" "XMX_DRIVER=stock ./install.sh"
 # the driver of the retired perf mode, as an older release left it in lib/ (a new release unpacked over it): not one
 # of the package's drivers any more. The next run of install.sh removes it (4)
-mkdir -p "$PKG/lib/mesa-perf-26.3.2"
-driver "$PKG/lib/mesa-perf-26.3.2/libvulkan_intel.so" "Mesa 26.3.2 xess-xmx-perf vkd3d|DXVK cmk2-c1"
+mkdir -p "$PKG/lib/mesa-perf-26.3.3"
+driver "$PKG/lib/mesa-perf-26.3.3/libvulkan_intel.so" "Mesa 26.3.3 xess-xmx-perf vkd3d|DXVK cmk2-c1"
 # and a link under such a name, to a folder of the user's own
 mkdir "$S/own-build" && echo "the user's build log" > "$S/own-build/build.log"
 driver "$S/own-build/libvulkan_intel.so" "Mesa 26.3.1 xess-xmx-perf"
@@ -285,40 +285,40 @@ ln -s "$S/own-build" "$PKG/lib/mesa-perf-26.3.1"
 ok "switch: list, next to a perf driver an older release left" run "$O/list2" bash "$PKG/tools/switch-driver.sh"
 no "switch: that driver is not listed" grep -q perf "$O/list2"
 no "switch: nor chosen" run "$O/switch5" bash "$PKG/tools/switch-driver.sh" perf
-ok "switch: lib/active stays" is "$PKG/lib/active" 26.3.2
+ok "switch: lib/active stays" is "$PKG/lib/active" 26.3.3
 
 # ---- 4. stock mode: the unpatched driver and the layer
 ok "install.sh, stock mode" run "$O/install3" env XMX_DRIVER=stock bash "$PKG/install.sh"
-ok "stock: unpatched Mesa" line "$ENVF" "MESA=stock-26.3.2"
+ok "stock: unpatched Mesa" line "$ENVF" "MESA=stock-26.3.3"
 ok "stock: layer folder" line "$ENVF" "VK_ADD_LAYER_PATH=$PKG/layer"
 ok "stock: layer on" line "$ENVF" "VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx"
 ok "stock: compile script" line "$ENVF" "XMX_LAYER_HELPER=$PKG/tools/cm-compile.sh"
 ok "stock: compiler" line "$ENVF" "XMX_IGC_DIR=$PKG/igc"
 ok "stock: mode kept" is "$PKG/run/driver-mode" stock
 ok "stock: what the session check tests" is "$PKG/run/session-driver" stock
-ok "stock: the driver check tested the unpatched driver" has "$HOME/.cache/xess-xmx/driver-status" "$PKG/lib/mesa-stock-26.3.2/libvulkan_intel.so"
-ok "stock: the perf driver an older release left is gone" test ! -e "$PKG/lib/mesa-perf-26.3.2"
-ok "stock: and said so" has "$O/install3" "lib/mesa-perf-26.3.2 (perf mode was retired)"
+ok "stock: the driver check tested the unpatched driver" has "$HOME/.cache/xess-xmx/driver-status" "$PKG/lib/mesa-stock-26.3.3/libvulkan_intel.so"
+ok "stock: the perf driver an older release left is gone" test ! -e "$PKG/lib/mesa-perf-26.3.3"
+ok "stock: and said so" has "$O/install3" "lib/mesa-perf-26.3.3 (perf mode was retired)"
 ok "stock: a link under such a name goes, the files it leads to stay" \
   test ! -L "$PKG/lib/mesa-perf-26.3.1" -a -f "$S/own-build/libvulkan_intel.so" -a -f "$S/own-build/build.log"
-ok "stock: the other drivers stay" test -f "$PKG/lib/mesa-stock-26.3.2/libvulkan_intel.so" -a -f "$PKG/lib/mesa-26.3.2/libvulkan_intel.so"
+ok "stock: the other drivers stay" test -f "$PKG/lib/mesa-stock-26.3.3/libvulkan_intel.so" -a -f "$PKG/lib/mesa-26.3.3/libvulkan_intel.so"
 
 # ---- 4b. the retired perf mode: XMX_DRIVER=perf, the choice of it that an older release kept, and a session still
 # set to it are stock mode, and said so
 : > "$CALLS"
 ok "install.sh, XMX_DRIVER=perf" run "$O/perf" env XMX_DRIVER=perf bash "$PKG/install.sh"
 ok "perf: says that perf mode was retired" has "$O/perf" "perf mode was retired"
-ok "perf: the unpatched Mesa" line "$ENVF" "MESA=stock-26.3.2"
+ok "perf: the unpatched Mesa" line "$ENVF" "MESA=stock-26.3.3"
 ok "perf: layer on" line "$ENVF" "VK_LOADER_LAYERS_ENABLE=VK_LAYER_XESS_xmx"
 ok "perf: kept as stock" is "$PKG/run/driver-mode" stock
 ok "perf: what the session check tests" is "$PKG/run/session-driver" stock
 ok "perf: the driver check tested the unpatched driver" \
-  has "$HOME/.cache/xess-xmx/driver-status" "$PKG/lib/mesa-stock-26.3.2/libvulkan_intel.so"
-ok "perf: the session gets the unpatched driver" grep -q "^systemctl --user set-environment MESA=stock-26.3.2 " "$CALLS"
+  has "$HOME/.cache/xess-xmx/driver-status" "$PKG/lib/mesa-stock-26.3.3/libvulkan_intel.so"
+ok "perf: the session gets the unpatched driver" grep -q "^systemctl --user set-environment MESA=stock-26.3.3 " "$CALLS"
 echo perf > "$PKG/run/driver-mode"   # the choice as an older release kept it
 ok "install.sh with perf kept by an older release" run "$O/perf2" bash "$PKG/install.sh"
 ok "perf kept: says that perf mode was retired" has "$O/perf2" "perf mode was retired"
-ok "perf kept: the unpatched Mesa" line "$ENVF" "MESA=stock-26.3.2"
+ok "perf kept: the unpatched Mesa" line "$ENVF" "MESA=stock-26.3.3"
 ok "perf kept: kept as stock from now on" is "$PKG/run/driver-mode" stock
 ok "install.sh again" run "$O/perf3" bash "$PKG/install.sh"
 no "again: no word of perf mode any more" has "$O/perf3" "perf mode was retired"
@@ -326,22 +326,22 @@ no "an unknown mode is refused" run "$O/bad" env XMX_DRIVER=fast bash "$PKG/inst
 ok "refused: the modes named" has "$O/bad" "(auto, stock, patched)"
 ok "refused: the mode stays" is "$PKG/run/driver-mode" stock
 # a session that install.sh of an older release set to perf mode, a new release unpacked over it and install.sh not
-# run again (MESA=perf-26.3.2, which the package's ICD replaces by the unpatched driver)
+# run again (MESA=perf-26.3.3, which the package's ICD replaces by the unpatched driver)
 echo perf > "$PKG/run/session-driver"
-ok "session check, a perf session: fine" run "$O/pcheck" env MESA=perf-26.3.2 bash "$PKG/tools/session-check.sh"
+ok "session check, a perf session: fine" run "$O/pcheck" env MESA=perf-26.3.3 bash "$PKG/tools/session-check.sh"
 ok "session check, a perf session: stock mode, the unpatched driver" \
-  has "$O/pcheck" "stock mode, stock-26.3.2: the package's ANV loads"
+  has "$O/pcheck" "stock mode, stock-26.3.3: the package's ANV loads"
 ok "session check, a perf session: says that perf mode was retired" has "$O/pcheck" "perf mode was retired"
 ok "session check, a perf session: the driver checked" \
-  has "$HOME/.cache/xess-xmx/driver-status" "$PKG/lib/mesa-stock-26.3.2/libvulkan_intel.so"
-cp "$PKG/lib/mesa-stock-26.3.2/libvulkan_intel.so" "$S/goods.so"
-echo "not a library" > "$PKG/lib/mesa-stock-26.3.2/libvulkan_intel.so"
+  has "$HOME/.cache/xess-xmx/driver-status" "$PKG/lib/mesa-stock-26.3.3/libvulkan_intel.so"
+cp "$PKG/lib/mesa-stock-26.3.3/libvulkan_intel.so" "$S/goods.so"
+echo "not a library" > "$PKG/lib/mesa-stock-26.3.3/libvulkan_intel.so"
 ok "session check, a perf session, the driver does not load: the session goes on" \
-  run "$O/pcheck2" env MESA=perf-26.3.2 bash "$PKG/tools/session-check.sh"
+  run "$O/pcheck2" env MESA=perf-26.3.3 bash "$PKG/tools/session-check.sh"
 ok "session check, a perf session: the system's drivers, the layer off" \
   grep -q "^systemctl --user set-environment MESA= VK_ADD_LAYER_PATH= VK_LOADER_LAYERS_ENABLE=\$" "$CALLS"
-ok "session check, a perf session: no patched driver takes over" is "$PKG/lib/active" 26.3.2
-cp "$S/goods.so" "$PKG/lib/mesa-stock-26.3.2/libvulkan_intel.so"
+ok "session check, a perf session: no patched driver takes over" is "$PKG/lib/active" 26.3.3
+cp "$S/goods.so" "$PKG/lib/mesa-stock-26.3.3/libvulkan_intel.so"
 echo stock > "$PKG/run/session-driver"
 
 # ---- 4c. the choice by GPU (XMX_DRIVER=auto, or no choice made before)
@@ -351,20 +351,20 @@ auto() { # <case> <pci folder> -> what the session runs after XMX_DRIVER=auto ./
 }
 ok "by GPU, Xe3: stock" test "$(auto xe3 xe3)" = stock
 ok "by GPU, Xe3: no mode kept" test ! -e "$PKG/run/driver-mode"
-ok "by GPU, Xe3: the environment" line "$ENVF" "MESA=stock-26.3.2"
+ok "by GPU, Xe3: the environment" line "$ENVF" "MESA=stock-26.3.3"
 ok "by GPU, Xe2: stock" test "$(auto xe2 xe2)" = stock
-ok "by GPU, Xe2: the environment" line "$ENVF" "MESA=stock-26.3.2"
+ok "by GPU, Xe2: the environment" line "$ENVF" "MESA=stock-26.3.3"
 ok "by GPU, Xe3 and Xe2 in one machine: stock" test "$(auto both both)" = stock
 ok "by GPU, Xe-HPG: patched" test "$(auto hpg hpg)" = patched
 ok "by GPU, none of the layer's GPUs: patched" test "$(auto none none)" = patched
-mv "$PKG/lib/mesa-stock-26.3.2" "$S/stock.away"
+mv "$PKG/lib/mesa-stock-26.3.3" "$S/stock.away"
 ok "by GPU, Xe3, a package without the unpatched driver (the perf driver left): patched" \
   test "$(auto xe3-nostock xe3)" = patched
-mkdir "$PKG/lib/mesa-perf-26.3.2" && touch "$PKG/lib/mesa-perf-26.3.2/libvulkan_intel.so"
+mkdir "$PKG/lib/mesa-perf-26.3.3" && touch "$PKG/lib/mesa-perf-26.3.3/libvulkan_intel.so"
 no "stock mode without that driver is refused" run "$O/stock3" env XMX_DRIVER=stock bash "$PKG/install.sh"
 no "so is XMX_DRIVER=perf" run "$O/perf4" env XMX_DRIVER=perf bash "$PKG/install.sh"
-ok "... and nothing is removed then" test -f "$PKG/lib/mesa-perf-26.3.2/libvulkan_intel.so"
-mv "$S/stock.away" "$PKG/lib/mesa-stock-26.3.2"
+ok "... and nothing is removed then" test -f "$PKG/lib/mesa-perf-26.3.3/libvulkan_intel.so"
+mv "$S/stock.away" "$PKG/lib/mesa-stock-26.3.3"
 # a mode chosen once stays: patched chosen on Xe3 is not replaced by that GPU's default
 ok "install.sh, patched chosen on Xe3" \
   run "$O/keep" env XMX_DRIVER=patched XMX_PCI_DEVICES="$S/pci/xe3" bash "$PKG/install.sh"
@@ -404,8 +404,8 @@ drivers half
 ok "lib/deps: session check, half an answer kept by an older release" run "$O/deps3" bash "$PKG/tools/session-check.sh"
 ok "lib/deps: ... the drivers' library stays" test -f "$DEPS/libSPIRV-Tools.so"
 # another build of the same size in a driver's place, with its time and inode (a release unpacked over an older one)
-so="$PKG/lib/mesa-26.3.2/libvulkan_intel.so"; cp -p "$so" "$S/keep.so"; same=$(stat -c '%s %.Y %i' "$so")
-driver "$S/another.so" "Mesa 26.3.2 vkd3x|DXVK cmk2-c1" -L"$PKG/lib/bundled" -Wl,--no-as-needed -lSPIRV-Tools \
+so="$PKG/lib/mesa-26.3.3/libvulkan_intel.so"; cp -p "$so" "$S/keep.so"; same=$(stat -c '%s %.Y %i' "$so")
+driver "$S/another.so" "Mesa 26.3.3 vkd3x|DXVK cmk2-c1" -L"$PKG/lib/bundled" -Wl,--no-as-needed -lSPIRV-Tools \
   -Wl,-rpath,'$ORIGIN/../deps'
 cat "$S/another.so" > "$so"; touch -r "$S/keep.so" "$so"
 ok "another build in a driver's place: the same size, time and inode" test "$(stat -c '%s %.Y %i' "$so")" = "$same"
@@ -438,8 +438,8 @@ ok "kernel cache: the driver's files and other files are not the layer's to remo
 STATUS="$HOME/.cache/xess-xmx/driver-status"
 no "driconf: no note for a driver with its own defaults" grep -q "note: this driver" "$STATUS"
 mkdir "$S/drv-system" "$S/drv-none"
-driver "$S/drv-system/libvulkan_intel.so" "Mesa 26.3.2 /usr/share/drirc.d cmk2-c1"
-driver "$S/drv-none/libvulkan_intel.so" "Mesa 26.3.2 /usr/local/share/drirc.d cmk2-c1"
+driver "$S/drv-system/libvulkan_intel.so" "Mesa 26.3.3 /usr/share/drirc.d cmk2-c1"
+driver "$S/drv-none/libvulkan_intel.so" "Mesa 26.3.3 /usr/local/share/drirc.d cmk2-c1"
 check_lib() { # <driver> [variable=value ...]: the session check's dry run on that driver
   local lib=$1; shift
   rm -f "$HOME/.cache/xess-xmx/system-mesa"   # the system's Mesa version is asked again (XMX_TEST_SYS_MESA)
@@ -449,22 +449,22 @@ check_lib() { # <driver> [variable=value ...]: the session check's dry run on th
 }
 ok "driconf: a driver on the system's files, another Mesa there" run "$O/drirc1" check_lib "$S/drv-system/libvulkan_intel.so" XMX_TEST_SYS_MESA=26.1.2
 ok "driconf: ... is reported with the system's version" has "$STATUS" "takes Mesa's per-game defaults from the system's /usr/share/drirc.d, which belongs to Mesa 26.1.2"
-ok "driconf: a driver on the system's files, the same Mesa there" run "$O/drirc1b" check_lib "$S/drv-system/libvulkan_intel.so" XMX_TEST_SYS_MESA=26.3.2
+ok "driconf: a driver on the system's files, the same Mesa there" run "$O/drirc1b" check_lib "$S/drv-system/libvulkan_intel.so" XMX_TEST_SYS_MESA=26.3.3
 no "driconf: ... is not reported" grep -q "note: this driver" "$STATUS"
 ok "driconf: a driver without defaults" run "$O/drirc2" check_lib "$S/drv-none/libvulkan_intel.so"
 ok "driconf: ... is reported" has "$STATUS" "this driver has no driconf defaults"
-ok "driconf: DRIRC_CONFIGDIR in the session" run "$O/drirc3" check_lib "$PKG/lib/mesa-26.3.2/libvulkan_intel.so" DRIRC_CONFIGDIR=/somewhere
+ok "driconf: DRIRC_CONFIGDIR in the session" run "$O/drirc3" check_lib "$PKG/lib/mesa-26.3.3/libvulkan_intel.so" DRIRC_CONFIGDIR=/somewhere
 ok "driconf: ... is reported as ignored by a driver with its own defaults" has "$STATUS" "DRIRC_CONFIGDIR is set: this driver ignores it"
-ok "driconf: DRIRC_CONFIGDIR and a driver on the system's files" run "$O/drirc4" check_lib "$S/drv-system/libvulkan_intel.so" DRIRC_CONFIGDIR=/somewhere XMX_TEST_SYS_MESA=26.3.2
+ok "driconf: DRIRC_CONFIGDIR and a driver on the system's files" run "$O/drirc4" check_lib "$S/drv-system/libvulkan_intel.so" DRIRC_CONFIGDIR=/somewhere XMX_TEST_SYS_MESA=26.3.3
 ok "driconf: ... is reported as read by that driver" has "$STATUS" "DRIRC_CONFIGDIR is set: this driver and the system's Mesa drivers read that folder"
 rm -f "$HOME/.cache/xess-xmx/system-mesa"
 ok "driconf: the status of the session's driver again" run "$O/check1b" bash "$PKG/tools/session-check.sh" --dry-run
 no "driconf: ... without a note" grep -q "note: this driver\|DRIRC_CONFIGDIR is set" "$STATUS"
-cp "$PKG/lib/mesa-26.3.2/libvulkan_intel.so" "$S/good.so"
-echo "not a library" > "$PKG/lib/mesa-26.3.2/libvulkan_intel.so"
+cp "$PKG/lib/mesa-26.3.3/libvulkan_intel.so" "$S/good.so"
+echo "not a library" > "$PKG/lib/mesa-26.3.3/libvulkan_intel.so"
 no "session check, dry run: the broken driver fails" run "$O/check2" bash "$PKG/tools/session-check.sh" --dry-run
 ok "session check, dry run: status" grep -q "^FAILED " "$HOME/.cache/xess-xmx/driver-status"
-ok "session check, dry run: nothing switched" is "$PKG/lib/active" 26.3.2
+ok "session check, dry run: nothing switched" is "$PKG/lib/active" 26.3.3
 ok "session check: another driver of the package takes over" run "$O/check3" bash "$PKG/tools/session-check.sh"
 ok "session check: lib/active" is "$PKG/lib/active" 26.1.2
 ok "session check: says so" has "$O/check3" "switched to the package's Mesa 26.1.2 driver"
@@ -474,8 +474,8 @@ echo "not a library" > "$PKG/lib/mesa-26.1.2/libvulkan_intel.so"
 ok "session check: no driver loads, the session goes on" run "$O/check4" bash "$PKG/tools/session-check.sh"
 ok "session check: the session gets the system's drivers back" grep -q "^systemctl --user set-environment VK_DRIVER_FILES=.* VKD3D_DISABLE_EXTENSIONS= ANV_CM_KERNEL_DIR= ANV_CM_HELPER=\$" "$CALLS"
 no "session check: the package's ICD is not in that list" grep -q "set-environment VK_DRIVER_FILES=[^ ]*$PKG" "$CALLS"
-cp "$S/good.so" "$PKG/lib/mesa-26.3.2/libvulkan_intel.so"; cp "$S/good2.so" "$PKG/lib/mesa-26.1.2/libvulkan_intel.so"
-echo 26.3.2 > "$PKG/lib/active"
+cp "$S/good.so" "$PKG/lib/mesa-26.3.3/libvulkan_intel.so"; cp "$S/good2.so" "$PKG/lib/mesa-26.1.2/libvulkan_intel.so"
+echo 26.3.3 > "$PKG/lib/active"
 # the copy outside the package: runs the package's check, and without the package folder points the session back
 ok "session check copy: runs the package's" run "$O/stub" bash "$HOME/.config/xess-xmx/session-check.sh" --dry-run
 mv "$PKG" "$PKG.gone"; : > "$CALLS"
@@ -696,7 +696,7 @@ if [ -x "$GEN" ]; then
   ok "session environment: the package's ICD first" test "$(sess VK_DRIVER_FILES | cut -d: -f1)" = "$P2/run/intel_icd.json"
   ok "session environment: kernel folder" test "$(sess ANV_CM_KERNEL_DIR)" = "$P2/kernels"
   ok "session environment: compile script" test "$(sess ANV_CM_HELPER)" = "$P2/tools/cm-compile.sh"
-  ok "session environment: unpatched Mesa" test "$(sess MESA)" = stock-26.3.2
+  ok "session environment: unpatched Mesa" test "$(sess MESA)" = stock-26.3.3
   ok "session environment: layer folder" test "$(sess VK_ADD_LAYER_PATH)" = "$P2/layer"
   ok "session environment: the layer's compile script" test "$(sess XMX_LAYER_HELPER)" = "$P2/tools/cm-compile.sh"
   ok "session environment: compiler" test "$(sess XMX_IGC_DIR)" = "$P2/igc"

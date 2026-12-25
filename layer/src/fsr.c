@@ -68,7 +68,7 @@ xfsr_env_bad(void)
  * (process_intel_debug_variable does not read INTEL_JAY), and brw sends every render target write with SENDC; SteamOS's
  * 26.1.2 ran the measurements with the mode. Jay compiles by default from 26.3.0 on (Xe2, Xe3). To add a release with
  * Mesa's own fix (dc4d2685f2a, the half of 0010 in jay_emit_eot, with which a 26.3.2 build ran the Wukong benchmark
- * through): check that the release has the commit, then add its version, e.g. "26.3.3". */
+ * through): check that the release has the commit, then add its version (26.3.3 does not have it). */
 static const char *const known_any[] = {
    "26.1.",
 };

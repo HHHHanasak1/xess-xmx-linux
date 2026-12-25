@@ -48,7 +48,7 @@ const char *xfsr_env_bad(void);
 bool xfsr_wanted(const char *engine);
 
 /* ---- the driver: where the unset switch means fixed ----
- * Mesa 26.3.0 to 26.3.2 as released end a fragment shader thread that writes no render target of its own (a shader
+ * Mesa 26.3.0 to 26.3.3 as released end a fragment shader thread that writes no render target of its own (a shader
  * that discards every pixel, or whose lanes are all demoted) with a plain SEND instead of SENDC (Jay: jay_emit_eot,
  * setup_exit_block), so the thread can retire ahead of the threads before it on the same pixels. Compiled per pixel,
  * as the fixed variants have it, such a shader can hang the render engine (Arc B390: the Black Myth: Wukong benchmark
@@ -66,7 +66,7 @@ bool xfsr_driver_known(const char *driver_info, bool package);
 bool xfsr_package_driver(const char *driver, const char *layer);
 /* why an unset XMX_LAYER_FSR does nothing on a driver xfsr_driver_known does not take, for the log */
 #define XFSR_WHY_DRIVER                                                                                               \
-   "a driver not known to have the fix for a GPU hang at the fixed rate (Mesa 26.3.0 to 26.3.2 as released lack "    \
+   "a driver not known to have the fix for a GPU hang at the fixed rate (Mesa 26.3.0 to 26.3.3 as released lack "    \
    "it); XMX_LAYER_FSR=fixed turns it on"
 
 /* ---- the rule ----

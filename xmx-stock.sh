@@ -22,7 +22,7 @@
 #   ANV_CM_KERNEL_DIR, ANV_CM_HELPER   left as they are: only the patched driver reads them, and the layer prefers
 #                     XMX_LAYER_HELPER
 #   XMX_LAYER_FSR     left as it is: unset, the layer turns its fixed shading rate on only for a driver it knows not
-#                     to hang the GPU with it (Mesa 26.3.0 to 26.3.2 as released do), and its log says which
+#                     to hang the GPU with it (Mesa 26.3.0 to 26.3.3 as released do), and its log says which
 # XMX_STOCK_ICD=<json>[:<json>]: the Intel ICD(s) to use instead of the system's (e.g. a Mesa built by hand).
 # If the layer or a system Intel ICD is missing, the game starts unchanged (one line on stderr says why).
 PKG="$(cd "$(dirname "$0")" && pwd)"
