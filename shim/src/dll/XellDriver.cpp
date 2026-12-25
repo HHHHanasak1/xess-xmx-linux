@@ -8,8 +8,11 @@
 //  1. At context creation it takes the DXGI adapter of the device and goes on as on an Intel GPU only if the adapter's
 //     vendor id is Intel's (0x8086) and ntdll.dll has no export named wine_get_version. Under Wine that export
 //     exists, so libxell goes straight to "[XeLL] Using built-in context" without loading
-//     igdext64.dll at all: no GetSupportedVersions, no LatencyReductionExt, nothing for the shim to see. Nothing in
-//     Proton hides that export; the shim does it for libxell alone (below).
+//     igdext64.dll at all: no GetSupportedVersions, no LatencyReductionExt, nothing for the shim to see. The probe hides
+//     the export from libxell alone (below). GE-Proton hides it from some games as a whole (wine-staging's HideWineExports;
+//     The Witcher 3, whose 5.0 update turns ray tracing off under Wine): libxell then went on to 2. and made no context
+//     ("unsupported device"), and the game left XeSS frame generation off (#122). There the shim shows it to libxell
+//     (below), which works as it does everywhere else under Wine.
 //  2. Otherwise it loads igdext64.dll (INTC_ALT_DRIVER_EXTENSIONS_PATH, the driver folder, the current folder),
 //     asks GetSupportedVersions for HW feature level 5 or 4 with API version 13 (exact match on both; the shim lists
 //     5/13 and 4/13), creates an extension context, and requires
@@ -20,8 +23,9 @@
 //  3. Only then "Intel Extensions initialized." and "Latency reduction enabled." (else "... - Cross Vendor."): it polls the
 //     render-submit timing buffers for the CPU and GPU timestamps of each frame's submission ("[Driver] Driver timestamps
 //     not available for frame", "GetRenderStartTimestamp failed Map") and reports the present sequence / generated-frame
-//     count through the two Set* calls. XELL_FORCE_CROSS_VENDOR=1 (also HKLM\SOFTWARE\Intel\XeLL) forces the fallback;
-//     XELL_FORCE_LOGS_TO_FILE=1 writes libxell.log in 1.3.2.10 (1.3.0.5 only has OutputDebugString: the Proton log).
+//     count through the two Set* calls. XELL_FORCE_CROSS_VENDOR is among the DLL's strings, but 1.3.0.5 and 1.3.2.10
+//     do not take it (tried 2026-12-24). XELL_FORCE_LOGS_TO_FILE=1 writes libxell.log in 1.3.2.10 (1.3.0.5 only has
+//     OutputDebugString: the Proton log).
 //     igxell.dll is a different, optional mechanism (XeLL's "driver DLL context", a newer XeLL carried by the Windows
 //     driver) and is not needed for driver timings.
 //
@@ -31,7 +35,7 @@
 // to the render-submit timing buffers (guard pages), to work out the undocumented buffer layout. IGDEXT_XELL_TELEMETRY=1
 // additionally answers GetDisplayTelemetry with a zeroed buffer instead of E_NOTIMPL. The probe is in a debug build only
 // (IGDEXT_DEBUG: the debug package's igdext64.dll, tools/xell-probe.sh). Without IGDEXT_XELL_PROBE, and in a regular
-// build, nothing here is active and every function answers "not supported", as before.
+// build, only the import hook for games that Wine is hidden from is active, and every function answers "not supported".
 #include "Stdafx.h"
 #include "Trace.h"
 #include "LdrNotify.h"
@@ -122,23 +126,27 @@ uint8_t* GuardedBuffer(size_t size)
 }
 
 
-#ifdef IGDEXT_DEBUG
-// ---- hiding wine_get_version from libxell.dll ----------------------------------------------------------------------
+// ---- wine_get_version as libxell.dll sees it: hidden by the probe, shown where Proton hides it from the game -----------
 namespace
 {
 typedef FARPROC (WINAPI* PFN_GetProcAddress)(HMODULE, LPCSTR);
 PFN_GetProcAddress g_realGetProcAddress = nullptr;
-volatile LONG g_wineHidden = 0;
+volatile LONG g_wineAsked = 0;
+
+const char* __cdecl WineVersion() { return "(hidden from the game)"; }   // libxell only looks whether there is one
 
 FARPROC WINAPI XellGetProcAddress(HMODULE m, LPCSTR name)
 {
-    if (((uintptr_t)name >> 16) != 0 && strcmp(name, "wine_get_version") == 0)
+    if (((uintptr_t)name >> 16) == 0 || strcmp(name, "wine_get_version") != 0) return g_realGetProcAddress(m, name);
+    const bool first = InterlockedIncrement(&g_wineAsked) == 1;
+    if (ProbeVersion() > 0)
     {
-        if (InterlockedIncrement(&g_wineHidden) == 1) TraceF("XELLPROBE hid wine_get_version from libxell.dll");
+        if (first) TraceF("XELLPROBE hid wine_get_version from libxell.dll");
         SetLastError(ERROR_PROC_NOT_FOUND);
         return nullptr;
     }
-    return g_realGetProcAddress(m, name);
+    if (first) TraceF("Proton hides Wine from this game: libxell.dll is shown wine_get_version, for its cross-vendor mode");
+    return (FARPROC)WineVersion;
 }
 
 // Replace one entry of a module's import address table. Walks the PE import directory of the mapped image.
@@ -172,7 +180,7 @@ bool PatchImport(HMODULE mod, const char* dllName, const char* funcName, void* h
     return false;
 }
 
-void HideWineFrom(HMODULE libxell)
+void HookImportOf(HMODULE libxell)
 {
     if (!libxell) return;
     void* orig = nullptr;
@@ -182,33 +190,32 @@ void HideWineFrom(HMODULE libxell)
         // a reloaded libxell.dll (same or another address) has a fresh import table and is hooked again; the real
         // GetProcAddress is the same kernel32 export each time
         g_realGetProcAddress = (PFN_GetProcAddress)orig;
-        TraceF("XELLPROBE libxell.dll %p: GetProcAddress import hooked (wine_get_version will be hidden)", libxell);
+        TraceF("libxell.dll %p: GetProcAddress import hooked (wine_get_version)", libxell);
     }
-    else TraceF("XELLPROBE libxell.dll %p: GetProcAddress import not found, cannot hide wine_get_version", libxell);
+    else TraceF("libxell.dll %p: GetProcAddress import not found, wine_get_version stays as it is", libxell);
 }
 
 // the loader's notification (LdrNotify.h): libxell.dll is hooked as it is mapped
 VOID CALLBACK OnDllLoaded(ULONG reason, const LdrDllNotificationData* data, PVOID)
 {
     if (reason == kLdrDllLoaded && data && LdrDllNameIs(data->BaseDllName, L"libxell.dll"))
-        HideWineFrom((HMODULE)data->DllBase);
+        HookImportOf((HMODULE)data->DllBase);
 }
 }
 
-// Called once from DllMain (Trace.cpp). With IGDEXT_XELL_PROBE set: hook libxell.dll now if it is already loaded, and
-// watch for it loading later. If the game created its XeLL context before the shim was loaded, that context stays
-// cross-vendor; toggling frame generation off and on in the game recreates it.
-void StartXellDriverProbe()
+// Called once from DllMain (Trace.cpp), for a game that Proton hides Wine from and for the probe: hook libxell.dll now if it
+// is already loaded, and watch for it loading later. A XeLL context the game made before the shim was loaded (XeSS loads
+// it) stays as it is, or failed; switching frame generation off and on in the game makes a new one.
+void StartXellImportHook()
 {
-    if (ProbeVersion() <= 0) return;
-    HideWineFrom(GetModuleHandleW(L"libxell.dll"));
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ProbeVersion() <= 0 && (!ntdll || GetProcAddress(ntdll, "wine_get_version"))) return;   // libxell sees Wine by itself
+    HookImportOf(GetModuleHandleW(L"libxell.dll"));
     auto reg = ntdll ? (PFN_LdrRegisterDllNotification)GetProcAddress(ntdll, "LdrRegisterDllNotification") : nullptr;
     PVOID cookie = nullptr;
     if (!reg || reg(0, OnDllLoaded, nullptr, &cookie) != 0)
-        TraceF("XELLPROBE LdrRegisterDllNotification unavailable: libxell.dll must already be loaded when the shim loads");
+        TraceF("LdrRegisterDllNotification unavailable: libxell.dll must already be loaded when the shim loads");
 }
-#endif
 
 extern "C" {
 
