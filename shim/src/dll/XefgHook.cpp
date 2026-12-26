@@ -404,6 +404,18 @@ static int32_t Hook_XefgUiState(void* ctx, uint32_t state)
     return r;
 }
 
+// IGDEXT_XEFG_TAG=1: XeSS-FG's own debug marks on every generated frame (magenta squares in the corners, a line down each
+// side), so that one screenshot tells a generated frame from a rendered one
+typedef int32_t (*PFN_XefgDebug)(void* ctx, int32_t feature, uint32_t enable, void* arg);
+static PFN_XefgDebug g_fgDebug;
+static bool g_fgTag = false;
+static void XefgTagFrames(void* ctx)
+{
+    if (!g_fgTag) return;
+    const int32_t r = g_fgDebug ? g_fgDebug(ctx, 1, 1, nullptr) : -1;   // 1: XEFG_SWAPCHAIN_DEBUG_FEATURE_TAG_INTERPOLATED_FRAMES
+    FLog("  IGDEXT_XEFG_TAG=1: marks on generated frames -> %d", r);
+}
+
 // xefgSwapChainSetEnabled(ctx, enable): XeSS-FG's on/off switch, the low latency's source for "frame generation on"
 typedef int32_t (*PFN_XefgSetEnabled)(void* ctx, uint32_t enable);
 static PFN_XefgSetEnabled g_fgSetEnabled;
@@ -413,6 +425,7 @@ static int32_t Hook_XefgSetEnabled(void* ctx, uint32_t enable)
     if (r == 0) { g_fgSource = "xefgSwapChainSetEnabled"; InterlockedExchange(&g_fgState, enable != 0); }
     if (r == 0 && enable) ProxyFromContext(ctx);
     FLog("xefgSwapChainSetEnabled(%u) -> %d", enable, r);
+    if (r == 0 && enable) XefgTagFrames(ctx);
     return r;
 }
 
@@ -547,6 +560,7 @@ static bool XefgInstallHooks()
         g_fgSetLog = (PFN_XefgSetLog) GetProcAddress(m, "xefgSwapChainSetLoggingCallback");
         g_fgGetInit = (PFN_XefgGetInit) GetProcAddress(m, "xefgSwapChainD3D12GetInitializationParameters");
         g_fgDestroy = (PFN_XefgDestroy) GetProcAddress(m, "xefgSwapChainDestroy");
+        g_fgDebug = (PFN_XefgDebug) GetProcAddress(m, "xefgSwapChainEnableDebugFeature");
         for (auto& h : hooks)
         {
             // PatchThunk stores the original before the jmp goes live, so the hook never sees a null original
@@ -600,16 +614,17 @@ void StartXefgHook()
 {
     // the log (IGDEXT_XEFG_LOG=1), the frame generation override (XESS_FG), the low latency (its on/off source, after
     // StartXellHook set g_capAuto; the swap chain's frame latency goes by itself only with it), a frame latency that
-    // IGDEXT_XEFG_LATENCY_FRAMES sets, the swap chain's images (IGDEXT_XEFG_SWAPCHAIN_IMAGES) or XeSS-FG's Present on
-    // a thread of the shim (IGDEXT_XEFG_ASYNC, also read by StartXellHook) need the hooks
+    // IGDEXT_XEFG_LATENCY_FRAMES sets, the swap chain's images (IGDEXT_XEFG_SWAPCHAIN_IMAGES), XeSS-FG's Present on a
+    // thread of the shim (IGDEXT_XEFG_ASYNC, also read by StartXellHook) or the marks (IGDEXT_XEFG_TAG) need the hooks
     g_fgLog = EnvInt("IGDEXT_XEFG_LOG", 0) != 0;
+    g_fgTag = EnvInt("IGDEXT_XEFG_TAG", 0) != 0;
     const bool raise = EnvInt("XESS_FG", 0) >= 2;   // also 2..4: the game's own number
     g_fgVendor = raise && EnvInt("IGDEXT_XEFG_VENDOR", 1) != 0;
     g_latSwitch = fglat::ReadLatencySwitch();
     g_imgSwitch = fglat::ReadImagesSwitch();
     if (g_latSwitch.bad) FLog("%s is none of auto, off and 1 to %d: ignored", fglat::kLatencySwitch, fglat::kVkd3dLatencyMax);
     if (g_imgSwitch.bad) FLog("%s is none of auto, off and %d to %d: ignored", fglat::kImagesSwitch, fglat::kImagesMin, fglat::kImagesMax);
-    if (!g_fgLog && !raise && !g_capAuto && !g_xefgAsync && g_latSwitch.mode != fglat::Fixed &&
+    if (!g_fgLog && !g_fgTag && !raise && !g_capAuto && !g_xefgAsync && g_latSwitch.mode != fglat::Fixed &&
         g_imgSwitch.mode == fglat::Off)
         return;
     g_fgWanted = true;
