@@ -1,8 +1,9 @@
 // XefgHook.cpp - the shim's hooks on the exports of libxess_fg.dll (XeSS frame generation): its log (IGDEXT_XEFG_LOG),
 // more than 4x (XESS_FG=5..8), the game's own multi-frame number under XESS_FG, the images and the frame latency of
 // vkd3d-proton's swap chain where XeSS-FG creates its swap chain (IGDEXT_XEFG_SWAPCHAIN_IMAGES,
-// IGDEXT_XEFG_LATENCY_FRAMES, FgLatency.h), and what the low latency of XellHook.cpp needs of XeSS-FG: whether frame
-// generation is on, and the swap chain it hands the game (XefgAnswers.cpp).
+// IGDEXT_XEFG_LATENCY_FRAMES, FgLatency.h), the UI mode it is initialized with, and what the low latency of
+// XellHook.cpp needs of XeSS-FG: whether frame generation is on, and the swap chain it hands the game
+// (XefgAnswers.cpp).
 #include "XellHook.h"
 #include "FgLatency.h"
 #include <d3d12.h>
@@ -193,13 +194,35 @@ static int32_t Hook_XefgBuild(void* ctx, void* lib, uint8_t blocking, uint32_t f
     return g_fgBuild(ctx, lib, blocking, flags);
 }
 
+// The UI mode of the initialization parameters: which UI inputs the game is going to tag. XeSS-FG refuses every frame
+// that lacks one of them and shows the rendered frame alone, also while UI composition is off (the default), where the
+// mode has no other effect (1.3.1.78). The Witcher 3 asks for 2, the UI texture, and tags none: its switch was on and
+// no frame was generated. Automatic (0) refuses nothing and takes 2, 3 or 4 itself from what is tagged, so these three
+// become 0. 5 stays: automatic never takes it, and games on Unreal Engine use it with composition on. The game's own
+// parameters are changed for the length of the call, as a copy would cut the longer ones of a newer XeSS-FG.
+static uint32_t* UiModeAt(const void* params) { return (uint32_t*) (((const XefgInitParams*) params)->rest + 40); }
+static bool PutUiMode(const void* params, uint32_t mode)
+{
+    __try { *UiModeAt(params) = mode; return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }   // read-only memory: the game's mode goes through
+}
+// returns the mode that UiModeAfter puts back, 0 when nothing was changed
+static uint32_t UiModeBefore(const void* params)
+{
+    const uint32_t mode = params ? *UiModeAt(params) : 0;
+    if (mode < 2 || mode > 4 || !PutUiMode(params, 0)) return 0;
+    FLog("  ui mode %u goes to XeSS-FG as 0 (automatic)", mode);
+    return mode;
+}
+static void UiModeAfter(const void* params, uint32_t mode) { if (mode) PutUiMode(params, mode); }
+
 static void XefgInitBefore(const char* name, void* ctx, const void* params)
 {
     XefgRaiseOnce(g_fgDevice, ctx);
     uint32_t want = params ? ((const XefgInitParams*) params)->maxInterpolatedFrames : 0;
     FLog("%s: game asks maxInterpolatedFrames %u%s, init flags 0x%x, ui mode %u", name, want,
          want == 0xFFFFFFFFu ? " (maximum supported)" : "", params ? ((const XefgInitParams*) params)->initFlags : 0u,
-         params ? *(const uint32_t*) (((const XefgInitParams*) params)->rest + 40) : 0u);
+         params ? *UiModeAt(params) : 0u);
 }
 static void XefgInitAfter(void* ctx, int32_t r)
 {
@@ -277,10 +300,11 @@ static void SwapChainAfter()
 static int32_t Hook_XefgInit(void* ctx, void* queue, const void* params)
 {
     XefgInitBefore("xefgSwapChainD3D12InitFromSwapChain", ctx, params);
+    const uint32_t uiMode = UiModeBefore(params);
     SwapChainBefore(ctx, params, _ReturnAddress());
     int32_t r = -1;
     __try { r = g_fgInit(ctx, queue, params); }
-    __finally { SwapChainAfter(); }   // also when the call is left by an exception: the frame latency never stays
+    __finally { SwapChainAfter(); UiModeAfter(params, uiMode); }   // also when the call is left by an exception
     XefgInitAfter(ctx, r);
     if (r == 0 && g_gpuSide && !FromPackageFg(_ReturnAddress())) GpuSideQueue(queue);
     return r;
@@ -291,10 +315,11 @@ static PFN_XefgInitDesc g_fgInitDescFn;
 static int32_t Hook_XefgInitDesc(void* ctx, HWND wnd, const void* desc, const void* fsDesc, void* queue, void* factory, const void* params)
 {
     XefgInitBefore("xefgSwapChainD3D12InitFromSwapChainDesc", ctx, params);
+    const uint32_t uiMode = UiModeBefore(params);
     SwapChainBefore(ctx, params, _ReturnAddress());
     int32_t r = -1;
     __try { r = g_fgInitDescFn(ctx, wnd, desc, fsDesc, queue, factory, params); }
-    __finally { SwapChainAfter(); }
+    __finally { SwapChainAfter(); UiModeAfter(params, uiMode); }
     XefgInitAfter(ctx, r);
     if (r == 0 && g_gpuSide && !FromPackageFg(_ReturnAddress())) GpuSideQueue(queue);
     return r;

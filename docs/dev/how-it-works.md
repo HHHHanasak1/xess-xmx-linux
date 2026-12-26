@@ -430,6 +430,10 @@ With XeSS-FG at 4x, vkd3d-proton's swap chain can hold the game back in two plac
 * **What stays as it was.** A game without XeSS-FG never reaches these hooks, and where a switch is off or a condition above fails, the environment is not touched. A swap chain that got the larger frame latency keeps it while frame generation is switched off in the game's menu, as long as the game keeps XeSS-FG's swap chain.
 * `shim/test/fglat_test.cpp` checks `FgLatency.h` alone: the numbers, the two switches for each value `fglat::kAutomatic` can have, the order above in every combination, the log's lines, and the two variables at a call (nested, from four threads at once, the one restored and the other left), read back by copies of vkd3d-proton's own reads.
 
+### The UI Mode XeSS-FG Is Initialized With (`UiModeBefore` in `shim/src/dll/XefgHook.cpp`)
+
+A game tells XeSS-FG at the initialization which UI inputs it is going to tag (`uiMode`). XeSS-FG refuses every frame that lacks one of them and shows the rendered frame alone. It does so with UI composition off too (the default), where the mode has no other effect (seen in 1.3.1.78). The Witcher 3 asks for the UI texture (`2`) and tags none, so its frame generation was on and generated nothing. The shim passes the modes `2`, `3`, and `4` on as `0` (automatic), which goes by what the game tags and refuses nothing. `5` stays: automatic has no equivalent of it, and Unreal Engine games use it with composition on.
+
 ---
 
 ## 8. The D3D11 Bridge (`dx11bridge/libxess_dx11.dll`)
