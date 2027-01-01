@@ -161,15 +161,23 @@ HRESULT D3D12GetSupportedVersions2(
     }
 
     // XeSS, XeSS-FG and XeLL ask through _INTC_D3D12_GetSupportedVersions
-    // above, which returns the real list. This older entry point reports no
-    // version on purpose, so that a caller does not go on to the "2" way of
-    // creating a context (D3D12CreateDeviceExtensionContext2 with a function
-    // table, which this shim does not fill in). A caller would show in
-    // igdext_trace.log.
-    TraceF("D3D12GetSupportedVersions2(device=%p): no version reported (the older entry point)", pDevice);
-    *pSupportedExtVersionsCount = 0;
-
-    return S_OK;
+    // above, which returns the real list. This older entry point reports only
+    // the oldest version, as dxvk-igdext does since 31c88d6: an empty list
+    // crashes a game that takes the last entry without a look at the count.
+    // The context that goes with it is declined
+    // (D3D12CreateDeviceExtensionContext2). A caller shows in igdext_trace.log.
+    TraceF("D3D12GetSupportedVersions2(device=%p): only the oldest version reported (the older entry point)", pDevice);
+    if (pSupportedExtVersions == nullptr)
+    {
+        *pSupportedExtVersionsCount = 1;
+        return S_OK;
+    }
+    if (*pSupportedExtVersionsCount == 1)
+    {
+        pSupportedExtVersions[0] = SupportedExtVersions[0];
+        return S_OK;
+    }
+    return E_OUTOFMEMORY;
 }
 
 HRESULT _INTC_D3D11_CreateDeviceExtensionContext(
@@ -754,9 +762,12 @@ HRESULT D3D12CreateDeviceExtensionContext2(
     INTCExtensionInfo*     pExtensionInfo,
     INTCExtensionAppInfo*  pExtensionAppInfo)
 {
-    INTCExtensionAppInfo1 appInfo1 = ConvertAppInfoToAppInfo1(pExtensionAppInfo);
-
-    return _INTC_D3D12_CreateDeviceExtensionContext1(pDevice, ppExtensionContext, pExtensionInfo, &appInfo1);
+    // The older way of creating a context: its caller expects a table of
+    // function pointers, which this shim does not fill in. Declined, as in
+    // dxvk-igdext, so that a game goes on without the extension. XeSS, XeSS-FG
+    // and XeLL do not use it.
+    TraceF("D3D12CreateDeviceExtensionContext2(device=%p): declined (the older entry point)", pDevice);
+    return E_NOINTERFACE;
 }
 
 HRESULT D3D11D3D12CreateDeviceExtensionContext2(
