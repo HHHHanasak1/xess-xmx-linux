@@ -30,6 +30,7 @@ set(SOURCES
     ${DLL_DIR}/XellHook.cpp
     ${DLL_DIR}/XefgAnswers.cpp
     ${DLL_DIR}/XefgHook.cpp
+    ${DLL_DIR}/XefgInputs.cpp
     ${DLL_DIR}/GpuSide.cpp
     ${DLL_DIR}/WaitProbe.cpp
     ${DLL_DIR}/HookUtil.cpp

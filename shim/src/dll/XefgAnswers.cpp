@@ -227,6 +227,7 @@ UINT STDMETHODCALLTYPE Hook_ScIndex(IDXGISwapChain3* sc)
 HRESULT STDMETHODCALLTYPE Hook_ScPresent(IDXGISwapChain* sc, UINT sync, UINT flags)
 {
     const bool outer = !InPresent();
+    if (outer && XefgInputsOn() && !(flags & DXGI_PRESENT_TEST)) XefgInputsPresent();
     HRESULT ahr;
     if (outer && AsyncPresent(sc, sync, flags, nullptr, false, &ahr)) return ahr;
     const bool gpu = outer && !(flags & DXGI_PRESENT_TEST) && GpuSideOn(sc);
@@ -244,6 +245,7 @@ HRESULT STDMETHODCALLTYPE Hook_ScPresent(IDXGISwapChain* sc, UINT sync, UINT fla
 HRESULT STDMETHODCALLTYPE Hook_ScPresent1(IDXGISwapChain* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* pp)
 {
     const bool outer = !InPresent();
+    if (outer && XefgInputsOn() && !(flags & DXGI_PRESENT_TEST)) XefgInputsPresent();
     HRESULT ahr;
     if (outer && AsyncPresent(sc, sync, flags, pp, true, &ahr)) return ahr;
     const bool gpu = outer && !(flags & DXGI_PRESENT_TEST) && GpuSideOn(sc);
@@ -351,7 +353,7 @@ HRESULT STDMETHODCALLTYPE Hook_ScResize1(IDXGISwapChain* sc, UINT n, UINT w, UIN
 // comes with a fresh one)
 void ProxyHook(IUnknown* unk)
 {
-    if (!unk || ((!g_capAuto || (!g_polls && !g_gpuSide)) && !g_xefgAsync)) return;
+    if (!unk || ((!g_capAuto || (!g_polls && !g_gpuSide)) && !g_xefgAsync && !XefgInputsOn())) return;
     IDXGISwapChain3* sc = nullptr;
     if (FAILED(unk->QueryInterface(__uuidof(IDXGISwapChain3), (void**) &sc)) || !sc) return;
     void** vt = *(void***) sc;

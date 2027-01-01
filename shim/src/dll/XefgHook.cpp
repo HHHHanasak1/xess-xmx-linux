@@ -49,13 +49,6 @@ static int32_t Hook_XefgGetSwapChainPtr(void* ctx, REFIID riid, void** sc)
 }
 static PFN_XefgSetLog g_fgSetLog; static PFN_XefgGetProps g_fgGetProps; static PFN_XefgGetInit g_fgGetInit;
 
-static bool g_fgLog = false;
-static void FLog(const char* fmt, ...)
-{
-    if (!g_fgLog) return;
-    va_list ap; va_start(ap, fmt); AppendLogLine("C:\\igdext_xefg.log", fmt, ap); va_end(ap);
-}
-
 static void XefgLogCb(const char* msg, int32_t level, void*)
 {
     if (msg) FLog("XeFG[%d] %s", level, msg);
@@ -306,6 +299,7 @@ static int32_t Hook_XefgInit(void* ctx, void* queue, const void* params)
     __try { r = g_fgInit(ctx, queue, params); }
     __finally { SwapChainAfter(); UiModeAfter(params, uiMode); }   // also when the call is left by an exception
     XefgInitAfter(ctx, r);
+    if (r >= 0 && XefgInputsOn()) XefgInputsInit(queue, ((const XefgInitParams*) params)->initFlags);
     if (r == 0 && g_gpuSide && !FromPackageFg(_ReturnAddress())) GpuSideQueue(queue);
     return r;
 }
@@ -321,6 +315,7 @@ static int32_t Hook_XefgInitDesc(void* ctx, HWND wnd, const void* desc, const vo
     __try { r = g_fgInitDescFn(ctx, wnd, desc, fsDesc, queue, factory, params); }
     __finally { SwapChainAfter(); UiModeAfter(params, uiMode); }
     XefgInitAfter(ctx, r);
+    if (r >= 0 && XefgInputsOn()) XefgInputsInit(queue, ((const XefgInitParams*) params)->initFlags);
     if (r == 0 && g_gpuSide && !FromPackageFg(_ReturnAddress())) GpuSideQueue(queue);
     return r;
 }
@@ -348,7 +343,15 @@ static int32_t Hook_XefgSetNum(void* ctx, uint32_t n)
 
 // xefgSwapChainTagFrameConstants(ctx, presentId, constants): with XESS_LOG the camera a game hands to XeSS-FG, two
 // frames in a row every 300 (what the header's "row-major" means in practice; FSR_FG=xess builds these itself)
-struct XefgFrameConstants { float view[16], proj[16], jitterX, jitterY, mvScaleX, mvScaleY; uint32_t reset; float renderTime; };
+void XefgLogConstants(const char* what, uint32_t id, const XefgFrameConstants& c)
+{
+    char b[1024]; int o = 0;
+    for (int i = 0; i < 16; ++i) o += snprintf(b + o, sizeof(b) - o, "%s%.5g", i ? (i % 4 ? " " : " | ") : "", c.view[i]);
+    o += snprintf(b + o, sizeof(b) - o, "   proj ");
+    for (int i = 0; i < 16; ++i) o += snprintf(b + o, sizeof(b) - o, "%s%.5g", i ? (i % 4 ? " " : " | ") : "", c.proj[i]);
+    FLog("%s id %u: view %s; jitter %.3f,%.3f mvScale %.1f,%.1f reset %u renderTime %.6g", what, id, b, c.jitterX, c.jitterY,
+         c.mvScaleX, c.mvScaleY, c.reset, c.renderTime);
+}
 typedef int32_t (*PFN_XefgTagConstants)(void* ctx, uint32_t id, const XefgFrameConstants* c);
 static PFN_XefgTagConstants g_fgTagConstants;
 static int32_t Hook_XefgTagConstants(void* ctx, uint32_t id, const XefgFrameConstants* c)
@@ -358,24 +361,22 @@ static int32_t Hook_XefgTagConstants(void* ctx, uint32_t id, const XefgFrameCons
     if (!g_scVt) ProxyFromContext(ctx);
     if (g_fgLog && c && (k % 300 == 0 || k % 300 == 1))
     {
-        char b[1024]; int o = 0;
-        for (int i = 0; i < 16; ++i) o += snprintf(b + o, sizeof(b) - o, "%s%.5g", i ? (i % 4 ? " " : " | ") : "", c->view[i]);
-        o += snprintf(b + o, sizeof(b) - o, "   proj ");
-        for (int i = 0; i < 16; ++i) o += snprintf(b + o, sizeof(b) - o, "%s%.5g", i ? (i % 4 ? " " : " | ") : "", c->proj[i]);
-        FLog("constants #%ld id %u: view %s; jitter %.3f,%.3f mvScale %.1f,%.1f reset %u renderTime %.6g", k, id, b,
-             c->jitterX, c->jitterY, c->mvScaleX, c->mvScaleY, c->reset, c->renderTime);
+        char what[32]; snprintf(what, sizeof(what), "constants #%ld", k);
+        XefgLogConstants(what, id, *c);
     }
+    if (c && XefgInputsOn()) XefgInputsConstants(id, *c);
     return g_fgTagConstants(ctx, id, c);
 }
 
 // xefgSwapChainD3D12TagFrameResource / xefgSwapChainSetUiCompositionState: with XESS_LOG which inputs a game hands to
 // XeSS-FG (each new type, size, format and validity once)
-struct XefgResData { uint32_t type, validity, baseX, baseY, w, h; ID3D12Resource* res; uint32_t state; };
 typedef int32_t (*PFN_XefgTagRes)(void* ctx, void* cl, uint32_t id, const XefgResData* d);
 static PFN_XefgTagRes g_fgTagRes;
 static int32_t Hook_XefgTagRes(void* ctx, void* cl, uint32_t id, const XefgResData* d)
 {
-    int32_t r = g_fgTagRes(ctx, cl, id, d);
+    XefgResData mine;
+    const bool other = d && XefgInputsOn() && XefgInputsTag(cl, id, *d, &mine);
+    int32_t r = g_fgTagRes(ctx, cl, id, other ? &mine : d);
     if (g_fgLog && d)
     {
         static uint64_t seen[32]; static volatile LONG nSeen;
@@ -394,6 +395,14 @@ static int32_t Hook_XefgTagRes(void* ctx, void* cl, uint32_t id, const XefgResDa
         }
     }
     return r;
+}
+// xefgSwapChainSetPresentId(ctx, id): which frame the next Present shows
+typedef int32_t (*PFN_XefgSetPresentId)(void* ctx, uint32_t id);
+static PFN_XefgSetPresentId g_fgSetPresentId;
+static int32_t Hook_XefgSetPresentId(void* ctx, uint32_t id)
+{
+    XefgInputsPresentId(id);
+    return g_fgSetPresentId(ctx, id);
 }
 typedef int32_t (*PFN_XefgUiState)(void* ctx, uint32_t state);
 static PFN_XefgUiState g_fgUiState;
@@ -580,6 +589,8 @@ static bool XefgInstallHooks()
             if (!ok) g_fgGetSc = (PFN_XefgGetSwapChainPtr) e;   // not hooked: still there to ask (ProxyFromContext)
             FLog("xefgSwapChainD3D12GetSwapChainPtr %s", ok ? "hooked" : "NOT hooked");
         }
+        if (void* e = XefgInputsOn() ? (void*) GetProcAddress(m, "xefgSwapChainSetPresentId") : nullptr)
+            FLog("xefgSwapChainSetPresentId %s", PatchThunk(e, (void*) Hook_XefgSetPresentId, (void**) &g_fgSetPresentId, "xefgSwapChainSetPresentId") ? "hooked" : "NOT hooked");
         g_fgHooked = 1;
         done = true;
     }
@@ -615,16 +626,22 @@ void StartXefgHook()
     // the log (IGDEXT_XEFG_LOG=1), the frame generation override (XESS_FG), the low latency (its on/off source, after
     // StartXellHook set g_capAuto; the swap chain's frame latency goes by itself only with it), a frame latency that
     // IGDEXT_XEFG_LATENCY_FRAMES sets, the swap chain's images (IGDEXT_XEFG_SWAPCHAIN_IMAGES), XeSS-FG's Present on a
-    // thread of the shim (IGDEXT_XEFG_ASYNC, also read by StartXellHook) or the marks (IGDEXT_XEFG_TAG) need the hooks
+    // thread of the shim (IGDEXT_XEFG_ASYNC, also read by StartXellHook), the marks (IGDEXT_XEFG_TAG) or a look at the
+    // game's motion vectors (XefgInputs.cpp) need the hooks
     g_fgLog = EnvInt("IGDEXT_XEFG_LOG", 0) != 0;
     g_fgTag = EnvInt("IGDEXT_XEFG_TAG", 0) != 0;
+    g_xefgFixMv = EnvInt("IGDEXT_XEFG_FIX_MV", 0) != 0;
+#ifdef IGDEXT_DEBUG
+    g_xefgDump = EnvInt("IGDEXT_XEFG_DUMP", 0) != 0;
+    g_fgLog |= g_xefgDump;
+#endif
     const bool raise = EnvInt("XESS_FG", 0) >= 2;   // also 2..4: the game's own number
     g_fgVendor = raise && EnvInt("IGDEXT_XEFG_VENDOR", 1) != 0;
     g_latSwitch = fglat::ReadLatencySwitch();
     g_imgSwitch = fglat::ReadImagesSwitch();
     if (g_latSwitch.bad) FLog("%s is none of auto, off and 1 to %d: ignored", fglat::kLatencySwitch, fglat::kVkd3dLatencyMax);
     if (g_imgSwitch.bad) FLog("%s is none of auto, off and %d to %d: ignored", fglat::kImagesSwitch, fglat::kImagesMin, fglat::kImagesMax);
-    if (!g_fgLog && !g_fgTag && !raise && !g_capAuto && !g_xefgAsync && g_latSwitch.mode != fglat::Fixed &&
+    if (!g_fgLog && !g_fgTag && !XefgInputsOn() && !raise && !g_capAuto && !g_xefgAsync && g_latSwitch.mode != fglat::Fixed &&
         g_imgSwitch.mode == fglat::Off)
         return;
     g_fgWanted = true;

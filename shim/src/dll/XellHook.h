@@ -4,6 +4,7 @@
 //   XefgAnswers.cpp   a game's questions to XeSS-FG's swap chain, answered as of its last Present (IGDEXT_XELL_POLLS)
 //   XefgHook.cpp      libxess_fg.dll: IGDEXT_XEFG_LOG, XESS_FG above 4x, frame generation on / off for the low latency,
 //                     the images and the frame latency of vkd3d-proton's swap chain under XeSS-FG (FgLatency.h)
+//   XefgInputs.cpp    the motion vectors and the depth a game hands XeSS-FG: IGDEXT_XEFG_FIX_MV, IGDEXT_XEFG_DUMP
 //   HookUtil.cpp      what the hooks are put in with: PatchThunk, the wait for a library the game loads later, the
 //                     thread that keeps this module mapped meanwhile
 // State that several of these files use is defined here, as C++17 inline variables (one for the DLL); what one file
@@ -18,6 +19,13 @@ static void XLog(const char* fmt, ...)
 {
     if (!g_log) return;
     va_list ap; va_start(ap, fmt); AppendLogLine("C:\\igdext_xell.log", fmt, ap); va_end(ap);
+}
+// IGDEXT_XEFG_LOG=1: lines for C:\igdext_xefg.log
+inline bool g_fgLog = false;
+static void FLog(const char* fmt, ...)
+{
+    if (!g_fgLog) return;
+    va_list ap; va_start(ap, fmt); AppendLogLine("C:\\igdext_xefg.log", fmt, ap); va_end(ap);
 }
 
 // The low latency's switches, set by StartXellHook (XellHook.cpp) before any hook is in: IGDEXT_XELL_CAP is auto
@@ -67,6 +75,19 @@ static HMODULE SelfModule(DWORD flags)
     HMODULE self = nullptr;
     return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | flags, (LPCWSTR) &SelfModule, &self) ? self : nullptr;
 }
+
+// XefgInputs.cpp: the motion vectors and the depth on their way from a game to XeSS-FG (off unless one of the two is set)
+struct XefgFrameConstants { float view[16], proj[16], jitterX, jitterY, mvScaleX, mvScaleY; uint32_t reset; float renderTime; };
+struct XefgResData { uint32_t type, validity, baseX, baseY, w, h; ID3D12Resource* res; uint32_t state; };
+inline bool g_xefgFixMv = false;        // IGDEXT_XEFG_FIX_MV=1
+inline bool g_xefgDump = false;         // IGDEXT_XEFG_DUMP=1, debug build only
+inline bool XefgInputsOn() { return g_xefgFixMv || g_xefgDump; }
+void XefgInputsInit(void* queue, uint32_t flags);
+void XefgInputsConstants(uint32_t id, const XefgFrameConstants& c);
+bool XefgInputsTag(void* cl, uint32_t id, const XefgResData& d, XefgResData* mine);
+void XefgInputsPresentId(uint32_t id);
+void XefgInputsPresent();
+void XefgLogConstants(const char* what, uint32_t id, const XefgFrameConstants& c);   // XefgHook.cpp
 
 // XefgAnswers.cpp: a game's questions to XeSS-FG's swap chain
 inline void** volatile g_scVt;          // the virtual table the hooks are in
